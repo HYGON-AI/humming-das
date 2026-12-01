@@ -39,6 +39,8 @@ Full charts, setups, and software versions are in the [launch blog](https://vllm
 
 ## Support Matrix
 
+This fork supports W4A8 dense and grouped-masked GEMM on Hygon gfx936. See the [gfx936 usage and packing conventions](docs/gfx936.md).
+
 | Activation Type | Supported Devices | Supported Weight Types |
 | :--- | :--- | :--- |
 | **FP16** (e5m10) | SM75+ | • Symmetric INT1-8<br>• INT1-8 with dynamic zero point<br>• Arbitrary signed FP (kBits ≤ 8, kExp ≤ 5) |

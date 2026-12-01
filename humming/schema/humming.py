@@ -95,7 +95,10 @@ class HummingWeightSchema(BaseWeightSchema):
         group_size = self.weight_scale_group_size or shape_k
 
         scale_torch_dtype = param_dtype
-        if self.bs_dtype == dtypes.float8e8m0:
+        hip_scale_types = (dtypes.float32, dtypes.float16, dtypes.bfloat16)
+        if torch.version.hip is not None and self.bs_dtype in hip_scale_types:
+            scale_torch_dtype = dtypes.torch_dtype_map[self.bs_dtype]
+        elif self.bs_dtype == dtypes.float8e8m0:
             scale_torch_dtype = torch.float8_e8m0fnu
         elif self.bs_dtype == dtypes.float8e4m3:
             scale_torch_dtype = torch.float8_e4m3fn
@@ -467,11 +470,35 @@ class HummingInputSchema(BaseInputSchema):
         return is_humming_schema_compatible(self, weight_schema, param_dtype)
 
 
+def supports_hip_w4a8(input_schema: HummingInputSchema, weight_schema: HummingWeightSchema) -> bool:
+    return (
+        input_schema.a_dtype == dtypes.int8
+        and input_schema.input_scale_group_size == 0
+        and input_schema.input_scale_dtype in (None, dtypes.float32)
+        and input_schema.input_quant_mode in (None, InputQuantizationMode.DynamicToken)
+        and weight_schema.b_dtype == dtypes.uint4
+        and weight_schema.bs_dtype in (None, dtypes.float32, dtypes.float16, dtypes.bfloat16)
+        and weight_schema.weight_scale_type == WeightScaleType.CHANNEL
+        and weight_schema.weight_scale_2_type == WeightScale2Type.NONE
+        and weight_schema.weight_scale_group_size == 0
+        and weight_schema.weight_scale_group_size_n <= 1
+        and not weight_schema.has_zero_point
+        and not weight_schema.is_fp_zero_point
+        and weight_schema.hadamard_block_size <= 1
+    )
+
+
 def is_humming_schema_compatible(
     input_schema: HummingInputSchema,
     weight_schema: HummingWeightSchema,
     param_dtype: torch.dtype | None = None,
 ) -> bool:
+    if torch.version.hip is not None:
+        if not torch.cuda.is_available() or param_dtype not in (None, torch.float16, torch.bfloat16):
+            return False
+        arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(":")[0]
+        return arch == "gfx936" and supports_hip_w4a8(input_schema, weight_schema)
+
     sm_version = current_device.sm_version
     if param_dtype is None:
         param_dtype = torch.get_default_dtype()

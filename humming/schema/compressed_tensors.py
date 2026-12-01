@@ -327,6 +327,7 @@ class CompressedTensorsInputSchema(BaseInputSchema):
             "nvfp4-pack-quantized",
             "mxfp4-pack-quantized",
         ]
+        self.group_size = self.group_size or 0
         if not self.symmetric:
             raise ValueError("asymmetric input quantization is not supported by humming")
         self.input_scale_key = "input_global_scale" if "nvfp4" in self.format else "input_scale"
