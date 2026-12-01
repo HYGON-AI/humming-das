@@ -395,13 +395,34 @@ class HummingLayer(torch.nn.Module):
             setattr(self, name, param)
 
         if torch.version.hip is not None:
+            self.register_buffer("_hip_mmac_weight", None, persistent=False)
+            self.register_buffer("_hip_mmac_scale", None, persistent=False)
             self._hip_weight_name: str | None = None
+            self.register_load_state_dict_post_hook(self._refresh_hip_weight)
             return
 
         # Stream-K synchronization state must not be shared between layers:
         # separate layers may execute concurrently on different CUDA streams.
         locks = torch.zeros((2048,), dtype=torch.int32, device=torch.cuda.current_device())
         self.register_buffer("locks", locks)
+
+    def _refresh_hip_weight(self, module, incompatible_keys):
+        from humming.ops.hip_w4a8 import can_pack_mmac, pack_mmac_w4a8
+
+        if self._hip_weight_name is not None:
+            weight = getattr(self, self._hip_weight_name)
+            if can_pack_mmac(weight, self.weight_scale):
+                self._hip_mmac_weight = pack_mmac_w4a8(weight)
+                self._hip_mmac_scale = self.weight_scale.detach().float()
+            else:
+                self._hip_mmac_weight = None
+                self._hip_mmac_scale = None
+
+    def _apply(self, fn, recurse=True):
+        super()._apply(fn, recurse=recurse)
+        if getattr(self, "_hip_weight_name", None) is not None:
+            self._refresh_hip_weight(self, None)
+        return self
 
     @property
     def humming_metas(self) -> dict[str, HummingLayerMeta]:
@@ -423,8 +444,6 @@ class HummingLayer(torch.nn.Module):
         return tensors_new
 
     def load_from_unquantized(self, tensor: torch.Tensor):
-        if torch.version.hip is not None:
-            raise NotImplementedError("HIP W4A8 loads prequantized INT4 checkpoint weights")
         assert isinstance(self.weight_schema, HummingWeightSchema)
         assert tensor.dtype in [torch.float16, torch.bfloat16, torch.float32]
         expected_shape: tuple[int, ...] = (self.shape_n, self.shape_k)
@@ -608,27 +627,24 @@ class HummingLayer(torch.nn.Module):
 
     def transform(self, allow_inplace: bool = False):
         assert self.torch_dtype is not None
-        if torch.version.hip is not None:
+        if torch.version.hip:
+            weight_name = None
             if isinstance(self.weight_schema, HummingWeightSchema):
                 weight_name = "weight"
-            elif isinstance(self.weight_schema, CompressedTensorsWeightSchema) and (
-                self.weight_schema.format == "pack-quantized" and self.weight_schema.type == "int"
+            elif isinstance(self.weight_schema, CompressedTensorsWeightSchema):
+                if self.weight_schema.format == "pack-quantized" and self.weight_schema.type == "int":
+                    weight_name = self.weight_schema.weight_key
+            can_keep_checkpoint = weight_name is not None and not self.has_bias
+            can_keep_checkpoint &= self.pad_n_to_multiple == self.pad_k_to_multiple == 1
+            if can_keep_checkpoint and supports_hip_w4a8(
+                self.input_schema.to_humming_schema(self.torch_dtype),
+                self.weight_schema.to_humming_schema(self.torch_dtype),
             ):
-                weight_name = self.weight_schema.weight_key
-            else:
-                raise NotImplementedError("HIP W4A8 expects Humming or compressed-tensors packed INT4")
-            weight_schema = self.weight_schema.to_humming_schema(self.torch_dtype)
-            input_schema = self.input_schema.to_humming_schema(self.torch_dtype)
-            if not supports_hip_w4a8(input_schema, weight_schema) or self.has_bias:
-                raise NotImplementedError(
-                    "HIP requires symmetric channel-wise W4 and token-wise A8 without bias"
-                )
-            if self.shape_k % 8 or self.shape_k <= 0 or self.shape_n <= 0:
-                raise ValueError("Humming INT4 requires positive N and K, with K divisible by eight")
-            if self.pad_n_to_multiple != 1 or self.pad_k_to_multiple != 1:
-                raise NotImplementedError("HIP uses the original unpadded weight layout")
-            self._hip_weight_name = weight_name
-            return
+                if self.shape_k % 8 or self.shape_k <= 0 or self.shape_n <= 0:
+                    raise ValueError("Humming INT4 requires positive N and K, with K divisible by eight")
+                self._hip_weight_name = weight_name
+                self._refresh_hip_weight(self, None)
+                return
 
         device = next((param.device for param in self.parameters() if param.is_cuda), None)
         input_schema = self.input_schema.to_humming_schema(self.torch_dtype)
@@ -689,7 +705,7 @@ class HummingLayer(torch.nn.Module):
 
         assert isinstance(self.input_schema, HummingInputSchema)
         assert isinstance(self.weight_schema, HummingWeightSchema)
-        if convert_symmetric_integer:
+        if convert_symmetric_integer and not torch.version.hip:
             self.weight_schema, weight_tensors = self.weight_schema.convert_symmetric_integer_weight(
                 self.state_dict(), allow_inplace=allow_inplace
             )
@@ -739,29 +755,53 @@ class HummingLayer(torch.nn.Module):
         hadamard_block_size: int | None = None,
         use_pdl: bool | None = None,
     ) -> torch.Tensor:
-        if torch.version.hip is not None:
+        if torch.version.hip is not None and self._hip_weight_name is not None:
             from humming.ops.hip_w4a8 import hip_w4a8_gemm
 
-            if self._hip_weight_name is None:
-                raise RuntimeError("call transform() before forward()")
-            if input_scale is None:
-                raise ValueError("pass the per-token FP32 scale of the prequantized INT8 inputs")
-            expected_gemm = "grouped_masked" if expert_layout is not None else "dense"
+            if inputs.dtype in (torch.bfloat16, torch.float16, torch.float32):
+                from humming import ops
+
+                original_shape = inputs.shape
+                inputs, _, input_scale = ops.process_input(
+                    inputs.reshape(-1, inputs.size(-1)),
+                    quant_mode="dynamic_token",
+                    quant_dtype="int8",
+                    hadamard_block_size=hadamard_block_size,
+                )
+                inputs = inputs.reshape(original_shape)
+            elif input_scale is None:
+                raise ValueError("prequantized INT8 inputs require FP32 token scales")
+            elif (hadamard_block_size or 0) > 1:
+                raise ValueError("Hadamard transform requires floating point inputs")
             compute = json.loads(compute_config) if isinstance(compute_config, str) else compute_config
-            if compute and compute != {"gemm_type": expected_gemm}:
-                raise NotImplementedError(f"unsupported HIP compute configuration for {expected_gemm}")
-            if any(v is not None for v in (input_scale_2, sorted_ids, expert_ids, num_tokens_padded)):
-                raise NotImplementedError("HIP W4A8 supports dense and grouped_masked routing only")
-            if top_k != 1 or tuning_config or use_pdl or (hadamard_block_size or 0) > 1:
-                raise NotImplementedError("unsupported HIP W4A8 forward options")
+            gemm_type = (compute or {}).get("gemm_type")
+            if compute and set(compute) - {"gemm_type"}:
+                raise NotImplementedError(f"unsupported HIP compute configuration {compute}")
+            if input_scale_2 is not None or use_pdl:
+                raise NotImplementedError("secondary input scales and PDL are unsupported for HIP W4A8")
+            tuning = json.loads(tuning_config) if isinstance(tuning_config, str) else tuning_config
+            block_size = None
+            if tuning:
+                if gemm_type != "indexed" or not isinstance(tuning, dict) or set(tuning) != {"block_shape"}:
+                    raise ValueError("HIP W4A8 accepts block_shape for indexed routing")
+                block_size = tuning["block_shape"][0]
             return hip_w4a8_gemm(
                 inputs,
-                getattr(self, self._hip_weight_name),
+                self._hip_mmac_weight
+                if self._hip_mmac_weight is not None
+                else getattr(self, self._hip_weight_name),
                 input_scale,
-                self.weight_scale,
+                self._hip_mmac_scale if self._hip_mmac_weight is not None else self.weight_scale,
                 expert_layout=expert_layout,
+                gemm_type=gemm_type,
+                sorted_ids=sorted_ids,
+                expert_ids=expert_ids,
+                num_tokens_padded=num_tokens_padded,
+                top_k=1 if expert_layout is not None else top_k,
+                block_size=block_size,
                 outputs=outputs,
                 output_dtype=self.torch_dtype,
+                weight_format="mmac" if self._hip_mmac_weight is not None else "humming",
             )
 
         assert self.humming_config is not None, "call transform() before forward()"
@@ -784,7 +824,7 @@ class HummingLayer(torch.nn.Module):
             expert_ids=expert_ids,
             num_tokens_padded=num_tokens_padded,
             expert_layout=expert_layout,
-            locks=self.locks,
+            locks=getattr(self, "locks", None),
             top_k=top_k,
             valid_shape_m=valid_shape_m,
             compute_config=compute_config,

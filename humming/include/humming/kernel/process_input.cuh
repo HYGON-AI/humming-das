@@ -101,7 +101,9 @@ __global__ __launch_bounds__(TuningConfig::kThreadsPerTask * TuningConfig::kToke
     static_assert(!Config::kUseTilePartition || Config::kColumnsPerTask % H == 0);
   }
 
+#ifndef __HIPCC__
   if constexpr (Config::kUsePdl) griddepcontrol_wait();
+#endif
 
   __shared__ typename Config::SharedStorage shared;
   Config ctx(
@@ -192,6 +194,16 @@ __global__ __launch_bounds__(TuningConfig::kThreadsPerTask * TuningConfig::kToke
       for (uint32_t route = 0; route < Config::kOutputsPerToken; route++) {
         auto write = ProcessInputThreadTask<Config>(ctx, route);
         if (!write.skip_output) {
+#ifdef __HIPCC__
+          if constexpr (Config::kUseTilePartition && Config::kDynamicTokenMode) {
+            if constexpr (Config::kPhase == ProcessInputQuantizationPhase::CollectAbsmax) {
+              if (thread.input_col % Config::kColumnsPerTask == 0 && !write.zero_output())
+                atomicMax(reinterpret_cast<unsigned *>(output_scales) + write.output_row, __float_as_uint(result.scale));
+            } else if (thread.input_col == 0) {
+              token_scales[write.output_row] = write.zero_output() ? 0.f : collected_scale;
+            }
+          } else
+#endif
           if constexpr (Config::kReduce) {
             if (scale_leader) {
               uint64_t scale_index = write.output_row;
@@ -227,7 +239,9 @@ __global__ __launch_bounds__(TuningConfig::kThreadsPerTask * TuningConfig::kToke
 
   if constexpr (Config::kUsePdl) {
     __syncthreads();
+#ifndef __HIPCC__
     if (threadIdx.x == 0) griddepcontrol_launch_dependents();
+#endif
   }
 }
 
@@ -254,7 +268,9 @@ __global__ __launch_bounds__(kTokensPerBlock * 32) void finalize_group_token_sca
   constexpr uint32_t kGroupsPerToken = CEIL_DIV(Config::kHiddenSize, Config::kQuantGroupSize);
   static_assert(Config::kStagedGroupToken);
   static_assert(kTokensPerBlock == Config::kTokensPerBlock && kTokensPerBlock <= 32);
+#ifndef __HIPCC__
   if constexpr (Config::kUsePdl) griddepcontrol_wait();
+#endif
   __shared__ typename Config::SharedStorage shared;
   Config ctx(
       shared, expert_tokens, scatter_idx, num_valid_tokens, num_input_rows, num_output_rows,
@@ -276,8 +292,8 @@ __global__ __launch_bounds__(kTokensPerBlock * 32) void finalize_group_token_sca
 #else
   PRAGMA_UNROLL
   for (uint32_t step = 16; step >= 1; step >>= 1)
-    maximum = max(maximum, __shfl_down_sync(0xFFFFFFFFu, maximum, step));
-  maximum = __shfl_sync(0xFFFFFFFFu, maximum, 0);
+    maximum = max(maximum, humming_shuffle_down(0xFFFFFFFFu, maximum, step, 32));
+  maximum = humming_shuffle_idx(0xFFFFFFFFu, maximum, 0, 32);
 #endif
   float token_scale = maximum == 0 ? 0.f : token_scale_from_m3(static_cast<uint16_t>(maximum));
   PRAGMA_UNROLL
@@ -296,6 +312,8 @@ __global__ __launch_bounds__(kTokensPerBlock * 32) void finalize_group_token_sca
   }
   if constexpr (Config::kUsePdl) {
     __syncthreads();
+#ifndef __HIPCC__
     if (threadIdx.x == 0) griddepcontrol_launch_dependents();
+#endif
   }
 }

@@ -497,7 +497,18 @@ def is_humming_schema_compatible(
         if not torch.cuda.is_available() or param_dtype not in (None, torch.float16, torch.bfloat16):
             return False
         arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(":")[0]
-        return arch == "gfx936" and supports_hip_w4a8(input_schema, weight_schema)
+        from humming.jit.hip import TARGETS
+        from humming.ops.hip_gemm import ACTIVATIONS
+
+        a = input_schema.a_dtype or dtypes.bfloat16
+        b = weight_schema.b_dtype
+        valid_input_scale = input_schema.input_scale_dtype in (
+            None,
+            dtypes.float32,
+            dtypes.float8e8m0,
+            dtypes.float8e4m3,
+        )
+        return arch in TARGETS and a in ACTIVATIONS and b.num_bits <= min(a.num_bits, 8) and valid_input_scale
 
     sm_version = current_device.sm_version
     if param_dtype is None:

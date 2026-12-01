@@ -1,10 +1,8 @@
-import os
-
-import cuda.bindings.driver as cbd
 import pytest
 import torch
 
 from humming import ops
+from humming.jit.driver import driver as cbd
 from humming.kernel.dequant_weight import DequantKernel
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
@@ -41,7 +39,7 @@ def test_dequant_large_count_kernel_argument(total_size):
     args = (inputs.data_ptr(), outputs.data_ptr(), total_size, 2, 1, True)
 
     (result,) = cbd.cuLaunchKernelEx(config, kernel.load_cubin(), (args, kernel.arg_types), 0)
-    assert result == cbd.CUresult.CUDA_SUCCESS
+    assert result == 0
 
     torch.testing.assert_close(outputs, torch.ones_like(outputs), rtol=0, atol=0)
 

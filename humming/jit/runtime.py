@@ -1,15 +1,16 @@
 import dataclasses
+import json
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, ClassVar
 
-import cuda.bindings.driver as cbd
 import torch
 
 from humming import dtypes
 from humming.device import current_device
 from humming.jit.compiler import NVCCCompiler, NVRTCCompiler
+from humming.jit.driver import driver as cbd
 from humming.utils.cpu import get_parallel_build_workers
 from humming.utils.cubin import get_cubin_kernel_names
 
@@ -29,7 +30,13 @@ class KernelRuntime:
 
         args_items = tuple(get_value(x) for x in args)
         kwargs_items = tuple((key, get_value(kwargs[key])) for key in sorted(kwargs.keys()))
-        signature = (cls.__name__, current_device.index, args_items + kwargs_items)
+        if torch.version.hip:
+            from humming.jit.hip import build_target
+
+            device_index = build_target.get() or torch.cuda.current_device()
+        else:
+            device_index = current_device.index
+        signature = (cls.__name__, device_index, args_items + kwargs_items)
 
         if signature not in cls._instances or not cls._instances[signature].inited:
             instance = super().__new__(cls)
@@ -42,7 +49,8 @@ class KernelRuntime:
     def __post_init__(self):
         if self.inited:
             return
-        self.init_sm_version()
+        if torch.version.hip is None:
+            self.init_sm_version()
         self.init_kernel()
         self.inited = True
         if not hasattr(self, "_vars"):
@@ -91,6 +99,17 @@ class KernelRuntime:
         return context
 
     def prepare(self):
+        if torch.version.hip:
+            from humming.jit.hip import build_target, compile_template, device_arch
+
+            arch = build_target.get() or device_arch(torch.device("cuda", torch.cuda.current_device()))
+            metadata = (
+                json.dumps({"name": self.name, "arch": arch, "kind": "process_input"})
+                if "process_input" in self.name or "group_token_scales" in self.name
+                else ""
+            )
+            self.kernel_filename = compile_template(self.code, self.kernel_expr, arch, metadata)
+            return
         compiler_cls = self._get_compiler()
         kernel_expr = getattr(self, "kernel_expr", None)
         kernel_filename = compiler_cls.compile(
@@ -127,6 +146,10 @@ class KernelRuntime:
         pass
 
     def load_cubin(self):
+        if torch.version.hip:
+            from humming.jit.hip import template_function
+
+            return template_function(self.kernel_filename)
         context = self._ensure_cuda_context()
         if context in self._context_kernels:
             return self._context_kernels[context][1]

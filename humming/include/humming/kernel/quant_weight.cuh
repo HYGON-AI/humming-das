@@ -2,7 +2,11 @@
 
 #include <humming/datatype/base_conversion.cuh>
 #include <humming/datatype/dtypes.cuh>
+#ifdef __HIPCC__
+#include <humming/utils/base.cuh>
+#else
 #include <humming/utils/all.cuh>
+#endif
 
 
 template <class DataType>
@@ -157,14 +161,22 @@ CUDA_INLINE void quant_buffer(
 
 CUDA_INLINE float warp_reduce_max(float val) {
   for (int offset = 32 / 2; offset > 0; offset /= 2) {
+#ifdef __HIPCC__
+    val = fmaxf(val, __shfl_down(val, offset, 32));
+#else
     val = fmaxf(val, __shfl_down_sync(0xffffffff, val, offset));
+#endif
   }
   return val;
 };
 
 CUDA_INLINE float warp_reduce_min(float val) {
   for (int offset = 32 / 2; offset > 0; offset /= 2) {
+#ifdef __HIPCC__
+    val = fminf(val, __shfl_down(val, offset, 32));
+#else
     val = fminf(val, __shfl_down_sync(0xffffffff, val, offset));
+#endif
   }
   return val;
 };

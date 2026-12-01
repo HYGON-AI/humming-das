@@ -30,6 +30,17 @@ def skip_if_unsupported(
     if not torch.cuda.is_available():
         pytest.skip("CUDA is not available")
 
+    if torch.version.hip:
+        from humming.jit.hip import TARGETS
+
+        if (
+            current_device.hip_arch not in TARGETS
+            or mma_type not in (None, "mmac")
+            or use_tma
+            or use_warp_spec
+        ):
+            pytest.skip("requested instruction or schedule requires a different architecture")
+        return
     sm = current_device.sm_version
 
     if mma_type == "wgmma" and sm != 90:

@@ -25,6 +25,7 @@ from humming.testing.process_input import (
 )
 def test_quantization_support_matches_cubin_patcher(monkeypatch, quant_dtype, capability, supported_dtypes):
     """Patched conversion formats are available on SM100/103 and SM120/121, but not SM107."""
+    monkeypatch.setattr(torch.version, "hip", None)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: capability)
 

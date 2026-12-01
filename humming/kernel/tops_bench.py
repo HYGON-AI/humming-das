@@ -2,13 +2,13 @@ import ctypes
 import dataclasses
 from typing import ClassVar
 
-import cuda.bindings.driver as cbd
 import jinja2
 import torch
 
 from humming import dtypes
 from humming.config import MmaOpClass, MmaType
 from humming.device import current_device
+from humming.jit.driver import driver as cbd
 from humming.jit.runtime import KernelRuntime
 
 CODE_TEMPLATE = jinja2.Template("""

@@ -134,6 +134,11 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
     def __post_init__(self):
         LayerConfig.__post_init__(self)
         ComputeConfig.__post_init__(self)
+        if self.hip_arch:
+            self.mma_type = MmaType.MMAC
+            self.use_stream_k = False
+            KernelRuntime.__post_init__(self)
+            return
         self.mma_type = MmaType(self.mma_type) if self.mma_type is not None else get_default_mma_type(self)
         self.use_umma_pipeline = self.mma_type == MmaType.UMMA
         if self.use_umma_pipeline:
@@ -153,6 +158,44 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
         KernelRuntime.__post_init__(self)
 
     def init_kernel(self) -> None:
+        if self.hip_arch:
+            from humming.ops.hip_gemm import ROUTING, compile_mixed
+
+            layer = LayerConfig(**self.to_dict(LayerConfig))
+            compute = ComputeConfig(**self.to_dict(ComputeConfig))
+            mode = ROUTING.index((compute.gemm_type or GemmType.DENSE).value)
+            meta = json.dumps(
+                {
+                    "name": "humming::hip::mixed_gemm",
+                    "arch": self.hip_arch,
+                    "kind": "gemm",
+                    "layer": layer.to_str(),
+                    "compute": compute.to_str(),
+                    "tuning": json.dumps({"block_shape": self.block_shape}),
+                }
+            )
+            integer_mmac = (
+                self.a_dtype.is_integer_type and self.b_dtype.is_integer_type and not self.is_fp_zero_point
+            )
+            integer_mmac &= not self.has_zero_point or self.b_dtype.num_bits < 8
+            k = self.shape_k - self.pad_shape_k
+            integer_mmac &= (
+                math.gcd(self.weight_scale_group_size or k, self.input_scale_group_size or k)
+                <= (2**31 - 1) // 16384
+            )
+            self.kernel_filename = compile_mixed(
+                self.a_dtype,
+                self.b_dtype,
+                self.as_dtype or dtypes.float32,
+                self.c_dtype,
+                mode,
+                False,
+                self.hip_arch,
+                integer_mmac,
+                meta,
+            )
+            self.register_kernel()
+            return
         self.check_shape()
         self.select_mma_dtypes()
         self.check_dtype()
@@ -210,7 +253,7 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
 
     @property
     def estimated_smem_size(self) -> int:
-        return estimate_smem_size_config(self, self, self)
+        return 0 if self.hip_arch else estimate_smem_size_config(self, self, self)
 
     def assert_smem_size_matches_estimate(self) -> None:
         from humming import ops

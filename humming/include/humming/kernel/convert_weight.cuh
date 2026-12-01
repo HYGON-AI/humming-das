@@ -79,7 +79,12 @@ __global__ void convert_weight_kernel(const uint32_t *inputs, uint32_t *outputs,
   if constexpr (kCheckOnly) {
     __shared__ uint32_t warp_has_unsafe_conversion[32];
     uint32_t warp_index = threadIdx.x / 32;
+#ifdef __HIPCC__
+    uint64_t votes = __ballot(!can_convert);
+    bool has_unsafe_conversion = static_cast<uint32_t>(votes >> (threadIdx.x % 64 / 32 * 32)) != 0;
+#else
     bool has_unsafe_conversion = __any_sync(0xffffffffu, !can_convert);
+#endif
     if (threadIdx.x % 32 == 0) warp_has_unsafe_conversion[warp_index] = has_unsafe_conversion;
     __syncthreads();
 

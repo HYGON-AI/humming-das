@@ -1,6 +1,10 @@
 #pragma once
 
+#ifdef __HIPCC__
+#include <humming/utils/base.cuh>
+#else
 #include <humming/utils/all.cuh>
+#endif
 
 
 constexpr uint32_t get_dtype_id(

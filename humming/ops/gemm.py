@@ -63,12 +63,41 @@ def humming_gemm(
     locks: torch.Tensor | None = None,
     top_k: int = 1,
     valid_shape_m: int = 0,
+    _hip_kernel_path: str | None = None,
 ) -> torch.Tensor:
     """Run GEMM with FP8 input group scales packed four per int32.
 
     The layer configuration determines the numerical scale format. Packed scales
     have shape (rows, packed_groups), or (packed_groups, padded_rows) for m-major.
     """
+    if torch.version.hip:
+        from humming.ops.hip_gemm import _mixed_out
+
+        if outputs is None:
+            n, output_dtype, indexed = _get_humming_gemm_output_meta(layer_config, compute_config)
+            outputs = inputs.new_empty((inputs.size(0) * (top_k if indexed else 1), n), dtype=output_dtype)
+        launch = torch.ops.humming.hip_mixed_gemm_out if _should_use_torch_op(inputs) else _mixed_out
+        launch(
+            inputs,
+            weight,
+            weight_scale,
+            outputs,
+            layer_config,
+            compute_config,
+            tuning_config,
+            input_scale,
+            input_scale_2,
+            zero_point,
+            bias,
+            weight_scale_2,
+            expert_layout,
+            sorted_ids,
+            expert_ids,
+            num_tokens_padded,
+            top_k,
+            _hip_kernel_path,
+        )
+        return outputs
     use_ops = _should_use_torch_op(inputs)
     if use_ops:
         if outputs is None:

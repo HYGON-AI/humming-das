@@ -1,5 +1,9 @@
 
+#ifdef __HIPCC__
+#include <humming/utils/base.cuh>
+#else
 #include <humming/utils/all.cuh>
+#endif
 
 template <uint32_t kNumBits>
 CUDA_INLINE void common_pack_weight(uint32_t *in_arr, uint32_t *out_arr) {

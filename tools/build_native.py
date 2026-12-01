@@ -17,8 +17,9 @@ from humming.build import build_native  # noqa: E402
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--hip-target", choices=("gfx936", "gfx938"), action="append", default=[])
     args = parser.parse_args()
-    build_native(args.output_dir)
+    build_native(args.output_dir, tuple(args.hip_target))
 
 
 if __name__ == "__main__":

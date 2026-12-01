@@ -161,6 +161,14 @@ def _prepare_process_input_op(
         allocated_token_scales = token_scale_storage[:num_output_rows].view(token_scale_shape)
 
     assert inputs.is_cuda
+    if torch.version.hip:
+        return (
+            torch.empty(0, dtype=torch.int64, device="cpu"),
+            allocated_outputs,
+            allocated_group_scales,
+            allocated_token_scales,
+        )
+
     if configs is None:
         with torch.cuda.device(inputs.device):
             if is_fake:
@@ -178,6 +186,52 @@ def _prepare_process_input_op(
                 _process_input_cache[cache_key] = (config, layout, configs)
 
     return configs, allocated_outputs, allocated_group_scales, allocated_token_scales
+
+
+@register_op("humming::hip_launch_process_input", mutates_args=["outputs", "group_scales", "token_scales"])
+def _launch_hip_input(
+    inputs: torch.Tensor,
+    outputs: torch.Tensor,
+    group_scales: torch.Tensor | None,
+    token_scales: torch.Tensor | None,
+    expert_tokens: torch.Tensor | None,
+    scatter_idx: torch.Tensor | None,
+    num_valid_tokens: torch.Tensor | None,
+    quant_mode: str,
+    quant_dtype: str | None,
+    quant_group_size: int | None,
+    group_scale_dtype: str | None,
+    activation_type: str,
+    activation_impl: str | None,
+    hadamard_block_size: int | None,
+    layout: str,
+    zero_invalid: bool,
+    use_m_major_input_scale: bool,
+) -> None:
+    if isinstance(inputs, FakeTensor):
+        return
+    from humming.ops.hip_input import launch_process_input
+
+    group_scale_key = group_scale_dtype
+    if group_scale_key is None and group_scales is not None and group_scales.dtype != torch.int32:
+        group_scale_key = group_scales.dtype
+    config, _ = _make_process_input_problem_config(
+        inputs,
+        quant_mode=quant_mode,
+        quant_dtype=quant_dtype,
+        quant_group_size=quant_group_size,
+        group_scale_key=group_scale_key,
+        activation_type=activation_type,
+        activation_impl=activation_impl,
+        hadamard_block_size=hadamard_block_size,
+        layout=layout,
+        scatter_width=scatter_idx.size(1) if scatter_idx is not None else 1,
+        zero_invalid=zero_invalid,
+        use_m_major_input_scale=use_m_major_input_scale,
+    )
+    launch_process_input(
+        config, inputs, outputs, group_scales, token_scales, expert_tokens, scatter_idx, num_valid_tokens
+    )
 
 
 def process_input(
@@ -230,6 +284,34 @@ def process_input(
 
     prepared_tensors = prepare_process_input(inputs, outputs, group_scales, token_scales, **options)
     configs, allocated_outputs, allocated_group_scales, allocated_token_scales = prepared_tensors
+
+    if torch.version.hip:
+        outputs = allocated_outputs if outputs is None else outputs
+        group_scales = allocated_group_scales if group_scales is None else group_scales
+        token_scales = allocated_token_scales if token_scales is None else token_scales
+        launch = _launch_hip_input
+        if torch.compiler.is_compiling() or isinstance(inputs, FakeTensor):
+            launch = torch.ops.humming.hip_launch_process_input
+        launch(
+            inputs,
+            outputs,
+            group_scales,
+            token_scales,
+            expert_tokens,
+            scatter_idx,
+            num_valid_tokens,
+            quant_mode,
+            quant_dtype,
+            quant_group_size,
+            group_scale_dtype,
+            activation_type,
+            activation_impl,
+            hadamard_block_size,
+            layout,
+            zero_invalid,
+            use_m_major_input_scale,
+        )
+        return outputs, group_scales, token_scales
 
     if outputs is inputs:
         torch.ops.humming.launch_process_input.inplace(

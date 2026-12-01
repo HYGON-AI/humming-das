@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 from typing import Any, ClassVar
 
 import torch
@@ -14,6 +15,37 @@ def get_device_index(device: int | torch.device | None = None) -> int:
     if device.index is None:
         return torch.cuda.current_device()
     return device.index
+
+
+def _device_properties(index):
+    if not torch.version.hip:
+        return _get_device_info_extension()._DeviceInfo(index)
+    if index == -1:
+        index = torch.cuda.current_device()
+    p = torch.cuda.get_device_properties(index)
+    return SimpleNamespace(
+        index=index,
+        name=p.name,
+        hip_arch=p.gcnArchName.partition(":")[0],
+        is_ppu=False,
+        sm_version=0,
+        sm_major=0,
+        sm_minor=0,
+        sm_count=p.multi_processor_count,
+        max_threads_per_block=p.max_threads_per_block,
+        max_threads_per_sm=p.max_threads_per_multi_processor,
+        max_registers_per_sm=p.regs_per_multiprocessor,
+        l2_cache_size=p.L2_cache_size,
+        l2_cache_size_mb=p.L2_cache_size / 2**20,
+        default_smem_size=p.shared_memory_per_block,
+        max_smem_size=p.shared_memory_per_block,
+        max_smem_size_kb=p.shared_memory_per_block / 1024,
+        memory_clock_khz=p.memory_clock_rate,
+        sm_clock_khz=p.clock_rate,
+        memory_bus_width=p.memory_bus_width,
+        memory_bandwidth_gbps=2 * p.memory_clock_rate * p.memory_bus_width / 8e6,
+        tensorcore_tops={},
+    )
 
 
 class DeviceInfo:
@@ -37,13 +69,15 @@ class DeviceInfo:
         if index not in cls._instances:
             instance = super().__new__(cls)
             instance._index = index
-            instance._value = _get_device_info_extension()._DeviceInfo(index)
+            instance._value = _device_properties(index)
             cls._instances[index] = instance
         return cls._instances[index]
 
     def _get_value(self) -> Any:
+        if self._index == -1 and torch.version.hip:
+            return DeviceInfo(torch.cuda.current_device())._value
         if self._value is None:
-            self._value = _get_device_info_extension()._DeviceInfo(self._index)
+            self._value = _device_properties(self._index)
         return self._value
 
     def __getattr__(self, name: str) -> Any:
@@ -58,7 +92,10 @@ class DeviceInfo:
         return f"DeviceInfo(index={self._index})"
 
     def print(self) -> None:
-        self._get_value().print()
+        if torch.version.hip:
+            print(self._get_value())
+        else:
+            self._get_value().print()
 
     @property
     def index(self) -> int:

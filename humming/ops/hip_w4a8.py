@@ -1,8 +1,12 @@
-"""gfx936 W4A8, using row-major checkpoint weights before hardware-specific repacking."""
+"""DCU W4A8 with a wave64 MMAC layout and canonical packed-weight support."""
 
 import torch
 import triton
 import triton.language as tl
+from torch._subclasses.fake_tensor import FakeTensor
+
+from humming.jit.hip import device_arch, launch
+from humming.ops.utils import register_op
 
 
 @triton.jit
@@ -62,6 +66,34 @@ def _w4a8_kernel(
         )
 
 
+def can_pack_mmac(weight: torch.Tensor, scale: torch.Tensor) -> bool:
+    n, words = weight.shape[-2:]
+    return (
+        weight.is_cuda
+        and weight.dtype == torch.int32
+        and weight.is_contiguous()
+        and n > 0
+        and n % 64 == 0
+        and words > 0
+        and words % 4 == 0
+        and words * 8 < 131072
+        and scale.dtype in (torch.float32, torch.bfloat16, torch.float16)
+    )
+
+
+def pack_mmac_w4a8(weight: torch.Tensor) -> torch.Tensor:
+    """Convert canonical checkpoint words to wave64 operand order once at load time."""
+    if weight.ndim not in (2, 3) or not weight.is_contiguous() or weight.dtype != torch.int32:
+        raise ValueError("expected contiguous INT32 checkpoint words in [E,] N,K/8 order")
+    n, words = weight.shape[-2:]
+    experts = weight.size(0) if weight.ndim == 3 else 1
+    if n <= 0 or words <= 0 or n % 64 or words % 4 or experts <= 0:
+        raise ValueError("native W4A8 packing requires N divisible by 64 and K divisible by 32")
+    result = torch.empty_like(weight)
+    launch("w4a8", "humming_pack_w4a8", "ppiii", weight.device, weight, result, experts, n, words * 8)
+    return result
+
+
 def hip_w4a8_gemm(
     inputs: torch.Tensor,
     weight: torch.Tensor,
@@ -69,33 +101,73 @@ def hip_w4a8_gemm(
     weight_scale: torch.Tensor,
     *,
     expert_layout: torch.Tensor | None = None,
+    gemm_type: str | None = None,
+    sorted_ids: torch.Tensor | None = None,
+    expert_ids: torch.Tensor | None = None,
+    num_tokens_padded: torch.Tensor | None = None,
+    top_k: int = 1,
+    block_size: int | None = None,
     outputs: torch.Tensor | None = None,
     output_dtype: torch.dtype = torch.bfloat16,
     weight_format: str = "humming",
 ) -> torch.Tensor:
-    """Dense or masked GEMM. Masked counts are live device data, one per expert.
+    """Quantized GEMM. Masked counts, contiguous offsets and indexed routes are device data.
 
     Humming uses offset-binary nibbles in int32 words, low nibble first.
     Spark uses two's-complement nibbles in bytes, high nibble first, before
     HIPC repacking. Both take the original (unadjusted) per-channel scales.
     Only valid output rows are written. Supply outputs to preserve padding.
     """
+    if torch.compiler.is_compiling() or isinstance(inputs, FakeTensor):
+        if outputs is None:
+            shape = (
+                (inputs.size(0) * top_k, weight.size(-2))
+                if gemm_type == "indexed"
+                else (*inputs.shape[:-1], weight.size(-2))
+            )
+            outputs = inputs.new_empty(shape, dtype=output_dtype)
+        torch.ops.humming.hip_w4a8_out(
+            inputs,
+            weight,
+            input_scale,
+            weight_scale,
+            outputs,
+            expert_layout,
+            gemm_type,
+            sorted_ids,
+            expert_ids,
+            num_tokens_padded,
+            top_k,
+            block_size,
+            weight_format,
+        )
+        return outputs
     if not inputs.is_cuda or torch.version.hip is None:
         raise ValueError("hip_w4a8_gemm requires a HIP device")
-    arch = torch.cuda.get_device_properties(inputs.device).gcnArchName.split(":")[0]
-    if arch != "gfx936":
-        raise NotImplementedError(f"HIP W4A8 is only validated on gfx936 (got {arch})")
-    masked = expert_layout is not None
+    device_arch(inputs.device)
+    modes = ("dense", "grouped_masked", "grouped_contiguous", "indexed")
+    if gemm_type is None:
+        gemm_type = "grouped_masked" if expert_layout is not None else "dense"
+    if gemm_type not in modes:
+        raise ValueError(f"unknown routing mode {gemm_type!r}")
+    masked = gemm_type == "grouped_masked"
+    contiguous = gemm_type == "grouped_contiguous"
+    indexed = gemm_type == "indexed"
+    grouped = gemm_type != "dense"
+    if (indexed or contiguous) and weight_format != "mmac":
+        raise ValueError("indexed and contiguous routing require native-packed weights")
+    if top_k < 1 or (not indexed and top_k != 1):
+        raise ValueError("top_k applies only to indexed routing")
     if inputs.dtype != torch.int8 or inputs.ndim not in (2, 3):
         raise ValueError("expected signed int8 inputs [M,K] or [E,capacity,K]")
-    if weight.ndim != (3 if masked else 2) or (inputs.ndim == 3 and not masked):
+    if weight.ndim != (3 if grouped else 2) or (inputs.ndim == 3 and not masked):
         raise ValueError("expected [N,packed_K] dense or [E,N,packed_K] masked weights")
-    experts = weight.shape[0] if masked else 1
+    experts = weight.shape[0] if grouped else 1
     n, packed_k = weight.shape[-2:]
     k = inputs.shape[-1]
     if weight_format == "spark":
         valid_packing = weight.dtype in (torch.uint8, torch.int8) and packed_k * 2 == k
-    elif weight_format == "humming":
+    elif weight_format in ("humming", "mmac"):
         valid_packing = weight.dtype == torch.int32 and packed_k * 8 == k
     else:
         raise ValueError(f"unknown INT4 weight format {weight_format!r}")
@@ -105,14 +177,32 @@ def hip_w4a8_gemm(
     if k > (2**31 - 1) // 1024:
         raise ValueError("K exceeds the safe INT32 accumulation range")
     rows = inputs.numel() // k
-    if rows % experts or (inputs.ndim == 3 and inputs.shape[0] != experts):
+    if masked and (rows % experts or (inputs.ndim == 3 and inputs.shape[0] != experts)):
         raise ValueError("masked inputs must have equal physical capacity per expert")
+    if (masked or contiguous) != (expert_layout is not None):
+        raise ValueError("unexpected presence of expert_layout")
     if expert_layout is not None:
-        if expert_layout.shape != (experts,) or expert_layout.dtype not in (torch.int32, torch.int64):
-            raise ValueError("expert_layout must be an int32/int64 vector of expert counts")
+        layout_size = experts + int(contiguous)
+        if expert_layout.shape != (layout_size,) or expert_layout.dtype not in (torch.int32, torch.int64):
+            raise ValueError("expected integer expert counts or contiguous row offsets")
+    routing = (sorted_ids, expert_ids, num_tokens_padded)
+    if indexed:
+        if any(t is None or t.dtype != torch.int32 for t in routing):
+            raise ValueError("indexed routing requires three int32 metadata tensors")
+        if sorted_ids.ndim != 1 or expert_ids.ndim != 1 or num_tokens_padded.numel() != 1:
+            raise ValueError("invalid indexed metadata shape")
+        if block_size is None:
+            if expert_ids.numel() == 0 and sorted_ids.numel() == 0:
+                block_size = 1
+            elif expert_ids.numel() and sorted_ids.numel() % expert_ids.numel() == 0:
+                block_size = sorted_ids.numel() // expert_ids.numel()
+        if not block_size or block_size < 1 or block_size * expert_ids.numel() < sorted_ids.numel():
+            raise ValueError("pass the routing block_size for overallocated metadata")
+    elif any(t is not None for t in routing) or block_size is not None:
+        raise ValueError("indexed metadata requires indexed routing")
     if input_scale is None or input_scale.dtype != torch.float32:
         raise ValueError("expected FP32 per-token input scales")
-    capacity = rows // experts
+    capacity = rows // experts if masked else rows
     row_shapes = {(rows,), (rows, 1)}
     if masked:
         row_shapes.update({(experts, capacity), (experts, capacity, 1)})
@@ -123,7 +213,7 @@ def hip_w4a8_gemm(
         raise ValueError("unsupported channel scale dtype")
     if output_dtype not in (torch.bfloat16, torch.float16):
         raise ValueError("expected BF16 or FP16 output")
-    shape = (*inputs.shape[:-1], n)
+    shape = (rows * top_k, n) if indexed else (*inputs.shape[:-1], n)
     if outputs is None:
         outputs = torch.empty(shape, device=inputs.device, dtype=output_dtype)
     elif outputs.shape != shape or outputs.dtype != output_dtype:
@@ -131,8 +221,52 @@ def hip_w4a8_gemm(
     tensors = [inputs, weight, input_scale, weight_scale, outputs]
     if expert_layout is not None:
         tensors.append(expert_layout)
+    tensors.extend(t for t in routing if t is not None)
     if any(t.device != inputs.device or not t.is_contiguous() for t in tensors):
         raise ValueError("all tensors must be contiguous and on the same HIP device")
+    if weight_format == "mmac":
+        if not can_pack_mmac(weight, weight_scale) or weight_scale.dtype != torch.float32:
+            raise ValueError("invalid native W4A8 shape or channel scale format")
+        if indexed:
+            blocks = expert_ids.numel()
+        elif masked or contiguous:
+            blocks = 1
+        else:
+            blocks = min(triton.cdiv(capacity, 16), 1024)
+        if max(rows, n, k, top_k, rows * top_k, block_size or 1) > 2**31 - 1:
+            raise ValueError("W4A8 dimensions exceed HIP int32 arguments")
+        if blocks > 65535 or experts > 65535:
+            raise ValueError("W4A8 grid exceeds HIP grid dimensions")
+        if capacity and blocks:
+            if inputs.data_ptr() % 8:
+                inputs = inputs.clone()
+            if weight.data_ptr() % 16:
+                weight = weight.clone()
+            launch(
+                "w4a8",
+                "humming_w4a8",
+                "p" * 9 + "i" * 11,
+                inputs.device,
+                inputs,
+                weight,
+                input_scale,
+                weight_scale,
+                outputs,
+                expert_layout,
+                *routing,
+                rows,
+                experts,
+                n,
+                k,
+                modes.index(gemm_type),
+                blocks,
+                block_size or 1,
+                top_k,
+                sorted_ids.numel() if indexed else 0,
+                int(output_dtype == torch.float16),
+                int(expert_layout is not None and expert_layout.dtype == torch.int64),
+            )
+        return outputs
     if capacity:
         grid = (triton.cdiv(n, 32), min(triton.cdiv(capacity, 16), 8), experts)
         with torch.cuda.device(inputs.device):
@@ -153,3 +287,39 @@ def hip_w4a8_gemm(
                 64,
             )
     return outputs
+
+
+@register_op("humming::hip_w4a8_out", mutates_args=["outputs"])
+def _w4a8_out(
+    inputs: torch.Tensor,
+    weight: torch.Tensor,
+    input_scale: torch.Tensor,
+    weight_scale: torch.Tensor,
+    outputs: torch.Tensor,
+    expert_layout: torch.Tensor | None,
+    gemm_type: str | None,
+    sorted_ids: torch.Tensor | None,
+    expert_ids: torch.Tensor | None,
+    num_tokens_padded: torch.Tensor | None,
+    top_k: int,
+    block_size: int | None,
+    weight_format: str,
+) -> None:
+    if isinstance(inputs, FakeTensor):
+        return
+    hip_w4a8_gemm(
+        inputs,
+        weight,
+        input_scale,
+        weight_scale,
+        expert_layout=expert_layout,
+        gemm_type=gemm_type,
+        sorted_ids=sorted_ids,
+        expert_ids=expert_ids,
+        num_tokens_padded=num_tokens_padded,
+        top_k=top_k,
+        block_size=block_size,
+        weight_format=weight_format,
+        outputs=outputs,
+        output_dtype=outputs.dtype,
+    )

@@ -421,7 +421,11 @@ def repack_weight(
         if expert_zero_point is not None and not is_moe:
             expert_zero_point = expert_zero_point.unsqueeze(0)
 
-        buffer_budget = max(DeviceInfo(inputs.device).l2_cache_size // 4, 32 * 1024 * 1024)
+        if torch.version.hip:
+            l2_bytes = torch.cuda.get_device_properties(inputs.device).L2_cache_size
+        else:
+            l2_bytes = DeviceInfo(inputs.device).l2_cache_size
+        buffer_budget = max(l2_bytes // 4, 32 * 1024 * 1024)
         bytes_per_expert = expert_inputs[0].numel() * inputs.element_size()
         batch_size = min(num_experts, max(1, buffer_budget // bytes_per_expert))
         temporary = inputs.new_empty((batch_size, *expert_output_shape))

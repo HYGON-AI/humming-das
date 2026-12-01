@@ -1,6 +1,7 @@
 """Build native artifacts shipped in Humming wheels."""
 
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -108,7 +109,85 @@ def build_launcher(output: Path, compiler: str, cuda_library_dir: Path) -> None:
     print(f"Built {output} for {_architecture()} with torch {torch.__version__}")
 
 
-def build_native(output_dir: str | Path | None = None) -> Path:
+def build_hip(output_dir: str | Path | None, targets: tuple[str, ...]) -> Path:
+    """Ahead-of-time build of the native GEMM and representative JIT specializations."""
+    from humming import dtypes
+    from humming.jit.hip import TARGETS, build_target, compile_library
+    from humming.kernel.convert_weight import ConvertWeightKernel
+    from humming.kernel.dequant_weight import DequantKernel
+    from humming.kernel.pack_weight import PackWeightKernel
+    from humming.kernel.process_input import ProcessInputKernel
+    from humming.kernel.process_mxfp4 import ProcessMxfp4W4A8Kernel
+    from humming.kernel.quant_weight import QuantWeightKernel
+    from humming.kernel.repack_weight import RepackWeightKernel
+    from humming.kernel.unpack_weight import UnpackWeightKernel
+    from humming.ops.hip_gemm import compile_mixed
+
+    dest = Path(output_dir).resolve() if output_dir else ROOT / "humming" / "_native"
+    for arch in targets or TARGETS:
+        token = build_target.set(arch)
+        try:
+            artifacts = [compile_library(unit, arch) for unit in ("w4a8", "tops")]
+            kernels = [
+                DequantKernel(),
+                ProcessMxfp4W4A8Kernel(),
+                PackWeightKernel(num_bits=4),
+                UnpackWeightKernel(num_bits=4),
+                RepackWeightKernel(weight_bits=4, activation_bits=8, is_weight_packed=True),
+                ConvertWeightKernel(source_dtype=dtypes.uint4, target_dtype=dtypes.float4e0m3),
+                QuantWeightKernel(
+                    source_dtype=dtypes.bfloat16,
+                    target_dtype=dtypes.uint4,
+                    group_size=32,
+                    has_scale=True,
+                    use_e8m0_scale=False,
+                ),
+            ]
+            for dtype in ("int8", "float8e4m3", "float8e5m2", "float4e2m1", "float4e0m3", "float8e3m4"):
+                kernels.append(
+                    ProcessInputKernel(
+                        input_dtype=dtypes.bfloat16,
+                        hidden_size=256,
+                        quant_mode="dynamic_token",
+                        quant_dtype=dtype,
+                        threads_per_task=32,
+                        values_per_thread=8,
+                    )
+                )
+            for a, b in [
+                (dtypes.float16, dtypes.uint4),
+                (dtypes.bfloat16, dtypes.uint4),
+                (dtypes.float8e4m3, dtypes.float4e2m1),
+                (dtypes.float8e5m2, dtypes.float8e5m2),
+                (dtypes.float4e2m1, dtypes.float4e2m1),
+                (dtypes.float8e3m4, dtypes.uint4),
+                (dtypes.float4e0m3, dtypes.uint2),
+                (dtypes.int8, dtypes.uint8),
+                (dtypes.int4, dtypes.uint3),
+            ]:
+                artifacts.append(
+                    compile_mixed(a, b, dtypes.float32, dtypes.bfloat16, 0, False, arch, a.is_integer_type)
+                )
+            artifacts.extend(kernel.kernel_filename for kernel in kernels)
+            for path in artifacts:
+                target = dest / arch / path.parent.name / path.name
+                target.parent.mkdir(exist_ok=True, parents=True)
+                if path.resolve() != target.resolve():
+                    with tempfile.TemporaryDirectory(dir=target.parent) as temporary:
+                        staged = Path(temporary) / path.name
+                        shutil.copy2(path, staged)
+                        os.replace(staged, target)
+            print(f"{arch}: built {len(artifacts)} HIP libraries in {dest / arch}", flush=True)
+        finally:
+            build_target.reset(token)
+    return dest
+
+
+def build_native(output_dir: str | Path | None = None, hip_targets: tuple[str, ...] = ()) -> Path:
+    if torch.version.hip:
+        return build_hip(output_dir, hip_targets)
+    if hip_targets:
+        raise ValueError("HIP targets require a DTK/PyTorch HIP build environment")
     compiler = jit_utils.get_cpp_compiler()
     native_dir = (
         Path(output_dir).resolve()

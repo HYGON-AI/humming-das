@@ -122,6 +122,15 @@ def _get_heuristics_config(
     if isinstance(gemm_type, str):
         gemm_type = GemmType(gemm_type)
 
+    if layer_config.hip_arch:
+        tile_k = 32 if layer_config.a_dtype.is_integer_type and layer_config.b_dtype.is_integer_type else 16
+        cfg = {
+            "block_shape": (16, 64, tile_k),
+            "warp_shape": (16, 16, tile_k),
+            "mma_type": "mmac",
+            "use_stream_k": False,
+        }
+        return cfg if shape_m is not None else [(0, 1 << 30, cfg)]
     if use_f16_accum and layer_config.use_block_scaled_mma:
         raise ValueError("block-scaled layers require FP32 accumulation")
 

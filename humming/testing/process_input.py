@@ -159,7 +159,7 @@ def apply_scale_layout_ref(group_scales: torch.Tensor, use_m_major_input_scale: 
     if use_m_major_input_scale:
         pad_rows = round_up(rows, 4) - rows
         group_scales = torch.nn.functional.pad(group_scales, (0, 0, 0, pad_rows))
-        group_scales = group_scales.T.contiguous()
+        group_scales = group_scales.T.clone(memory_format=torch.contiguous_format)
     return group_scales
 
 
@@ -355,6 +355,12 @@ def skip_if_process_input_unsupported(quant_dtype=None, group_scale_dtype=None):
     if not torch.cuda.is_available():
         pytest.skip("CUDA is not available")
 
+    if torch.version.hip:
+        from humming.jit.hip import TARGETS
+
+        if torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(":")[0] in TARGETS:
+            return
+        pytest.skip("unsupported HIP target")
     major, minor = torch.cuda.get_device_capability()
     capability = major * 10 + minor
 
@@ -381,7 +387,7 @@ def unpack_group_scales(
     use_m_major_input_scale: bool = False,
 ) -> torch.Tensor:
     if use_m_major_input_scale:
-        group_scales = group_scales.T.contiguous()
+        group_scales = group_scales.T.clone(memory_format=torch.contiguous_format)
     group_scale_dtype = dtypes.DataType.from_any(group_scale_dtype)
     group_scales = group_scales.view(dtypes.torch_dtype_map[group_scale_dtype])
     return group_scales[:num_rows, :num_groups]

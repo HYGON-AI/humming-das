@@ -6,8 +6,8 @@ from humming.layer import HummingLayer
 pytestmark = pytest.mark.skipif(
     not torch.version.hip
     or not torch.cuda.is_available()
-    or torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx936",
-    reason="requires gfx936 HIP",
+    or torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] not in ("gfx936", "gfx938"),
+    reason="requires Hygon gfx936 or gfx938",
 )
 
 
@@ -22,9 +22,9 @@ def pack_weight(signed_weight, fmt):
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("rows", [0, 1, 19])
-def test_hip_dense_layer(rows, dtype):
+@pytest.mark.parametrize("n,k", [(69, 136), (128, 96)])
+def test_hip_dense_layer(rows, dtype, n, k):
     generator = torch.Generator().manual_seed(317)
-    n, k = 69, 136
     weights = torch.randint(-8, 8, (n, k), dtype=torch.int8, generator=generator)
     inputs = torch.randint(-128, 128, (rows, k), dtype=torch.int8, generator=generator)
     channel = torch.rand(n, 1, generator=generator) * 0.1
@@ -40,7 +40,7 @@ def test_hip_dense_layer(rows, dtype):
     torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("fmt", ["spark", "humming"])
+@pytest.mark.parametrize("fmt", ["spark", "humming", "mmac"])
 @pytest.mark.parametrize("flatten", [False, True])
 def test_hip_grouped_graph(fmt, flatten):
     from humming.ops import hip_w4a8_gemm
@@ -48,6 +48,8 @@ def test_hip_grouped_graph(fmt, flatten):
     generator = torch.Generator().manual_seed(251)
     experts, capacity, n = 4, 149, 35
     k = 130 if fmt == "spark" else 136
+    if fmt == "mmac":
+        n, k = 128, 96
     weights = torch.randint(-8, 8, (experts, n, k), dtype=torch.int8, generator=generator)
     activation = torch.randint(-128, 128, (experts, capacity, k), dtype=torch.int8, generator=generator)
     tokens = torch.rand(experts, capacity, 1, generator=generator)
@@ -56,6 +58,10 @@ def test_hip_grouped_graph(fmt, flatten):
         torch.bmm(activation.int(), weights.int().transpose(1, 2)).float() * tokens * channel.transpose(1, 2)
     ).bfloat16()
     weight = pack_weight(weights, fmt).cuda()
+    if fmt == "mmac":
+        from humming.ops.hip_w4a8 import pack_mmac_w4a8
+
+        weight = pack_mmac_w4a8(weight)
     x = activation.cuda()
     s = tokens.cuda()
     w_scale = channel.cuda()
@@ -147,3 +153,62 @@ def test_hip_masked_layer():
     expected = torch.full((4, 1), -123, dtype=torch.bfloat16)
     expected[2] = (x[2].int() @ weights[1].int().T).bfloat16()
     torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("mode", ["grouped_contiguous", "indexed"])
+def test_native_routing(mode):
+    from humming.testing.data import generate_moe_tensors
+
+    rng = torch.Generator().manual_seed(2048)
+    experts, rows, n, k, top_k, block = 4, 21, 128, 64, 2, 16
+    w = torch.randint(-8, 8, (experts, n, k), dtype=torch.int8, generator=rng)
+    x = torch.randint(-128, 128, (rows, k), dtype=torch.int8, generator=rng)
+    layer = HummingLayer(n, k, {"dtype": "int4"}, {"dtype": "int8"}, num_experts=experts).cuda()
+    layer.load_from_tensors({"weight": pack_weight(w, "humming"), "weight_scale": torch.ones(experts, n, 1)})
+    layer.transform()
+    scale = torch.ones(rows, device="cuda")
+
+    if mode == "grouped_contiguous":
+        offsets = [0, 0, 3, 21, 21]
+        args = {"expert_layout": torch.tensor(offsets, device="cuda")}
+        expected = torch.cat(
+            [
+                x[a:b].int() @ w[e].int().T
+                for e, (a, b) in enumerate(zip(offsets[:-1], offsets[1:], strict=True))
+            ]
+        )
+    else:
+        assignments = torch.rand(rows, experts, generator=rng).topk(top_k, dim=1).indices
+        _, _, sorted_ids, expert_ids, padded = generate_moe_tensors(assignments.cuda(), experts, mode, block)
+        args = {
+            "sorted_ids": sorted_ids,
+            "expert_ids": expert_ids,
+            "num_tokens_padded": padded,
+            "top_k": top_k,
+            "tuning_config": {"block_shape": [block, 64, 32]},
+        }
+        expected = torch.stack(
+            [x[i // top_k].int() @ w[e].int().T for i, e in enumerate(assignments.flatten())]
+        )
+
+    result = layer(x.cuda(), input_scale=scale, compute_config={"gemm_type": mode}, **args)
+    torch.testing.assert_close(result.cpu(), expected.bfloat16(), atol=0, rtol=0)
+
+
+def test_mmac_refresh_after_state_and_dtype_changes():
+    rng = torch.Generator().manual_seed(431)
+    n, k = 64, 32
+    layer = HummingLayer(n, k, {"dtype": "int4", "scale_dtype": "float32"}, {"dtype": "int8"})
+    w = torch.randint(-8, 8, (n, k), dtype=torch.int8, generator=rng)
+    scales = torch.rand(n, 1, generator=rng)
+    layer.load_from_tensors({"weight": pack_weight(w, "humming"), "weight_scale": scales})
+    layer.transform()
+    layer.cuda().bfloat16()
+    assert layer._hip_mmac_scale.dtype == torch.float32
+    assert set(layer.state_dict()) == {"weight", "weight_scale"}
+    w = -w.clamp_min(-7)
+    layer.load_state_dict({"weight": pack_weight(w, "humming"), "weight_scale": scales})
+    x = torch.randint(-100, 100, (3, k), dtype=torch.int8, generator=rng)
+    y = layer(x.cuda(), input_scale=torch.ones(3, device="cuda"))
+    expected = ((x.int() @ w.int().T).float() * scales.bfloat16().float().T).bfloat16()
+    torch.testing.assert_close(y.cpu(), expected, atol=0, rtol=0)

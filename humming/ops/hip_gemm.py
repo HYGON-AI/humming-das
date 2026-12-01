@@ -1,0 +1,294 @@
+"""Native wave64 GEMM over canonical Humming checkpoint words."""
+
+import ctypes
+import functools
+import json
+import math
+
+import torch
+from torch._subclasses.fake_tensor import FakeTensor
+
+from humming import dtypes
+from humming.config import LayerConfig
+from humming.jit.hip import LaunchConfig, compile_template, device_arch, launch_template, template_function
+from humming.ops.utils import register_op
+from humming.utils.math import ceil_div
+from humming.utils.weight import decode_e5m3_scale
+
+ROUTING = ("dense", "grouped_masked", "grouped_contiguous", "indexed")
+ACTIVATIONS = (
+    dtypes.float16,
+    dtypes.bfloat16,
+    dtypes.int8,
+    dtypes.int4,
+    dtypes.float8e4m3,
+    dtypes.float8e5m2,
+    dtypes.float8e3m4,
+    dtypes.float4e2m1,
+    dtypes.float4e0m3,
+)
+
+
+def use_w4a8_layout(c):
+    n, k = c.shape_n - c.pad_shape_n, c.shape_k - c.pad_shape_k
+    return (
+        c.a_dtype == dtypes.int8
+        and c.b_dtype == dtypes.uint4
+        and c.is_token_input_scale
+        and c.is_channel_weight_scale
+        and c.as_dtype == dtypes.float32
+        and not c.has_zero_point
+        and not c.has_bias
+        and not (c.is_tensor_weight_scale_2 or c.is_channel_weight_scale_2)
+        and n % 64 == 0
+        and k % 32 == 0
+        and 0 < k < 131072
+    )
+
+
+def prepare_weights(config, tensors):
+    from humming import ops
+
+    prepared = {"weight": tensors["weight"].contiguous()}
+    for name in ("weight_scale", "weight_scale_2", "zero_point", "bias"):
+        tensor = tensors.get(name)
+        if tensor is None:
+            continue
+        if name == "zero_point" and tensor.dtype == torch.int32:
+            tensor = ops.unpack_weight(tensor.transpose(-2, -1).contiguous(), config.b_dtype.num_bits)
+            tensor = tensor.transpose(-2, -1)
+        if name == "weight_scale" and config.bs_dtype == dtypes.float8e5m3:
+            tensor = decode_e5m3_scale(tensor)
+        prepared[name] = tensor.float().contiguous()
+    if use_w4a8_layout(config):
+        from humming.ops.hip_w4a8 import pack_mmac_w4a8
+
+        prepared["weight"] = pack_mmac_w4a8(prepared["weight"])
+    return prepared
+
+
+@functools.cache
+def compile_mixed(a, b, scale, out, mode, wide, arch, integer_mmac=False, metadata=""):
+    if a not in ACTIVATIONS or not 1 <= b.num_bits <= 8:
+        raise ValueError(f"unsupported DCU operand types {a}, {b}")
+    output = {dtypes.bfloat16: "hip_bfloat16", dtypes.float16: "half"}[out]
+    args = [
+        a.to_cpp_str(),
+        b.to_cpp_str(),
+        scale.to_cpp_str(),
+        output,
+        str(mode),
+        str(wide).lower(),
+        str(a == dtypes.bfloat16).lower(),
+        str(integer_mmac).lower(),
+    ]
+    expr = "humming::hip::mixed_gemm<" + ", ".join(args) + ">"
+    return compile_template("#include <humming/mma/hip/gemm.cuh>\n", expr, arch, metadata)
+
+
+@functools.lru_cache(maxsize=512)
+def _config(text):
+    values = json.loads(text)
+    values.pop("sublayer_name", None)
+    return LayerConfig(**values)
+
+
+def _check_count(tensor, count, dtype, name):
+    if tensor is None or tensor.numel() != count or tensor.dtype != dtype:
+        raise ValueError(f"expected {count} {dtype} values in {name}")
+
+
+@register_op("humming::hip_mixed_gemm_out", mutates_args=["outputs"])
+def _mixed_out(
+    inputs: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    outputs: torch.Tensor,
+    layer_config: str,
+    compute_config: str | None,
+    tuning_config: str | None,
+    input_scale: torch.Tensor | None,
+    input_scale_2: torch.Tensor | None,
+    zero_point: torch.Tensor | None,
+    bias: torch.Tensor | None,
+    weight_scale_2: torch.Tensor | None,
+    expert_layout: torch.Tensor | None,
+    sorted_ids: torch.Tensor | None,
+    expert_ids: torch.Tensor | None,
+    num_tokens_padded: torch.Tensor | None,
+    top_k: int,
+    kernel_path: str | None = None,
+) -> None:
+    if isinstance(inputs, FakeTensor):
+        return
+    c = _config(layer_config)
+    arch = device_arch(inputs.device)
+    if c.hip_arch != arch:
+        raise ValueError(f"weight configuration targets {c.hip_arch}, activations are on {arch}")
+    compute = json.loads(compute_config or "{}")
+    mode = ROUTING.index(compute.get("gemm_type", "dense"))
+    m_major = bool(compute.get("use_m_major_input_scale", False))
+    n, k = c.shape_n - c.pad_shape_n, c.shape_k - c.pad_shape_k
+    experts = c.num_experts or 1
+    a, w = c.a_dtype, c.b_dtype
+    if n <= 0 or k <= 0 or k * w.num_bits % 32:
+        raise ValueError("invalid packed weight dimensions")
+    prefix = (experts,) if c.num_experts else ()
+    if weight.shape != (*prefix, n, k * w.num_bits // 32) or weight.dtype != torch.int32:
+        raise ValueError("expected canonical INT32 checkpoint words")
+    if inputs.ndim != 2 or inputs.shape[-1] != k * min(a.num_bits, 8) // 8:
+        raise ValueError("invalid activation matrix shape")
+    if inputs.dtype != dtypes.torch_dtype_map.get(a, torch.uint8):
+        raise ValueError(f"unexpected activation storage type for {a}")
+    rows = inputs.size(0)
+    if mode in (1, 2):
+        top_k = 1
+    if top_k < 1 or (mode == 0 and top_k != 1):
+        raise ValueError("top_k applies only to indexed GEMM")
+    if outputs.shape != (rows * top_k, n) or outputs.dtype != dtypes.torch_dtype_map[c.c_dtype]:
+        raise ValueError("invalid GEMM output tensor")
+    if (mode == 0) == bool(c.num_experts):
+        raise ValueError("routing mode and expert dimension disagree")
+    if mode == 1 and rows % experts:
+        raise ValueError("masked layout requires equal expert capacities")
+    if (expert_layout is not None) != (mode in (1, 2)):
+        raise ValueError("unexpected presence of expert layout")
+    wide = False
+    if expert_layout is not None:
+        if expert_layout.shape != (experts + int(mode == 2),) or expert_layout.dtype not in (
+            torch.int32,
+            torch.int64,
+        ):
+            raise ValueError("invalid expert counts or offsets")
+        wide = expert_layout.dtype == torch.int64
+    route_block = 1
+    sorted_capacity = 0
+    blocks = min(ceil_div(rows, 16), 1024) if mode == 0 else 1
+    routing = (sorted_ids, expert_ids, num_tokens_padded)
+    if mode == 3:
+        if any(t is None or t.dtype != torch.int32 for t in routing):
+            raise ValueError("indexed routing requires INT32 metadata")
+        if sorted_ids.ndim != 1 or expert_ids.ndim != 1 or num_tokens_padded.numel() != 1:
+            raise ValueError("invalid indexed metadata")
+        blocks, sorted_capacity = expert_ids.numel(), sorted_ids.numel()
+        if tuning_config:
+            tuning = json.loads(tuning_config)
+            if isinstance(tuning, list):
+                tuning = next(entry[2] for entry in tuning if entry[0] < rows <= entry[1])
+            route_block = tuning["block_shape"][0]
+        elif blocks and sorted_capacity % blocks == 0:
+            route_block = sorted_capacity // blocks
+        if not route_block or blocks * route_block < sorted_capacity:
+            raise ValueError("pass the routing block_shape for overallocated buffers")
+    elif any(t is not None for t in routing):
+        raise ValueError("indexed metadata requires indexed routing")
+
+    wg, ag = c.weight_scale_group_size or k, c.input_scale_group_size or k
+    ng = n if c.is_tensor_weight_scale else (c.weight_scale_group_size_n or 1)
+    groups = ceil_div(k, wg)
+    _check_count(weight_scale, experts * ceil_div(n, ng) * groups, torch.float32, "weight scales")
+    optional = (
+        (zero_point, c.has_zero_point, experts * n * groups, "zero points"),
+        (bias, c.has_bias, experts * n, "bias"),
+        (
+            weight_scale_2,
+            c.is_tensor_weight_scale_2 or c.is_channel_weight_scale_2,
+            experts * (n if c.is_channel_weight_scale_2 else 1),
+            "secondary weight scales",
+        ),
+    )
+    for tensor, needed, count, name in optional:
+        if needed:
+            _check_count(tensor, count, torch.float32, name)
+        elif tensor is not None:
+            raise ValueError(f"unexpected {name}")
+    as_type = c.as_dtype or dtypes.float32
+    as_rows = 1 if c.is_tensor_input_scale else rows
+    if c.has_input_scale:
+        in_groups = ceil_div(k, ag)
+        width = ceil_div(in_groups, 4) if as_type.num_bits == 8 else in_groups
+        stride = ceil_div(rows, 4) * 4 if m_major and c.is_group_input_scale else as_rows
+        _check_count(
+            input_scale,
+            width * stride,
+            torch.int32 if as_type.num_bits == 8 else torch.float32,
+            "input scales",
+        )
+    elif input_scale is not None:
+        raise ValueError("unexpected input scales")
+    as2_rows = 1 if c.is_tensor_input_scale_2 else rows
+    if c.has_input_scale_2:
+        _check_count(input_scale_2, as2_rows, torch.float32, "secondary input scales")
+    elif input_scale_2 is not None:
+        raise ValueError("unexpected secondary input scales")
+    tensors = (
+        inputs,
+        weight,
+        weight_scale,
+        zero_point,
+        weight_scale_2,
+        bias,
+        input_scale,
+        input_scale_2,
+        outputs,
+        expert_layout,
+        *routing,
+    )
+    if any(t is not None and (not t.is_contiguous() or t.device != inputs.device) for t in tensors):
+        raise ValueError("GEMM tensors must be contiguous and on the same device")
+    if use_w4a8_layout(c):
+        from humming.ops.hip_w4a8 import hip_w4a8_gemm
+
+        hip_w4a8_gemm(
+            inputs,
+            weight,
+            input_scale.reshape(rows),
+            weight_scale,
+            outputs=outputs,
+            expert_layout=expert_layout,
+            gemm_type=ROUTING[mode],
+            sorted_ids=sorted_ids,
+            expert_ids=expert_ids,
+            num_tokens_padded=num_tokens_padded,
+            top_k=top_k,
+            block_size=route_block if mode == 3 else None,
+            output_dtype=outputs.dtype,
+            weight_format="mmac",
+        )
+        return
+    if not rows or not blocks:
+        return
+    if blocks > 65535 or experts > 65535 or max(n, k, rows * top_k, sorted_capacity) > 2**31 - 1:
+        raise ValueError("GEMM dimensions exceed HIP launch limits")
+    # An unsigned 8-bit code minus an arbitrary zero point may exceed INT8.
+    integer_mmac = a.is_integer_type and w.is_integer_type and not c.is_fp_zero_point
+    integer_mmac &= not c.has_zero_point or w.num_bits < 8
+    integer_mmac &= math.gcd(ag, wg) <= (2**31 - 1) // 16384
+    path = (
+        kernel_path
+        if kernel_path is not None and not wide
+        else compile_mixed(a, w, as_type, c.c_dtype, mode, wide, arch, integer_mmac)
+    )
+    grid = LaunchConfig()
+    grid.gridDimX, grid.gridDimY, grid.gridDimZ = ceil_div(n, 64), blocks, experts if mode != 3 else 1
+    grid.blockDimX = 256
+    grid.hStream = torch.cuda.current_stream(inputs.device).cuda_stream
+    scalar_args = [
+        rows,
+        n,
+        k,
+        experts,
+        top_k,
+        route_block,
+        sorted_capacity,
+        ag,
+        wg,
+        ng,
+        math.gcd(ag, wg),
+        n if c.is_channel_weight_scale_2 else 1,
+        as_rows,
+        as2_rows,
+    ]
+    args = [t.data_ptr() if t is not None else 0 for t in tensors] + scalar_args + [m_major]
+    types = [ctypes.c_void_p] * len(tensors) + [ctypes.c_int] * len(scalar_args) + [ctypes.c_bool]
+    launch_template(grid, template_function(path), (args, types), 0)

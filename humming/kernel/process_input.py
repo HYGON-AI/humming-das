@@ -101,7 +101,11 @@ class ProcessInputKernel(KernelRuntime, ProcessInputProblemConfig, ProcessInputT
         self.kernel_name = kernel_name
 
     def init_kernel(self):
-        if self.quant_dtype in UNDOCUMENTED_FP_DTYPES and not is_cubin_patch_enabled():
+        if (
+            torch.version.hip is None
+            and self.quant_dtype in UNDOCUMENTED_FP_DTYPES
+            and not is_cubin_patch_enabled()
+        ):
             raise ValueError(f"{self.quant_dtype} is disabled by HUMMING_DISABLE_PATCH_CUBIN=1")
         is_finalizer = isinstance(self, ProcessInputScaleKernel)
         if is_finalizer:
@@ -131,7 +135,10 @@ class ProcessInputKernel(KernelRuntime, ProcessInputProblemConfig, ProcessInputT
         self.code = CODE_TEMPLATE.render(**template_args)
         self.kernel_expr = kernel_expr
         self.prepare()
-        self.register_kernel()
+        from humming.jit.hip import build_target
+
+        if torch.version.hip is None or build_target.get() is None:
+            self.register_kernel()
 
     def postprocess_cubin(self, cubin_path: str):
         from humming.utils.cubin import patch_cubin

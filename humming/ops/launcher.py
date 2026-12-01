@@ -4,16 +4,28 @@ from humming.ops.utils import _prepare_output_arg, init_humming_launcher
 
 
 def register_kernel(cubin_path: str) -> tuple[int, str]:
+    if torch.version.hip:
+        from humming.jit.hip import register
+
+        return register(cubin_path, "gemm")
     init_humming_launcher()
     return torch.ops.humming.register_kernel(cubin_path)
 
 
 def register_process_input_kernel(cubin_path: str) -> tuple[int, str]:
+    if torch.version.hip:
+        from humming.jit.hip import register
+
+        return register(cubin_path, "process_input")
     init_humming_launcher()
     return torch.ops.humming.register_process_input_kernel(cubin_path)
 
 
 def get_kernel_smem_size(kernel_id: int) -> int:
+    if torch.version.hip:
+        from humming.jit.hip import static_smem
+
+        return static_smem(kernel_id)
     init_humming_launcher()
     return torch.ops.humming.get_kernel_smem_size(kernel_id)
 
@@ -39,6 +51,33 @@ def launch_kernel(
     valid_shape_m: int = 0,
 ) -> torch.Tensor:
     assert weight_scale is not None, "weight_scale is required (a lone scale also rides this slot)"
+    if torch.version.hip:
+        from humming.jit.hip import registered_config
+        from humming.ops.gemm import humming_gemm
+
+        meta = registered_config(configs, valid_shape_m or inputs.size(0))
+        return humming_gemm(
+            layer_config=meta["layer"],
+            compute_config=meta["compute"],
+            tuning_config=meta["tuning"],
+            inputs=inputs,
+            weight=weight,
+            weight_scale=weight_scale,
+            weight_scale_2=weight_scale_2,
+            input_scale=input_scale,
+            input_scale_2=input_scale_2,
+            zero_point=zero_point,
+            bias=bias,
+            outputs=outputs,
+            sorted_ids=sorted_ids,
+            expert_ids=expert_ids,
+            num_tokens_padded=num_tokens_padded,
+            expert_layout=expert_layout,
+            locks=locks,
+            top_k=top_k,
+            valid_shape_m=valid_shape_m,
+            _hip_kernel_path=meta["path"],
+        )
     if isinstance(configs, list):
         configs = torch.tensor(configs, dtype=torch.int64, device="cpu")
 

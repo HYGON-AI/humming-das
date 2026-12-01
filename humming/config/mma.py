@@ -118,6 +118,8 @@ SF_DTYPE_MAP = {
 
 
 def get_default_mma_type(layer_config):
+    if getattr(layer_config, "hip_arch", None):
+        return MmaType.MMAC
     if layer_config.sm_version // 10 == 9 and layer_config.a_dtype != dtypes.int4:
         return MmaType.WGMMA
     if layer_config.use_block_scaled_mma and layer_config.sm_version // 10 == 12:

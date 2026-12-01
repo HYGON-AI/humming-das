@@ -1,6 +1,10 @@
 #pragma once
 
+#ifdef __HIPCC__
+#include <humming/kernel/process_input/hip.cuh>
+#else
 #include <humming/utils/all.cuh>
+#endif
 
 
 template <
@@ -53,7 +57,7 @@ CUDA_INLINE void hadamard(float *values, float *shared) {
     float sign = low ? 1.f : -1.f;
     PRAGMA_UNROLL
     for (uint32_t value = 0; value < kValuesPerLane; value++) {
-      float other = __shfl_xor_sync(kActive, values[value], partner, kShuffleWidth);
+      float other = humming_shuffle_xor(kActive, values[value], partner, kShuffleWidth);
       values[value] = fmaf(values[value], sign, other);
     }
   }
@@ -73,7 +77,11 @@ CUDA_INLINE void hadamard(float *values, float *shared) {
       for (uint32_t value = 0; value < kValuesPerLane; value++)
         shared[own + value] = values[value];
       if constexpr (kTileBarriers && kTiles > 1 && kTiles < 16) {
+#ifdef __HIPCC__
+        __syncthreads();
+#else
         asm volatile("bar.sync %0, %1;" : : "r"(barrier), "r"(kLanes) : "memory");
+#endif
       } else {
         __syncthreads();
       }
@@ -83,7 +91,11 @@ CUDA_INLINE void hadamard(float *values, float *shared) {
         values[value] = fmaf(values[value], sign, partner_value);
       }
       if constexpr (kTileBarriers && kTiles > 1 && kTiles < 16) {
+#ifdef __HIPCC__
+        __syncthreads();
+#else
         asm volatile("bar.sync %0, %1;" : : "r"(barrier), "r"(kLanes) : "memory");
+#endif
       } else {
         __syncthreads();
       }

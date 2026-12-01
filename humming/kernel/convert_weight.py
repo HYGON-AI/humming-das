@@ -3,10 +3,10 @@ import dataclasses
 import math
 from typing import ClassVar
 
-import cuda.bindings.driver as cbd
 import torch
 
 from humming import dtypes
+from humming.jit.driver import driver as cbd
 from humming.jit.runtime import KernelRuntime
 
 

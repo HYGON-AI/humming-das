@@ -66,7 +66,11 @@ struct ProcessInputContext : Config, TuningConfig {
   static_assert(kQuantize || !kStaticTensorScale);
   static_assert(kQuantize || kPhase == ProcessInputQuantizationPhase::Fused);
   static_assert(kQuantize || !kUseMMajorInputScale);
+#ifdef __HIPCC__
+  static_assert(!kUseTilePartition || (!kFusedGroupToken && (!kDynamicTokenMode || kPhase != ProcessInputQuantizationPhase::Fused)));
+#else
   static_assert(!kUseTilePartition || (!kDynamicTokenMode && !kFusedGroupToken));
+#endif
   static_assert(!kFusedGroupToken || kPhase == ProcessInputQuantizationPhase::Fused);
   static_assert(!kUseTilePartition || kTokensPerBlock == 1);
   static_assert(!kScatterSingleOutput || kLayout == ProcessInputLayoutType::Scatter);

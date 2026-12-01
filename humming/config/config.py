@@ -32,6 +32,7 @@ def _cuda_compiler_version(compiler_cls):
 @dataclasses.dataclass(kw_only=True, unsafe_hash=True)
 class LayerConfig(BaseHummingConfig):
     sm_version: int | None = None
+    hip_arch: str | None = None
 
     # shape config
     shape_n: int
@@ -285,6 +286,8 @@ class LayerConfig(BaseHummingConfig):
         return False
 
     def __post_init__(self):
+        if self.hip_arch is None and self.sm_version is None and torch.version.hip:
+            self.hip_arch = current_device.hip_arch
         if self.sm_version is None:
             self.sm_version = current_device.sm_version
 
@@ -350,6 +353,22 @@ class LayerConfig(BaseHummingConfig):
         assert self.has_input_scale == (self.a_dtype.num_bits != 16)
         assert self.is_group_input_scale == (self.input_scale_group_size > 0)
         self.bs_dtype = self.bs_dtype or self.c_dtype
+        if self.hip_arch:
+            from humming.jit.hip import TARGETS
+
+            if self.hip_arch not in TARGETS:
+                raise ValueError(f"unsupported HIP target {self.hip_arch}")
+            if self.as_dtype is None and self.has_input_scale:
+                self.as_dtype = (
+                    dtypes.float8e4m3
+                    if self.input_quant_mode == InputQuantizationMode.DynamicGroupToken
+                    else dtypes.float32
+                )
+            self.use_int_weight_scale = self.use_fused_e8m0_scale = self.use_packed_k_layout = False
+            self._update_weight_scale_flags()
+            if type(self) is LayerConfig:
+                self._config_str = self.to_str()
+            return
         dtype_compatibility_error = get_dtype_compatibility_error(self.a_dtype, self.c_dtype, self.bs_dtype)
         if dtype_compatibility_error is not None:
             raise ValueError(dtype_compatibility_error)
@@ -475,7 +494,12 @@ class LayerConfig(BaseHummingConfig):
         super().__setattr__(name, value)
 
     def check_device(self, device: int | torch.device) -> None:
-        actual_sm = DeviceInfo(device).sm_version
+        info = DeviceInfo(device)
+        if self.hip_arch:
+            if getattr(info, "hip_arch", None) != self.hip_arch:
+                raise RuntimeError(f"LayerConfig targets {self.hip_arch}, device is {info.name}")
+            return
+        actual_sm = info.sm_version
         if actual_sm != self.sm_version:
             raise RuntimeError(
                 f"LayerConfig targets sm{self.sm_version}, but the input is on sm{actual_sm}; "
@@ -616,7 +640,7 @@ class TuningConfig(BaseHummingConfig):
     def mma_type_id(self):
         assert self.mma_type is not None
         value = self.mma_type.value.lower()
-        return ["mma", "wgmma", "umma", "mxmma"].index(value)
+        return ["mma", "wgmma", "umma", "mxmma", "mmac"].index(value)
 
     @property
     def mxmma_native_mixed(self) -> bool:

@@ -1,10 +1,27 @@
 #pragma once
 
+#ifdef __HIPCC__
+#include <hip/hip_bf16.h>
+#include <hip/hip_fp16.h>
+using nv_bfloat16 = __hip_bfloat16;
+using nv_bfloat162 = __hip_bfloat162;
+__device__ __forceinline__ nv_bfloat162 __float2bfloat162_rn(float x) {
+  return __float22bfloat162_rn(make_float2(x, x));
+}
+__device__ __forceinline__ nv_bfloat162 __floats2bfloat162_rn(float x, float y) {
+  return __float22bfloat162_rn(make_float2(x, y));
+}
+#else
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
+#endif
 #include <humming/datatype/dtypes.cuh>
+#ifdef __HIPCC__
+#include <humming/utils/base.cuh>
+#else
 #include <humming/utils/all.cuh>
+#endif
 
 
 template <class ElementC>

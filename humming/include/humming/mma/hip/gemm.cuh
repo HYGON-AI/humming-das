@@ -1,0 +1,233 @@
+#pragma once
+
+#include <hip/hip_bfloat16.h>
+#include <hip/hip_fp16.h>
+#include <humming/datatype/dtypes.cuh>
+#include <humming/mma/hip/mmac.cuh>
+
+namespace humming::hip {
+using F32x4 = float __attribute__((ext_vector_type(4)));
+using F16x4 = _Float16 __attribute__((ext_vector_type(4)));
+using B16x4 = short __attribute__((ext_vector_type(4)));
+
+template <bool bf16>
+__device__ __forceinline__ F32x4 mmac_f16(F16x4 a, F16x4 b, F32x4 c) {
+#if defined(__gfx936__)
+  if constexpr (bf16) return __builtin_amdgcn_mmac_f32_16x16x16bf16(__builtin_bit_cast(B16x4, a), __builtin_bit_cast(B16x4, b), c);
+  return __builtin_amdgcn_mmac_f32_16x16x16f16(a, b, c);
+#elif defined(__gfx938__)
+  if constexpr (bf16) return __builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts(__builtin_bit_cast(B16x4, a), __builtin_bit_cast(B16x4, b), c, false, false);
+  return __builtin_hcu_mmac_f32_16x16x16_f16_lit_lts(a, b, c, false, false);
+#else
+  __builtin_unreachable();
+#endif
+}
+
+template <typename T>
+__device__ __forceinline__ float decode(unsigned code) {
+  if constexpr (T::kIsIntegerType) {
+    return static_cast<float>(code);
+  } else {
+    constexpr unsigned bits = T::kExponentBits + T::kMantissaBits;
+    constexpr unsigned mask = (1u << bits) - 1;
+    const bool negative = T::kIsSigned && (code & (1u << bits));
+    const unsigned magnitude = code & mask;
+    if constexpr (T::kExponentBits == 0) return negative ? -float(magnitude) : float(magnitude);
+    else {
+      constexpr int bias = (1 << (T::kExponentBits - 1)) - 1;
+      const int exp = magnitude >> T::kMantissaBits;
+      constexpr int unit = 1 << T::kMantissaBits;
+      float x = ldexpf((exp ? unit : 0) + (magnitude & (unit - 1)), max(exp, 1) - bias - int(T::kMantissaBits));
+      return negative ? -x : x;
+    }
+  }
+}
+
+template <int bits>
+__device__ __forceinline__ unsigned unpack(const uint32_t *words, int index) {
+  uint64_t bit = uint64_t(index) * bits;
+  unsigned shift = bit % 32;
+  unsigned value = words[bit / 32] >> shift;
+  if constexpr (32 % bits != 0) {
+    if (shift + bits > 32) value |= words[bit / 32 + 1] << (32 - shift);
+  }
+  return value & ((1u << bits) - 1);
+}
+
+template <typename A>
+__device__ __forceinline__ float load_activation(const void *input, int64_t index) {
+  if constexpr (std::is_same_v<A, Float16>) return static_cast<const half *>(input)[index];
+  else if constexpr (std::is_same_v<A, BFloat16>) return static_cast<const hip_bfloat16 *>(input)[index];
+  else {
+    constexpr int per_byte = 8 / A::kBits;
+    unsigned value = static_cast<const uint8_t *>(input)[index / per_byte];
+    unsigned code = (value >> (index % per_byte * A::kBits)) & ((1u << A::kBits) - 1);
+    if constexpr (A::kIsIntegerType) return int(code ^ (1u << (A::kBits - 1))) - int(1u << (A::kBits - 1));
+    else return decode<A>(code);
+  }
+}
+
+template <typename T>
+__device__ __forceinline__ float input_scale(const void *scale, int64_t row, int rows, int group, int groups, bool m_major) {
+  if (!scale) return 1.f;
+  const int64_t stride = (int64_t(rows) + 3) / 4 * 4;
+  if constexpr (std::is_same_v<T, Float32>) {
+    return static_cast<const float *>(scale)[m_major ? group * stride + row : row * groups + group];
+  } else {
+    auto index = m_major ? (group / 4 * stride + row) * 4 + group % 4 : row * ((groups + 3) / 4 * 4) + group;
+    unsigned code = static_cast<const uint8_t *>(scale)[index];
+    if constexpr (std::is_same_v<T, Float8E8M0>) return ldexpf(1.f, int(code) - 127);
+    else return decode<T>(code);
+  }
+}
+
+template <bool bf16>
+__device__ __forceinline__ _Float16 operand(float x) {
+  if constexpr (bf16) return __builtin_bit_cast(_Float16, hip_bfloat16(x));
+  return static_cast<_Float16>(x);
+}
+
+template <typename W>
+__device__ __forceinline__ float unpack_weight(const uint32_t *row, int index, const float *zp,
+    int64_t channel, int groups, int wg) {
+  float v = decode<W>(unpack<W::kBits>(row, index));
+  if (zp) return v - zp[channel * groups + index / wg];
+  if constexpr (W::kIsIntegerType) v -= float(1u << (W::kBits - 1));
+  return v;
+}
+
+// Each wave produces 16x16 outputs. Low-bit weights remain packed in global
+// memory. Accumulate each quantization group before applying FP32 scales.
+template <class A, class W, class AS, class Out, int mode, bool wide_layout, bool use_bf16, bool integer_mmac>
+__global__ void mixed_gemm(const void *input, const uint32_t *weight, const float *ws, const float *zp,
+    const float *ws2, const float *bias, const void *as, const float *as2, Out *output,
+    const void *layout_ptr, const int *sorted, const int *expert_ids, const int *padded,
+    int rows, int n, int k, int experts, int top_k, int route_block, int sorted_capacity,
+    int ag, int wg, int ng, int step_size, int ws2_width, int as_rows, int as2_rows, bool m_major) {
+  const int lane = threadIdx.x % 64, r = lane % 16, g = lane / 16;
+  const int col_start = (blockIdx.x * 4 + threadIdx.x / 64) * 16;
+  if (col_start >= n) return;
+  const int operand_col = col_start + r;
+  int expert = blockIdx.z;
+  int64_t first = 0, live = rows;
+  using Index = std::conditional_t<wide_layout, int64_t, int>;
+  const auto *layout = static_cast<const Index *>(layout_ptr);
+  if constexpr (mode == 1) {
+    const int capacity = rows / experts;
+    first = int64_t(expert) * capacity;
+    live = min(int64_t(capacity), int64_t(layout[expert]));
+  } else if constexpr (mode == 2) {
+    first = max(int64_t(0), int64_t(layout[expert]));
+    live = min(live, int64_t(layout[expert + 1])) - first;
+  } else if constexpr (mode == 3) {
+    first = int64_t(blockIdx.y) * route_block;
+    live = min(int64_t(route_block), min(sorted_capacity, *padded) - first);
+    if (live <= 0) return;
+    expert = expert_ids[blockIdx.y];
+    if (expert < 0 || expert >= experts) return;
+  }
+  int groups = (k + wg - 1) / wg, in_groups = (k + ag - 1) / ag;
+  int64_t scale_base = int64_t(expert) * ((n + ng - 1) / ng) * groups;
+  const int64_t b_row = int64_t(expert) * n + operand_col;
+  for (int64_t m = mode == 3 ? 0 : blockIdx.y * 16; m < live; m += mode == 3 ? 16 : gridDim.y * 16) {
+    int64_t out_row = first + m + r;
+    bool active = m + r < live;
+    if constexpr (mode == 3) {
+      out_row = active ? sorted[out_row] : -1;
+      active = out_row >= 0 && out_row < int64_t(rows) * top_k;
+    }
+    int64_t in_row = active ? (mode == 3 ? out_row / top_k : out_row) : 0;
+    F32x4 sum{};
+    for (int start = 0; start < k; start += step_size) {
+      F32x4 partial{};
+      int end = min(k, start + step_size);
+      const uint32_t *weights = weight + (operand_col < n ? b_row * (int64_t(k) * W::kBits / 32) : 0);
+      if constexpr (integer_mmac) {
+        I32x4 iacc{};
+        for (int pos = start; pos < end; pos += 32) {
+          uint64_t av = 0, bv = 0;
+#pragma unroll
+          for (int j = 0; j < 8; ++j) {
+            int ix = pos + g * 8 + j;
+            if (ix < end) {
+              if (active) av |= uint64_t(uint8_t(int(load_activation<A>(input, in_row * k + ix)))) << (8 * j);
+              if (operand_col < n) bv |= uint64_t(uint8_t(int(unpack_weight<W>(weights, ix, zp, b_row, groups, wg)))) << (8 * j);
+            }
+          }
+          iacc = mmac_i8(__builtin_bit_cast(I32x2, av), __builtin_bit_cast(I32x2, bv), iacc);
+        }
+        partial = __builtin_convertvector(iacc, F32x4);
+      }
+#if defined(__gfx938__)
+      else if constexpr (std::is_same_v<A, Float8E4M3> && (std::is_same_v<W, Float8E4M3> || std::is_same_v<W, Float4E2M1>)) {
+        // Both codebooks are exactly representable as E4M3. Floating zero
+        // points require the higher precision path below.
+        if (!zp) {
+          for (int pos = start; pos < end; pos += 32) {
+            uint64_t av = 0, bv = 0;
+#pragma unroll
+            for (int j = 0; j < 8; j += 2) {
+              int ix = pos + g * 8 + j;
+              float pair[2] = {};
+#pragma unroll
+              for (int t = 0; t < 2; ++t) {
+                if (ix + t < end) {
+                  if (active) av |= uint64_t(static_cast<const uint8_t *>(input)[in_row * k + ix + t]) << (8 * (j + t));
+                  if (operand_col < n) pair[t] = decode<W>(unpack<W::kBits>(weights, ix + t));
+                }
+              }
+              auto packed = __builtin_hcu_cvt_pk_fp8_f32(pair[0], pair[1], 0, false);
+              bv |= uint64_t(uint16_t(packed)) << (8 * j);
+            }
+            partial = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(
+                __builtin_bit_cast(I32x2, av), __builtin_bit_cast(I32x2, bv), partial, false, false);
+          }
+        }
+      }
+#endif
+      bool use_half = !integer_mmac;
+#if defined(__gfx938__)
+      if constexpr (std::is_same_v<A, Float8E4M3> && (std::is_same_v<W, Float8E4M3> || std::is_same_v<W, Float4E2M1>))
+        use_half = zp != nullptr;
+#endif
+      if (use_half) {
+        for (int pos = start; pos < end; pos += 16) {
+          F16x4 av{}, bv{};
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            int ix = pos + g * 4 + j;
+            if (ix < end) {
+              if (active) av[j] = operand<use_bf16>(load_activation<A>(input, in_row * k + ix));
+              if (operand_col < n) {
+                float v = unpack_weight<W>(weights, ix, zp, b_row, groups, wg);
+                bv[j] = operand<use_bf16>(v);
+              }
+            }
+          }
+          partial = mmac_f16<use_bf16>(av, bv, partial);
+        }
+      }
+      float i_scale = as_rows == 1 && in_groups == 1 && as ? *static_cast<const float *>(as)
+                                                           : input_scale<AS>(as, in_row, rows, start / ag, in_groups, m_major);
+#pragma unroll
+      for (int t = 0; t < 4; ++t) {
+        int col = col_start + g + 4 * t;
+        if (col < n) sum[t] += partial[t] * i_scale * ws[scale_base + int64_t(col / ng) * groups + start / wg];
+      }
+    }
+    if (active) {
+#pragma unroll
+      for (int t = 0; t < 4; ++t) {
+        int col = col_start + g + 4 * t;
+        if (col < n) {
+          float v = sum[t];
+          if (as2) v *= as2[as2_rows == 1 ? 0 : in_row];
+          if (ws2) v *= ws2[int64_t(expert) * ws2_width + (ws2_width == 1 ? 0 : col)];
+          if (bias) v += bias[int64_t(expert) * n + col];
+          output[out_row * n + col] = static_cast<Out>(v);
+        }
+      }
+    }
+  }
+}
+} // namespace humming::hip

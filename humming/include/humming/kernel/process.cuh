@@ -1,5 +1,9 @@
 
+#ifdef __HIPCC__
+#include <humming/utils/base.cuh>
+#else
 #include <humming/utils/all.cuh>
+#endif
 
 template <uint32_t kNumBitsB, uint32_t kNumBitsA, bool kUseNativeDequant>
 CUDA_INLINE void humming_pack_weight(uint32_t *in_arr, uint32_t *out_arr, uint32_t interleave_mode) {

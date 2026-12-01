@@ -46,7 +46,7 @@ def _resolve_use_pdl(
 ) -> bool:
     if use_pdl is not None:
         return use_pdl
-    if not inputs.is_cuda:
+    if torch.version.hip or not inputs.is_cuda:
         return False
 
     heuristics = get_heuristics_class(inputs.device)

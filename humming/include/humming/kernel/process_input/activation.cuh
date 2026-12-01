@@ -1,10 +1,25 @@
 #pragma once
 
+#ifdef __HIPCC__
+#include <humming/kernel/process_input/hip.cuh>
+#else
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
 #include <humming/utils/all.cuh>
+#endif
 
+
+// Preserve CUDA's 32-lane subgroup convention on a wave64 DCU.
+#ifdef __HIPCC__
+#define humming_shuffle_xor(mask, value, lane, ...) __shfl_xor(value, lane, ##__VA_ARGS__)
+#define humming_shuffle_down(mask, value, lane, ...) __shfl_down(value, lane, ##__VA_ARGS__)
+#define humming_shuffle_idx(mask, value, lane, ...) __shfl(value, lane, ##__VA_ARGS__)
+#else
+#define humming_shuffle_xor __shfl_xor_sync
+#define humming_shuffle_down __shfl_down_sync
+#define humming_shuffle_idx __shfl_sync
+#endif
 
 enum class ActivationType : uint32_t {
   None = 0,
@@ -29,9 +44,14 @@ CUDA_INLINE void load_values(float *values, const SourceType *input) {
       PRAGMA_UNROLL
       for (uint32_t word = 0; word < kValuesPerLoad / 2; word++) {
         uint32_t low, high;
+#ifdef __HIPCC__
+        low = words[word] << 16;
+        high = words[word] & 0xffff0000;
+#else
         asm("shl.b32 %0, %2, 16; and.b32 %1, %2, 0xffff0000;"
             : "=&r"(low), "=&r"(high)
             : "r"(words[word]));
+#endif
         values[value + word * 2] = __uint_as_float(low);
         values[value + word * 2 + 1] = __uint_as_float(high);
       }

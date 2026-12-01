@@ -39,7 +39,7 @@ Full charts, setups, and software versions are in the [launch blog](https://vllm
 
 ## Support Matrix
 
-This fork supports W4A8 dense and grouped-masked GEMM on Hygon gfx936. See the [gfx936 usage and packing conventions](docs/gfx936.md).
+This fork includes a DTK/HIP backend for Hygon gfx936 and gfx938. See [DCU build instructions, kernel coverage, and weight formats](docs/gfx936.md).
 
 | Activation Type | Supported Devices | Supported Weight Types |
 | :--- | :--- | :--- |

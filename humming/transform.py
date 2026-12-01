@@ -84,7 +84,7 @@ def prepare_layer_config(
     b_dtype = weight_schema.b_dtype
     a_dtype = input_schema.a_dtype or f16_dtype
     is_e0m_weight = b_dtype.is_floating_point_type and b_dtype.exponent_bits == 0
-    if a_dtype.is_integer_type and is_e0m_weight:
+    if not torch.version.hip and a_dtype.is_integer_type and is_e0m_weight:
         if tensors is None:
             raise ValueError("tensors are required to prepare E0M weights for integer activations")
         midpoint = 1 << (b_dtype.num_bits - 1)
@@ -105,11 +105,12 @@ def prepare_layer_config(
         and weight_schema.weight_scale_type == WeightScaleType.GROUP
     )
     weight_scale_2_type = weight_schema.weight_scale_2_type
-    if use_channel_scale_2:
+    if use_channel_scale_2 and not torch.version.hip:
         weight_scale_2_type = WeightScale2Type.CHANNEL
 
     config_kwargs = dict(
         sm_version=sm_version,
+        hip_arch=info.hip_arch if torch.version.hip else None,
         a_dtype=input_schema.a_dtype or f16_dtype,
         b_dtype=b_dtype,
         bs_dtype=weight_schema.bs_dtype or f16_dtype,
@@ -123,7 +124,11 @@ def prepare_layer_config(
         num_experts=num_experts or 0,
         has_bias=has_bias,
         input_scale_group_size=input_schema.input_scale_group_size,
-        weight_scale_group_size=get_kernel_weight_scale_group_size(weight_schema, input_schema, a_dtype),
+        weight_scale_group_size=(
+            weight_schema.weight_scale_group_size
+            if torch.version.hip
+            else get_kernel_weight_scale_group_size(weight_schema, input_schema, a_dtype)
+        ),
         weight_scale_group_size_n=weight_schema.weight_scale_group_size_n,
         weight_scale_type=weight_schema.weight_scale_type,
         weight_scale_2_type=weight_scale_2_type,
@@ -200,6 +205,9 @@ def prepare_and_transform_humming_tensors(
 
 
 def check_and_pad_tensors(config: LayerConfig, tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    if config.hip_arch:
+        # MMAC masks logical tails. Keep checkpoint strides and group boundaries.
+        return tensors.copy()
     tensors = tensors.copy()
     regroup_weight_scale_tensors(config, tensors)
     schema = HummingWeightSchema(
@@ -547,6 +555,8 @@ def prepare_fp16_e8m0_scale(
     config: LayerConfig, tensors: dict[str, torch.Tensor]
 ) -> tuple[LayerConfig, dict[str, torch.Tensor]]:
     """Extract a tensor scale only when E8M0 exceeds the padded E5M0 range."""
+    if config.hip_arch:
+        return config, tensors
     use_e5m0 = config.bs_dtype == dtypes.float8e8m0 and config.c_dtype == dtypes.float16
     use_e5m0 &= not config.use_fused_e8m0_scale and not config.use_block_scaled_mma
     if not use_e5m0 or config.is_tensor_weight_scale:
@@ -697,6 +707,10 @@ def transform_humming_tensors(
     already_padded: bool = False,
     allow_inplace: bool = False,
 ) -> dict[str, torch.Tensor]:
+    if config.hip_arch:
+        from humming.ops.hip_gemm import prepare_weights
+
+        return prepare_weights(config, tensors)
     if not already_padded:
         tensors = check_and_pad_tensors(config, tensors)
     else:

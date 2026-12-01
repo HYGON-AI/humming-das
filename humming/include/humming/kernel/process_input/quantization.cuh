@@ -1,9 +1,13 @@
 #pragma once
 
+#ifdef __HIPCC__
+#include <humming/kernel/process_input/hip.cuh>
+#else
 #include <cuda_fp8.h>
 
 #include <humming/datatype/dtypes.cuh>
 #include <humming/utils/all.cuh>
+#endif
 
 
 template <uint32_t kBytes>
@@ -51,9 +55,13 @@ CUDA_INLINE float decode_scale(ScaleStorage<ScaleType> encoded) {
   if constexpr (std::is_same<ScaleType, Float32>::value) {
     return encoded;
   } else if constexpr (std::is_same<ScaleType, Float8E4M3>::value) {
+#ifdef __HIPCC__
+    return humming::hip::decode_e4m3(encoded);
+#else
     __nv_fp8_e4m3 value;
     value.__x = encoded;
     return static_cast<float>(value);
+#endif
   } else if constexpr (std::is_same<ScaleType, M3BFloat16>::value) {
     return __uint_as_float(static_cast<uint32_t>(encoded) << 16);
   } else {
@@ -68,9 +76,14 @@ CUDA_INLINE ScaleStorage<ScaleType> encode_scale(float value) {
   if constexpr (std::is_same<ScaleType, Float32>::value) {
     return value;
   } else if constexpr (std::is_same<ScaleType, Float8E4M3>::value) {
+#ifdef __HIPCC__
+    uint8_t code = humming::hip::encode<Float8E4M3>(value);
+    return code < 126 && humming::hip::decode_e4m3(code) < value ? code + 1 : code;
+#else
     auto encoded = static_cast<__nv_fp8_e4m3>(value);
     if (static_cast<float>(encoded) < value && encoded.__x < 0x7Eu) ++encoded.__x;
     return encoded.__x;
+#endif
   } else if constexpr (std::is_same<ScaleType, M3BFloat16>::value) {
     uint32_t bits = __float_as_uint(value);
     bits = (bits + 0x000FFFFFu) & 0xFFF00000u;
@@ -123,7 +136,7 @@ CUDA_INLINE float warp_max(float value) {
 #else
   PRAGMA_UNROLL
   for (uint32_t step = 1; step < 32; step <<= 1)
-    value = fmaxf(value, __shfl_xor_sync(0xFFFFFFFFu, value, step));
+    value = fmaxf(value, humming_shuffle_xor(0xFFFFFFFFu, value, step, 32));
   return value;
 #endif
 }
@@ -135,7 +148,7 @@ CUDA_INLINE uint32_t warp_max(uint32_t value) {
 #else
   PRAGMA_UNROLL
   for (uint32_t step = 1; step < 32; step <<= 1)
-    value = max(value, __shfl_xor_sync(0xFFFFFFFFu, value, step));
+    value = max(value, humming_shuffle_xor(0xFFFFFFFFu, value, step, 32));
   return value;
 #endif
 }
@@ -172,7 +185,11 @@ CUDA_INLINE void sync_slice_threads() {
 
   if constexpr (kSlices > 1 && kSlices < 16) {
     uint32_t barrier = (threadIdx.x - kWarpOffset * 32) / kSyncThreads + 1;
+#ifdef __HIPCC__
+        __syncthreads();
+#else
     asm volatile("bar.sync %0, %1;" : : "r"(barrier), "r"(kSyncThreads) : "memory");
+#endif
   } else {
     __syncthreads();
   }
@@ -204,7 +221,7 @@ CUDA_INLINE float group_absmax(const float *values, float *shared) {
   if constexpr (kLanes < 32) {
     PRAGMA_UNROLL
     for (uint32_t step = 1; step < kLanes; step <<= 1)
-      maximum = fmaxf(maximum, __shfl_xor_sync(0xFFFFFFFFu, maximum, step, kLanes));
+      maximum = fmaxf(maximum, humming_shuffle_xor(0xFFFFFFFFu, maximum, step, kLanes));
   } else {
     maximum = warp_max(maximum);
   }
@@ -270,7 +287,7 @@ CUDA_INLINE float token_group_scale_max(float group_scale, float *shared) {
 #else
     PRAGMA_UNROLL
     for (uint32_t step = kGroupLanes; step < 32; step <<= 1)
-      group_scale = fmaxf(group_scale, __shfl_xor_sync(0xFFFFFFFFu, group_scale, step));
+      group_scale = fmaxf(group_scale, humming_shuffle_xor(0xFFFFFFFFu, group_scale, step, 32));
 #endif
   }
 
@@ -288,7 +305,7 @@ CUDA_INLINE float token_group_scale_max(float group_scale, float *shared) {
 #else
     PRAGMA_UNROLL
     for (uint32_t step = 1; step < kWarpsPerToken; step <<= 1)
-      group_scale = fmaxf(group_scale, __shfl_xor_sync(0xFFFFFFFFu, group_scale, step, kWarpsPerToken));
+      group_scale = fmaxf(group_scale, humming_shuffle_xor(0xFFFFFFFFu, group_scale, step, kWarpsPerToken));
 #endif
   }
   return group_scale;
@@ -317,6 +334,9 @@ constexpr float target_maximum() {
 
 template <class TargetType, uint32_t kValues>
 CUDA_INLINE void pack_float(const float *values, uint8_t *packed) {
+#ifdef __HIPCC__
+  humming::hip::pack_float<TargetType, kValues>(values, packed);
+#else
   constexpr bool kFp8 = std::is_same<TargetType, Float8E3M4>::value || std::is_same<TargetType, Float8E4M3>::value || std::is_same<TargetType, Float8E5M2>::value;
   constexpr bool kFp4 = std::is_same<TargetType, Float4E0M3>::value || std::is_same<TargetType, Float4E2M1>::value;
   static_assert(kFp8 || kFp4);
@@ -405,11 +425,16 @@ CUDA_INLINE void pack_float(const float *values, uint8_t *packed) {
     asm("trap;");
 #endif
   }
+#endif
 }
 
 
 template <uint32_t kValues>
 CUDA_INLINE void pack_int8(const float *values, uint8_t *packed) {
+#ifdef __HIPCC__
+  PRAGMA_UNROLL
+  for (unsigned i = 0; i < kValues; ++i) packed[i] = static_cast<int>(rintf(fminf(127.f, fmaxf(-128.f, values[i]))));
+#else
   static_assert(kValues >= 1 && (kValues & (kValues - 1)) == 0);
 
   if constexpr (kValues % 4 == 0) {
@@ -449,11 +474,20 @@ CUDA_INLINE void pack_int8(const float *values, uint8_t *packed) {
     asm("cvt.rni.s8.f32 %0, %1;" : "=r"(output) : "f"(values[0]));
     packed[0] = output;
   }
+#endif
 }
 
 
 template <uint32_t kValues>
 CUDA_INLINE void pack_int4(const float *values, uint8_t *packed) {
+#ifdef __HIPCC__
+  PRAGMA_UNROLL
+  for (unsigned i = 0; i < kValues; i += 2) {
+    unsigned lo = __float2int_rn(values[i]) & 15;
+    unsigned hi = __float2int_rn(values[i+1]) & 15;
+    packed[i/2] = lo | (hi << 4);
+  }
+#else
   static_assert(kValues >= 2 && (kValues & (kValues - 1)) == 0);
   constexpr uint32_t kSelectNibbles = (0xF0 & 0xAA) | (0xCC & ~0xAA);
 
@@ -490,6 +524,7 @@ CUDA_INLINE void pack_int4(const float *values, uint8_t *packed) {
         : "f"(values[0]), "f"(values[1]));
     packed[0] = static_cast<uint8_t>(output);
   }
+#endif
 }
 
 

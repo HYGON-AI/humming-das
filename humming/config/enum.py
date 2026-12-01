@@ -47,6 +47,7 @@ class InputQuantizationMode(str, enum.Enum):
 
 
 class MmaType(enum.Enum):
+    MMAC = "mmac"
     MMA = "mma"
     WGMMA = "wgmma"
     UMMA = "umma"

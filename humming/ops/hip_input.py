@@ -1,0 +1,130 @@
+"""HIP launch for the shared process_input kernel, using one cooperative block per input row."""
+
+import ctypes
+import math
+
+import torch
+
+from humming.config import ProcessInputLayoutType, ProcessInputTuningConfig
+from humming.config import ProcessInputQuantizationPhase as Phase
+from humming.jit.hip import LaunchConfig, launch_template
+from humming.kernel.process_input import ProcessInputKernel, ProcessInputScaleKernel
+from humming.utils.math import ceil_div, round_up
+
+
+def launch_process_input(
+    problem, inputs, outputs, group_scales, token_scales, expert_tokens, scatter_idx, num_valid_tokens
+):
+    rows, output_rows = inputs.size(0), outputs.size(0)
+    mode = problem.quant_mode
+    scatter = problem.layout == ProcessInputLayoutType.Scatter
+    masked = problem.layout == ProcessInputLayoutType.GroupedMask
+    if scatter != (scatter_idx is not None) or masked != (expert_tokens is not None):
+        raise ValueError("routing metadata does not match process_input layout")
+    if scatter and (scatter_idx.shape != (rows, problem.scatter_width) or output_rows < scatter_idx.numel()):
+        raise ValueError("invalid scatter indices or output capacity")
+    if not scatter and output_rows != rows:
+        raise ValueError("invalid output row count")
+    if masked and (
+        expert_tokens.ndim != 1
+        or not expert_tokens.numel()
+        or rows % expert_tokens.numel()
+        or num_valid_tokens is not None
+    ):
+        raise ValueError("invalid grouped-mask row counts")
+    if num_valid_tokens is not None and num_valid_tokens.numel() != 1:
+        raise ValueError("num_valid_tokens must be scalar")
+    metadata = (expert_tokens, scatter_idx, num_valid_tokens)
+    if any(t is not None and t.dtype not in (torch.int32, torch.int64) for t in metadata):
+        raise ValueError("routing metadata must contain integer indices")
+    if outputs.shape != (output_rows, problem.output_row_size) or outputs.dtype != problem.output_torch_dtype:
+        raise ValueError("invalid process_input output tensor")
+    if mode.has_group_scale != (group_scales is not None):
+        raise ValueError("incorrect presence of group scales")
+    if group_scales is not None and (
+        group_scales.shape != problem.get_group_scale_shape(output_rows)
+        or group_scales.dtype != problem.group_scale_torch_dtype
+    ):
+        raise ValueError("invalid group scale shape or dtype")
+    if (mode.has_tensor_scale or mode.has_token_scale) != (token_scales is not None):
+        raise ValueError("incorrect presence of token scales")
+    if token_scales is not None:
+        size = 1 if mode.has_tensor_scale else output_rows
+        if token_scales.numel() != size or token_scales.dtype != torch.float32:
+            raise ValueError("invalid token scale size or dtype")
+    if any(
+        t is not None and (not t.is_contiguous() or t.device != inputs.device)
+        for t in (inputs, outputs, group_scales, token_scales, *metadata)
+    ):
+        raise ValueError("process_input requires contiguous tensors on the same device")
+    if outputs is inputs and (mode.should_quantize or scatter or problem.activation_type.is_binary):
+        raise ValueError("in-place process_input requires a shape-preserving operation")
+    if not rows:
+        return
+    size = problem.hidden_size
+    alignment = math.gcd(size, problem.quant_group_size)
+    if problem.hadamard_block_size > 1:
+        alignment = math.gcd(alignment, problem.hadamard_block_size)
+    # Thread groups cover rounded-up partial quantization groups as well.
+    padded = round_up(size, problem.quant_group_size) if mode.has_group_scale else size
+    values = min(alignment & -alignment, max(8, 1 << (ceil_div(padded, 512) - 1).bit_length()))
+    threads = max(32, 1 << (ceil_div(padded, values) - 1).bit_length())
+    partition = threads > 1024
+    split_token = partition and mode.has_token_scale and not mode.has_group_scale
+    threads = min(threads, 1024)
+    tuning = ProcessInputTuningConfig(
+        threads_per_task=threads, values_per_thread=values, use_tile_partition=partition
+    )
+    with torch.cuda.device(inputs.device):
+        options = problem.to_dict() | tuning.to_dict()
+        kernel = ProcessInputKernel(
+            **options, quantization_phase=Phase.CollectAbsmax if split_token else Phase.Fused
+        )
+        cfg = LaunchConfig()
+        cfg.gridDimX = rows * (ceil_div(size, threads * values) if partition else 1)
+        cfg.blockDimX = threads
+        cfg.hStream = torch.cuda.current_stream().cuda_stream
+        output_scales = group_scales if mode.has_group_scale else token_scales
+        if split_token:
+            output_scales = torch.zeros(output_rows, device=inputs.device, dtype=torch.float32)
+        staged = partition and mode.has_token_scale and mode.has_group_scale
+        if staged:
+            output_scales = torch.empty(
+                (output_rows, ceil_div(size, problem.quant_group_size)),
+                dtype=torch.int16,
+                device=inputs.device,
+            )
+        tensors = [
+            inputs,
+            outputs,
+            token_scales if mode.has_tensor_scale else None,
+            output_scales,
+            token_scales if mode.has_token_scale else None,
+            *metadata,
+        ]
+        args = [t.data_ptr() if t is not None else 0 for t in tensors]
+        args.extend(
+            [
+                rows,
+                output_rows,
+                rows // expert_tokens.numel() if masked else 1,
+                round_up(output_rows, 4) if problem.use_m_major_input_scale else output_rows,
+            ]
+        )
+        args.extend(t is not None and t.dtype == torch.int64 for t in metadata)
+        types = (
+            [ctypes.c_void_p] * 8
+            + [ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_uint64]
+            + [ctypes.c_bool] * 3
+        )
+        launch_template(cfg, kernel.load_cubin(), (args, types), 0)
+        if split_token:
+            quantize = ProcessInputKernel(**options, quantization_phase=Phase.Quantize)
+            launch_template(cfg, quantize.load_cubin(), (args, types), 0)
+        if staged:
+            finalizer = ProcessInputScaleKernel(**(problem.to_dict() | tuning.to_dict()))
+            cfg.blockDimX = tuning.finalize_tokens_per_block * 32
+            cfg.gridDimX = ceil_div(rows, tuning.finalize_tokens_per_block)
+            final_ptrs = (output_scales, group_scales, token_scales, *metadata)
+            final_args = [t.data_ptr() if t is not None else 0 for t in final_ptrs] + args[8:]
+            launch_template(cfg, finalizer.load_cubin(), (final_args, types[2:]), 0)
