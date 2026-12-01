@@ -364,7 +364,31 @@ class LayerConfig(BaseHummingConfig):
                     if self.input_quant_mode == InputQuantizationMode.DynamicGroupToken
                     else dtypes.float32
                 )
-            self.use_int_weight_scale = self.use_fused_e8m0_scale = self.use_packed_k_layout = False
+            if self.use_fused_e8m0_scale is None:
+                self.use_fused_e8m0_scale = (
+                    self.a_dtype in (dtypes.int8, dtypes.float8e4m3)
+                    and self.b_dtype == dtypes.float4e2m1
+                    and self.bs_dtype == dtypes.float8e8m0
+                    and self.weight_scale_group_size >= 32
+                    and self.weight_scale_group_size & (self.weight_scale_group_size - 1) == 0
+                    and self.weight_scale_type == WeightScaleType.GROUP
+                    and not self.has_zero_point
+                )
+            if self.use_int_weight_scale is None:
+                self.use_int_weight_scale = (
+                    not self.use_fused_e8m0_scale
+                    and self.a_dtype in (dtypes.int8, dtypes.int4)
+                    and self.input_scale_group_size == 0
+                    and self.weight_scale_group_size > 0
+                    and self.weight_scale_group_size_n == 1
+                    and self.weight_scale_type == WeightScaleType.GROUP
+                    and self.weight_scale_2_type != WeightScale2Type.CHANNEL
+                )
+            if (
+                self.use_int_weight_scale or self.use_fused_e8m0_scale
+            ) and self.weight_scale_2_type == WeightScale2Type.NONE:
+                self.weight_scale_2_type = WeightScale2Type.TENSOR
+            self.use_packed_k_layout = False
             self._update_weight_scale_flags()
             if type(self) is LayerConfig:
                 self._config_str = self.to_str()

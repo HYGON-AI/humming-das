@@ -1,6 +1,7 @@
 """Native wave64 GEMM over canonical Humming checkpoint words."""
 
 import ctypes
+import dataclasses
 import functools
 import json
 import math
@@ -48,7 +49,29 @@ def use_w4a8_layout(c):
 
 def prepare_weights(config, tensors):
     from humming import ops
+    from humming.transform import process_fused_e8m0_scale, process_int_weight_scale
 
+    tensors = tensors.copy()
+    if config.use_fused_e8m0_scale:
+        unpadded = dataclasses.replace(
+            config,
+            shape_n=config.shape_n - config.pad_shape_n,
+            shape_k=config.shape_k - config.pad_shape_k,
+            pad_shape_n=0,
+            pad_shape_k=0,
+        )
+        tensors["weight"], scale, tensors["weight_scale_2"] = process_fused_e8m0_scale(
+            unpadded, tensors["weight"], tensors["weight_scale"], tensors.get("weight_scale_2")
+        )
+        tensors["weight_scale"] = scale.view(torch.uint8)
+    elif config.use_int_weight_scale:
+        scale = tensors["weight_scale"]
+        if scale.dtype not in (torch.float16, torch.bfloat16):
+            scale = scale.to(dtypes.torch_dtype_map[config.c_dtype])
+        scale, tensors["weight_scale_2"] = process_int_weight_scale(
+            config, scale, tensors.get("weight_scale_2")
+        )
+        tensors["weight_scale"] = scale.view(torch.int16)
     prepared = {"weight": tensors["weight"].contiguous()}
     for name in ("weight_scale", "weight_scale_2", "zero_point", "bias"):
         tensor = tensors.get(name)
@@ -59,7 +82,10 @@ def prepare_weights(config, tensors):
             tensor = tensor.transpose(-2, -1)
         if name == "weight_scale" and config.bs_dtype == dtypes.float8e5m3:
             tensor = decode_e5m3_scale(tensor)
-        prepared[name] = tensor.float().contiguous()
+        if name == "weight_scale" and (config.use_int_weight_scale or config.use_fused_e8m0_scale):
+            prepared[name] = tensor.contiguous()
+        else:
+            prepared[name] = tensor.float().contiguous()
     if use_w4a8_layout(config):
         from humming.ops.hip_w4a8 import pack_mmac_w4a8
 
@@ -68,9 +94,15 @@ def prepare_weights(config, tensors):
 
 
 @functools.cache
-def compile_mixed(a, b, scale, out, mode, wide, arch, integer_mmac=False, metadata=""):
+def compile_mixed(
+    a, b, scale, out, mode, wide, arch, integer_mmac=False, metadata="", half_accum=False, scale_encoding=0
+):
     if a not in ACTIVATIONS or not 1 <= b.num_bits <= 8:
         raise ValueError(f"unsupported DCU operand types {a}, {b}")
+    if half_accum and (
+        out != dtypes.float16 or a not in (dtypes.float16, dtypes.float8e4m3, dtypes.float8e5m2)
+    ):
+        raise ValueError("FP16 accumulation requires FP16/FP8 activation and FP16 output")
     output = {dtypes.bfloat16: "hip_bfloat16", dtypes.float16: "half"}[out]
     args = [
         a.to_cpp_str(),
@@ -81,9 +113,14 @@ def compile_mixed(a, b, scale, out, mode, wide, arch, integer_mmac=False, metada
         str(wide).lower(),
         str(a == dtypes.bfloat16).lower(),
         str(integer_mmac).lower(),
+        str(half_accum).lower(),
+        str(scale_encoding),
     ]
     expr = "humming::hip::mixed_gemm<" + ", ".join(args) + ">"
-    return compile_template("#include <humming/mma/hip/gemm.cuh>\n", expr, arch, metadata)
+    from humming.jit.hip import describe_gemm
+
+    artifact = compile_template("#include <humming/mma/hip/gemm.cuh>\n", expr, arch)
+    return describe_gemm(artifact, metadata) if metadata else artifact
 
 
 @functools.lru_cache(maxsize=512)
@@ -186,7 +223,9 @@ def _mixed_out(
     wg, ag = c.weight_scale_group_size or k, c.input_scale_group_size or k
     ng = n if c.is_tensor_weight_scale else (c.weight_scale_group_size_n or 1)
     groups = ceil_div(k, wg)
-    _check_count(weight_scale, experts * ceil_div(n, ng) * groups, torch.float32, "weight scales")
+    encoding = 1 if c.use_int_weight_scale else 2 if c.use_fused_e8m0_scale else 0
+    ws_dtype = (torch.float32, torch.int16, torch.uint8)[encoding]
+    _check_count(weight_scale, experts * ceil_div(n, ng) * groups, ws_dtype, "weight scales")
     optional = (
         (zero_point, c.has_zero_point, experts * n * groups, "zero points"),
         (bias, c.has_bias, experts * n, "bias"),
@@ -263,11 +302,23 @@ def _mixed_out(
     # An unsigned 8-bit code minus an arbitrary zero point may exceed INT8.
     integer_mmac = a.is_integer_type and w.is_integer_type and not c.is_fp_zero_point
     integer_mmac &= not c.has_zero_point or w.num_bits < 8
+    integer_mmac |= c.use_fused_e8m0_scale and a == dtypes.int8
     integer_mmac &= math.gcd(ag, wg) <= (2**31 - 1) // 16384
     path = (
         kernel_path
         if kernel_path is not None and not wide
-        else compile_mixed(a, w, as_type, c.c_dtype, mode, wide, arch, integer_mmac)
+        else compile_mixed(
+            a,
+            w,
+            as_type,
+            c.c_dtype,
+            mode,
+            wide,
+            arch,
+            integer_mmac,
+            half_accum=bool(compute.get("use_f16_accum")),
+            scale_encoding=encoding,
+        )
     )
     grid = LaunchConfig()
     grid.gridDimX, grid.gridDimY, grid.gridDimZ = ceil_div(n, 64), blocks, experts if mode != 3 else 1

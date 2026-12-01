@@ -96,10 +96,20 @@ __device__ __forceinline__ float unpack_weight(const uint32_t *row, int index, c
   return v;
 }
 
+template <int encoding, class A>
+__device__ __forceinline__ float weight_scale_value(const void *ws, int64_t index) {
+  if constexpr (encoding == 1) return static_cast<const int16_t *>(ws)[index];
+  if constexpr (encoding == 2) {
+    int exponent = static_cast<const uint8_t *>(ws)[index] + int(std::is_same_v<A, Int8>);
+    return ldexpf(1.f, exponent);
+  }
+  return static_cast<const float *>(ws)[index];
+}
+
 // Each wave produces 16x16 outputs. Low-bit weights remain packed in global
 // memory. Accumulate each quantization group before applying FP32 scales.
-template <class A, class W, class AS, class Out, int mode, bool wide_layout, bool use_bf16, bool integer_mmac>
-__global__ void mixed_gemm(const void *input, const uint32_t *weight, const float *ws, const float *zp,
+template <class A, class W, class AS, class Out, int mode, bool wide_layout, bool use_bf16, bool integer_mmac, bool half_accum = false, int scale_encoding = 0>
+__global__ void mixed_gemm(const void *input, const uint32_t *weight, const void *ws, const float *zp,
     const float *ws2, const float *bias, const void *as, const float *as2, Out *output,
     const void *layout_ptr, const int *sorted, const int *expert_ids, const int *padded,
     int rows, int n, int k, int experts, int top_k, int route_block, int sorted_capacity,
@@ -142,6 +152,7 @@ __global__ void mixed_gemm(const void *input, const uint32_t *weight, const floa
       F32x4 partial{};
       int end = min(k, start + step_size);
       const uint32_t *weights = weight + (operand_col < n ? b_row * (int64_t(k) * W::kBits / 32) : 0);
+      float i_scale = input_scale<AS>(as, as_rows == 1 ? 0 : in_row, rows, start / ag, in_groups, m_major);
       if constexpr (integer_mmac) {
         I32x4 iacc{};
         for (int pos = start; pos < end; pos += 32) {
@@ -151,18 +162,23 @@ __global__ void mixed_gemm(const void *input, const uint32_t *weight, const floa
             int ix = pos + g * 8 + j;
             if (ix < end) {
               if (active) av |= uint64_t(uint8_t(int(load_activation<A>(input, in_row * k + ix)))) << (8 * j);
-              if (operand_col < n) bv |= uint64_t(uint8_t(int(unpack_weight<W>(weights, ix, zp, b_row, groups, wg)))) << (8 * j);
+              if (operand_col < n) {
+                float v = unpack_weight<W>(weights, ix, zp, b_row, groups, wg);
+                if constexpr (scale_encoding == 2 && std::is_same_v<W, Float4E2M1>) v *= 2.f;
+                bv |= uint64_t(uint8_t(int(v))) << (8 * j);
+              }
             }
           }
           iacc = mmac_i8(__builtin_bit_cast(I32x2, av), __builtin_bit_cast(I32x2, bv), iacc);
         }
         partial = __builtin_convertvector(iacc, F32x4);
+        if constexpr (scale_encoding == 2 && std::is_same_v<W, Float4E2M1>) partial *= 0.5f;
       }
 #if defined(__gfx938__)
       else if constexpr (std::is_same_v<A, Float8E4M3> && (std::is_same_v<W, Float8E4M3> || std::is_same_v<W, Float4E2M1>)) {
         // Both codebooks are exactly representable as E4M3. Floating zero
         // points require the higher precision path below.
-        if (!zp) {
+        if (!zp && !half_accum) {
           for (int pos = start; pos < end; pos += 32) {
             uint64_t av = 0, bv = 0;
 #pragma unroll
@@ -188,7 +204,7 @@ __global__ void mixed_gemm(const void *input, const uint32_t *weight, const floa
       bool use_half = !integer_mmac;
 #if defined(__gfx938__)
       if constexpr (std::is_same_v<A, Float8E4M3> && (std::is_same_v<W, Float8E4M3> || std::is_same_v<W, Float4E2M1>))
-        use_half = zp != nullptr;
+        use_half = zp != nullptr || half_accum;
 #endif
       if (use_half) {
         for (int pos = start; pos < end; pos += 16) {
@@ -197,22 +213,31 @@ __global__ void mixed_gemm(const void *input, const uint32_t *weight, const floa
           for (int j = 0; j < 4; ++j) {
             int ix = pos + g * 4 + j;
             if (ix < end) {
-              if (active) av[j] = operand<use_bf16>(load_activation<A>(input, in_row * k + ix));
+              if (active) {
+                float v = load_activation<A>(input, in_row * k + ix);
+                if constexpr (half_accum) v *= i_scale;
+                av[j] = operand<use_bf16>(v);
+              }
               if (operand_col < n) {
                 float v = unpack_weight<W>(weights, ix, zp, b_row, groups, wg);
+                if constexpr (half_accum) v *= weight_scale_value<scale_encoding, A>(ws, scale_base + int64_t(operand_col / ng) * groups + start / wg);
                 bv[j] = operand<use_bf16>(v);
               }
             }
           }
           partial = mmac_f16<use_bf16>(av, bv, partial);
+          if constexpr (half_accum)
+            partial = __builtin_convertvector(__builtin_convertvector(partial, F16x4), F32x4);
         }
       }
-      float i_scale = as_rows == 1 && in_groups == 1 && as ? *static_cast<const float *>(as)
-                                                           : input_scale<AS>(as, in_row, rows, start / ag, in_groups, m_major);
+
 #pragma unroll
       for (int t = 0; t < 4; ++t) {
         int col = col_start + g + 4 * t;
-        if (col < n) sum[t] += partial[t] * i_scale * ws[scale_base + int64_t(col / ng) * groups + start / wg];
+        if (col < n) {
+          if constexpr (half_accum) sum[t] = static_cast<_Float16>(sum[t] + partial[t]);
+          else sum[t] += partial[t] * i_scale * weight_scale_value<scale_encoding, A>(ws, scale_base + int64_t(col / ng) * groups + start / wg);
+        }
       }
     }
     if (active) {

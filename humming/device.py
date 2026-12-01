@@ -23,6 +23,7 @@ def _device_properties(index):
     if index == -1:
         index = torch.cuda.current_device()
     p = torch.cuda.get_device_properties(index)
+    l1_cache_size = getattr(p, "L1_cache_size", 0)
     return SimpleNamespace(
         index=index,
         name=p.name,
@@ -35,6 +36,8 @@ def _device_properties(index):
         max_threads_per_block=p.max_threads_per_block,
         max_threads_per_sm=p.max_threads_per_multi_processor,
         max_registers_per_sm=p.regs_per_multiprocessor,
+        l1_cache_size=l1_cache_size,
+        l1_cache_size_kb=l1_cache_size / 1024,
         l2_cache_size=p.L2_cache_size,
         l2_cache_size_mb=p.L2_cache_size / 2**20,
         default_smem_size=p.shared_memory_per_block,

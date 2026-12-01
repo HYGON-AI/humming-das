@@ -112,11 +112,12 @@ def build_launcher(output: Path, compiler: str, cuda_library_dir: Path) -> None:
 def build_hip(output_dir: str | Path | None, targets: tuple[str, ...]) -> Path:
     """Ahead-of-time build of the native GEMM and representative JIT specializations."""
     from humming import dtypes
+    from humming.config import ProcessInputQuantizationPhase
     from humming.jit.hip import TARGETS, build_target, compile_library
     from humming.kernel.convert_weight import ConvertWeightKernel
     from humming.kernel.dequant_weight import DequantKernel
     from humming.kernel.pack_weight import PackWeightKernel
-    from humming.kernel.process_input import ProcessInputKernel
+    from humming.kernel.process_input import ProcessInputKernel, ProcessInputScaleKernel
     from humming.kernel.process_mxfp4 import ProcessMxfp4W4A8Kernel
     from humming.kernel.quant_weight import QuantWeightKernel
     from humming.kernel.repack_weight import RepackWeightKernel
@@ -168,6 +169,58 @@ def build_hip(output_dir: str | Path | None, targets: tuple[str, ...]) -> Path:
                 artifacts.append(
                     compile_mixed(a, b, dtypes.float32, dtypes.bfloat16, 0, False, arch, a.is_integer_type)
                 )
+            for mode, wide in ((1, False), (1, True), (2, False), (2, True), (3, False)):
+                artifacts.append(
+                    compile_mixed(
+                        dtypes.float8e4m3,
+                        dtypes.float4e2m1,
+                        dtypes.float32,
+                        dtypes.bfloat16,
+                        mode,
+                        wide,
+                        arch,
+                    )
+                )
+            for a, b, scale, out, integer, half, encoding in [
+                (dtypes.int8, dtypes.uint4, dtypes.float32, dtypes.bfloat16, True, False, 1),
+                (dtypes.int8, dtypes.float4e2m1, dtypes.float32, dtypes.bfloat16, True, False, 2),
+                (dtypes.float8e4m3, dtypes.float4e2m1, dtypes.float8e8m0, dtypes.bfloat16, False, False, 2),
+                (dtypes.float16, dtypes.uint4, dtypes.float32, dtypes.float16, False, True, 0),
+            ]:
+                artifacts.append(
+                    compile_mixed(
+                        a, b, scale, out, 0, False, arch, integer, half_accum=half, scale_encoding=encoding
+                    )
+                )
+            for phase in (
+                ProcessInputQuantizationPhase.CollectAbsmax,
+                ProcessInputQuantizationPhase.Quantize,
+            ):
+                kernels.append(
+                    ProcessInputKernel(
+                        input_dtype=dtypes.float32,
+                        hidden_size=8202,
+                        quant_mode="dynamic_token",
+                        quant_dtype="int8",
+                        use_tile_partition=True,
+                        threads_per_task=1024,
+                        values_per_thread=2,
+                        quantization_phase=phase,
+                    )
+                )
+            kernels.append(
+                ProcessInputScaleKernel(
+                    input_dtype=dtypes.bfloat16,
+                    hidden_size=32800,
+                    quant_mode="dynamic_group_token",
+                    quant_dtype="float4e2m1",
+                    quant_group_size=16,
+                    group_scale_dtype="float8e4m3",
+                    use_tile_partition=True,
+                    threads_per_task=1024,
+                    values_per_thread=16,
+                )
+            )
             artifacts.extend(kernel.kernel_filename for kernel in kernels)
             for path in artifacts:
                 target = dest / arch / path.parent.name / path.name

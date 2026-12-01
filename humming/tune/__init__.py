@@ -4,6 +4,7 @@ import os
 
 import torch
 
+from humming import dtypes
 from humming.config import GemmType, LayerConfig, MmaType
 from humming.config.mma import get_default_mma_type
 from humming.device import DeviceInfo, get_device_index
@@ -41,9 +42,39 @@ heuristics_map: dict[int, type[DeviceHeuristics]] = {
 ppu_heuristics_map: dict[int, type[DeviceHeuristics]] = {80: PPUSm80Heuristics}
 
 
+class HygonHeuristics(DeviceHeuristics):
+    @classmethod
+    def get_config(cls, layer_config, shape_m, use_f16_accum=False, **options):
+        integer_mmac = layer_config.a_dtype.is_integer_type and layer_config.b_dtype.is_integer_type
+        integer_mmac &= not layer_config.is_fp_zero_point
+        integer_mmac &= not layer_config.has_zero_point or layer_config.b_dtype.num_bits < 8
+        integer_mmac |= layer_config.use_fused_e8m0_scale and layer_config.a_dtype == dtypes.int8
+        native_fp8 = (
+            layer_config.hip_arch == "gfx938"
+            and layer_config.a_dtype == dtypes.float8e4m3
+            and layer_config.b_dtype in (dtypes.float8e4m3, dtypes.float4e2m1)
+            and not layer_config.has_zero_point
+            and not use_f16_accum
+        )
+        tile_k = 32 if integer_mmac or native_fp8 else 16
+        return {
+            "block_shape": (16, 64, tile_k),
+            "warp_shape": (16, 16, tile_k),
+            "mma_type": "mmac",
+            "use_f16_accum": use_f16_accum,
+            "use_stream_k": False,
+        }
+
+    @classmethod
+    def get_configs(cls, layer_config, **options):
+        return [(0, 1 << 30, cls.get_config(layer_config, 1, **options))]
+
+
 def get_heuristics_class(device: int | torch.device | None = None) -> type[DeviceHeuristics]:
     info = DeviceInfo(device)
     sm_version = info.sm_version
+    if sm_version == 0 and getattr(info, "hip_arch", None) in ("gfx936", "gfx938"):
+        return HygonHeuristics
     if info.is_ppu:
         return ppu_heuristics_map[80]
     if sm_version == 90:
@@ -122,15 +153,6 @@ def _get_heuristics_config(
     if isinstance(gemm_type, str):
         gemm_type = GemmType(gemm_type)
 
-    if layer_config.hip_arch:
-        tile_k = 32 if layer_config.a_dtype.is_integer_type and layer_config.b_dtype.is_integer_type else 16
-        cfg = {
-            "block_shape": (16, 64, tile_k),
-            "warp_shape": (16, 16, tile_k),
-            "mma_type": "mmac",
-            "use_stream_k": False,
-        }
-        return cfg if shape_m is not None else [(0, 1 << 30, cfg)]
     if use_f16_accum and layer_config.use_block_scaled_mma:
         raise ValueError("block-scaled layers require FP32 accumulation")
 
@@ -147,7 +169,8 @@ def _get_heuristics_config(
         config.setdefault("mma_type", get_default_mma_type(layer_config).value)
         _apply_input_scale_tma(config, use_m_major_input_scale, layer_config, gemm_type)
         _disable_indexed_input_scale_tma(config, gemm_type)
-        _apply_raster_group_m(config, layer_config, gemm_type)
+        if not layer_config.hip_arch:
+            _apply_raster_group_m(config, layer_config, gemm_type)
         return config
     else:
         configs = heuristics_cls.get_configs(
@@ -161,7 +184,8 @@ def _get_heuristics_config(
             entry[2].setdefault("mma_type", get_default_mma_type(layer_config).value)
             _apply_input_scale_tma(entry[2], use_m_major_input_scale, layer_config, gemm_type)
             _disable_indexed_input_scale_tma(entry[2], gemm_type)
-            _apply_raster_group_m(entry[2], layer_config, gemm_type)
+            if not layer_config.hip_arch:
+                _apply_raster_group_m(entry[2], layer_config, gemm_type)
         return configs
 
 

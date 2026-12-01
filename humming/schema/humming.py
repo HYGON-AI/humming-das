@@ -493,8 +493,10 @@ def is_humming_schema_compatible(
     weight_schema: HummingWeightSchema,
     param_dtype: torch.dtype | None = None,
 ) -> bool:
-    if torch.version.hip is not None:
-        if not torch.cuda.is_available() or param_dtype not in (None, torch.float16, torch.bfloat16):
+    if torch.version.hip and not torch.cuda.is_available():
+        return False
+    if torch.version.hip and getattr(current_device, "hip_arch", None):
+        if param_dtype not in (None, torch.float16, torch.bfloat16):
             return False
         arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(":")[0]
         from humming.jit.hip import TARGETS

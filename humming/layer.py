@@ -7,7 +7,7 @@ from typing import Any
 import torch
 
 from humming import dtypes
-from humming.config import GemmType, LayerConfig
+from humming.config import ComputeConfig, GemmType, LayerConfig
 from humming.device import current_device
 from humming.forward import humming_forward, may_process_input, may_quant_input
 from humming.schema import BaseInputSchema, BaseWeightSchema, HummingInputSchema, HummingWeightSchema
@@ -636,6 +636,10 @@ class HummingLayer(torch.nn.Module):
                     weight_name = self.weight_schema.weight_key
             can_keep_checkpoint = weight_name is not None and not self.has_bias
             can_keep_checkpoint &= self.pad_n_to_multiple == self.pad_k_to_multiple == 1
+            if self.num_experts:
+                can_keep_checkpoint &= (
+                    self.shape_n % 64 == 0 and self.shape_k % 32 == 0 and self.shape_k < 131072
+                )
             if can_keep_checkpoint and supports_hip_w4a8(
                 self.input_schema.to_humming_schema(self.torch_dtype),
                 self.weight_schema.to_humming_schema(self.torch_dtype),
@@ -774,17 +778,19 @@ class HummingLayer(torch.nn.Module):
             elif (hadamard_block_size or 0) > 1:
                 raise ValueError("Hadamard transform requires floating point inputs")
             compute = json.loads(compute_config) if isinstance(compute_config, str) else compute_config
-            gemm_type = (compute or {}).get("gemm_type")
-            if compute and set(compute) - {"gemm_type"}:
-                raise NotImplementedError(f"unsupported HIP compute configuration {compute}")
+            options = ComputeConfig(**(compute or {}))
+            gemm_type = options.gemm_type.value if options.gemm_type else None
+            if options.use_f16_accum:
+                raise ValueError("INT8 MMAC requires INT32 accumulation")
             if input_scale_2 is not None or use_pdl:
                 raise NotImplementedError("secondary input scales and PDL are unsupported for HIP W4A8")
             tuning = json.loads(tuning_config) if isinstance(tuning_config, str) else tuning_config
             block_size = None
-            if tuning:
-                if gemm_type != "indexed" or not isinstance(tuning, dict) or set(tuning) != {"block_shape"}:
-                    raise ValueError("HIP W4A8 accepts block_shape for indexed routing")
-                block_size = tuning["block_shape"][0]
+            if gemm_type == "indexed" and tuning:
+                if isinstance(tuning, list):
+                    m = valid_shape_m or inputs.numel() // inputs.shape[-1]
+                    tuning = next(cfg for lo, hi, cfg in tuning if lo < max(1, m) and (hi <= 0 or m <= hi))
+                block_size = tuning.get("block_shape", [None])[0]
             return hip_w4a8_gemm(
                 inputs,
                 self._hip_mmac_weight

@@ -178,6 +178,7 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
                 self.a_dtype.is_integer_type and self.b_dtype.is_integer_type and not self.is_fp_zero_point
             )
             integer_mmac &= not self.has_zero_point or self.b_dtype.num_bits < 8
+            integer_mmac |= self.use_fused_e8m0_scale and self.a_dtype == dtypes.int8
             k = self.shape_k - self.pad_shape_k
             integer_mmac &= (
                 math.gcd(self.weight_scale_group_size or k, self.input_scale_group_size or k)
@@ -193,6 +194,8 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
                 self.hip_arch,
                 integer_mmac,
                 meta,
+                half_accum=self.use_f16_accum,
+                scale_encoding=1 if self.use_int_weight_scale else 2 if self.use_fused_e8m0_scale else 0,
             )
             self.register_kernel()
             return

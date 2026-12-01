@@ -329,8 +329,12 @@ def test_non_power_of_two_group_size(group_size, has_zero_point):
     ref_layer = _int4_group_layer(split_size, has_zero_point)
     ref_layer.load_from_tensors(tensors)
 
-    with pytest.warns(UserWarning, match="not a power of two"):
+    if torch.version.hip:
         layer.transform()
+        assert layer.humming_config.weight_scale_group_size == group_size
+    else:
+        with pytest.warns(UserWarning, match="not a power of two"):
+            layer.transform()
     ref_layer.transform()
     for shape_m in (1, 64):
         inputs = torch.randn(shape_m, 768, device="cuda", dtype=torch.bfloat16)
@@ -339,8 +343,15 @@ def test_non_power_of_two_group_size(group_size, has_zero_point):
         assert ((outputs - ref_outputs).norm() / ref_outputs.norm()).item() < 1e-2
 
 
-def test_unsplittable_group_size_raises():
+def test_subtile_group_size():
     layer = _int4_group_layer(24, has_zero_point=False)
     layer.load_from_unquantized(torch.randn(256, 768, device="cuda", dtype=torch.bfloat16))
-    with pytest.raises(ValueError, match="below the minimum of 16"):
+    if torch.version.hip:
+        weight = layer.weight_schema.dequant_tensors(layer.state_dict()).float().cpu()
+        x = torch.randn(17, 768, device="cuda", dtype=torch.bfloat16)
         layer.transform()
+        expected = (x.float().cpu() @ weight.T).to(torch.bfloat16)
+        torch.testing.assert_close(layer(x).cpu(), expected, rtol=0.01, atol=0.05)
+    else:
+        with pytest.raises(ValueError, match="below the minimum of 16"):
+            layer.transform()

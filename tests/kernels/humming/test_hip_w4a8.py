@@ -156,11 +156,12 @@ def test_hip_masked_layer():
 
 
 @pytest.mark.parametrize("mode", ["grouped_contiguous", "indexed"])
-def test_native_routing(mode):
+@pytest.mark.parametrize("n,k", [(128, 64), (73, 24)])
+def test_native_routing(mode, n, k):
     from humming.testing.data import generate_moe_tensors
 
     rng = torch.Generator().manual_seed(2048)
-    experts, rows, n, k, top_k, block = 4, 21, 128, 64, 2, 16
+    experts, rows, top_k, block = 4, 21, 2, 16
     w = torch.randint(-8, 8, (experts, n, k), dtype=torch.int8, generator=rng)
     x = torch.randint(-128, 128, (rows, k), dtype=torch.int8, generator=rng)
     layer = HummingLayer(n, k, {"dtype": "int4"}, {"dtype": "int8"}, num_experts=experts).cuda()

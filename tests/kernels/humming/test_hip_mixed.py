@@ -92,9 +92,10 @@ def test_mixed_expert_routing(layout):
 
 
 @pytest.mark.parametrize("m_major", [True, False])
-def test_mixed_group_scales(m_major):
+@pytest.mark.parametrize("m,k", [(7, 256), (1, 64)])
+def test_mixed_group_scales(m_major, m, k):
     torch.manual_seed(250)
-    n, k, m = 64, 256, 7
+    n = 64
     layer = HummingLayer(
         n,
         k,
@@ -131,3 +132,24 @@ def test_token_scale_spanning_multiple_blocks():
     expected = x.abs().amax(1, keepdim=True) / 127
     torch.testing.assert_close(s, expected, rtol=1e-6, atol=0)
     torch.testing.assert_close(q, (x / expected).round().clamp(-127, 127).to(torch.int8), rtol=0, atol=1)
+
+
+@pytest.mark.parametrize("group_size", [32, 64])
+def test_fused_int8_mxfp4_scale(group_size):
+    from humming.config import ComputeConfig, LayerConfig
+    from humming.testing import KernelTestCase, KernelTestRunner
+
+    config = LayerConfig(
+        shape_n=256,
+        shape_k=256,
+        a_dtype=dtypes.int8,
+        b_dtype=dtypes.float4e2m1,
+        bs_dtype=dtypes.float8e8m0,
+        c_dtype=dtypes.bfloat16,
+        weight_scale_group_size=group_size,
+    )
+    assert config.use_fused_e8m0_scale
+    case = KernelTestCase(
+        name="fused-int8-mxfp4", layer_config=config, compute_config=ComputeConfig(gemm_type="dense"), seed=73
+    )
+    assert KernelTestRunner(case).run(shape_ms=[1, 17, 63])

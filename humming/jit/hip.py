@@ -138,7 +138,11 @@ class LaunchConfig:
 
 @functools.cache
 def template_function(path):
-    func = ctypes.CDLL(str(path)).humming_launch
+    path = Path(path)
+    if path.suffix == ".json":
+        index, _ = register(path, "gemm")
+        return template_function(_registered[index]["path"])
+    func = _library(str(path)).humming_launch
     func.argtypes = [ctypes.c_uint] * 7 + [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
     func.restype = ctypes.c_int
     return func
@@ -173,26 +177,50 @@ _registered_paths = {}
 _registered = {}
 
 
+def describe_gemm(library, metadata):
+    """Several logical layers can launch the same architecture/dtype specialization."""
+    directory = Path(get_humming_cache_dir()) / "hip" / "descriptors"
+    directory.mkdir(parents=True, exist_ok=True)
+    payload = json.loads(metadata)
+    payload["library"] = os.path.relpath(library, directory)
+    content = json.dumps(payload, sort_keys=True).encode()
+    path = directory / (hashlib.sha256(content).hexdigest() + ".json")
+    if not path.is_file():
+        with tempfile.TemporaryDirectory(dir=directory) as tmp:
+            staged = Path(tmp) / path.name
+            staged.write_bytes(content)
+            os.replace(staged, path)
+    return path
+
+
+@functools.cache
+def _library(path):
+    return ctypes.CDLL(path)
+
+
 def register(path, kind):
-    path = str(Path(path).resolve(strict=True))
+    path = Path(path).resolve(strict=True)
     with _registry_lock:
         if path in _registered_paths:
             index = _registered_paths[path]
-            meta = _registered[index][1]
+            meta = _registered[index]
         else:
-            lib = ctypes.CDLL(path)
-            lib.humming_metadata.restype = ctypes.c_char_p
-            meta = json.loads(lib.humming_metadata())
-            if meta.get("arch") != device_arch(torch.device("cuda", torch.cuda.current_device())):
-                raise ValueError("registered kernel targets a different DCU")
-            if meta.get("kind") != kind:
-                raise ValueError(f"expected a {kind} kernel")
+            if path.suffix == ".json":
+                meta = json.loads(path.read_bytes())
+                library = (path.parent / meta.pop("library")).resolve(strict=True)
+            else:
+                library = path
+                lib = _library(str(path))
+                lib.humming_metadata.restype = ctypes.c_char_p
+                meta = json.loads(lib.humming_metadata())
             index = len(_registered)
-            _registered_paths[path] = index
-            meta["path"] = path
-            _registered[index] = (lib, meta)
+            meta["path"] = str(library)
+        if meta.get("arch") != device_arch(torch.device("cuda", torch.cuda.current_device())):
+            raise ValueError("registered kernel targets a different DCU")
         if meta.get("kind") != kind:
             raise ValueError(f"expected a {kind} kernel")
+        _registered_paths[path] = index
+        _registered[index] = meta
         return index, meta["name"]
 
 
@@ -214,12 +242,18 @@ def registered_config(configs, rows):
         )
     if index not in _registered:
         raise ValueError("no registered HIP kernel for this row count")
-    return _registered[index][1]
+    return _registered[index]
+
+
+@functools.cache
+def _static_smem(path, device):
+    size = ctypes.c_int()
+    with torch.cuda.device(device):
+        if _library(path).humming_static_smem(ctypes.byref(size)):
+            raise RuntimeError(f"cannot query HIP shared memory for {path}")
+    return size.value
 
 
 def static_smem(index):
-    lib, meta = _registered[index]
-    size = ctypes.c_int()
-    if lib.humming_static_smem(ctypes.byref(size)):
-        raise RuntimeError(f"cannot query HIP shared memory for {meta['name']}")
-    return size.value
+    meta = _registered[index]
+    return _static_smem(meta["path"], torch.cuda.current_device())

@@ -387,6 +387,23 @@ def test_precompiled_native_helpers(tmp_path):
     package_dir = Path(jit_utils.__file__).parents[1]
     if not (package_dir / "_native").is_dir():
         pytest.skip("requires precompiled native artifacts")
+    if torch.version.hip:
+        from humming import dtypes
+        from humming.jit.hip import TARGETS, compile_library
+        from humming.ops.hip_gemm import compile_mixed
+
+        for arch in TARGETS:
+            directory = package_dir / "_native" / arch
+            if not directory.exists():
+                continue
+            for unit in ("w4a8", "tops"):
+                assert compile_library(unit, arch).is_relative_to(directory)
+            mixed = compile_mixed(
+                dtypes.float8e4m3, dtypes.float4e2m1, dtypes.float32, dtypes.bfloat16, 0, False, arch
+            )
+            assert mixed.is_relative_to(directory)
+        assert any((package_dir / "_native" / arch).is_dir() for arch in TARGETS)
+        return
     sources = {
         "launcher": "launcher",
         "device_info": "device_info.cpp",
@@ -480,9 +497,7 @@ def test_background_nvrtc_build_skips_usable_precompiled_artifact(monkeypatch):
     from humming.utils import nvrtc
 
     monkeypatch.setenv("HUMMING_DISABLE_PARALLEL_BUILD", "0")
-    monkeypatch.setattr(
-        nvrtc, "_get_precompiled_nvrtc_compile_binary_path", lambda: Path("nvrtc_compile")
-    )
+    monkeypatch.setattr(nvrtc, "_get_precompiled_nvrtc_compile_binary_path", lambda: Path("nvrtc_compile"))
 
     def fail_if_spawned(*args, **kwargs):
         raise AssertionError("a usable precompiled NVRTC helper should skip the child process")
@@ -530,9 +545,7 @@ def test_nvrtc_compile_unicode_paths(tmp_path, unicode_library_path, emit_ptx):
         encoding="utf-8",
     )
     header.write_text("#define VALUE 1.0f\n", encoding="utf-8")
-    environment = {
-        name: value for name, value in os.environ.items() if not name.upper().startswith("CUDA")
-    }
+    environment = {name: value for name, value in os.environ.items() if not name.upper().startswith("CUDA")}
     environment["PATH"] = str(Path(os.environ["SystemRoot"]) / "System32")
     result = subprocess.run(
         [

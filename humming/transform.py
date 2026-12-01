@@ -69,7 +69,7 @@ def prepare_layer_config(
     if torch_dtype is None:
         torch_dtype = torch.get_default_dtype()
         if torch_dtype not in [torch.float16, torch.bfloat16]:
-            torch_dtype = torch.bfloat16 if info.sm_major >= 8 else torch.float16
+            torch_dtype = torch.bfloat16 if torch.version.hip or info.sm_major >= 8 else torch.float16
 
     f16_dtype = dtypes.DataType.from_torch_dtype(torch_dtype)
     pad_shape_n = round_up(shape_n, pad_n_to_multiple) - shape_n
