@@ -85,13 +85,13 @@ class Gfx936Heuristics(HCUHeuristics):
     masked_w4a8_shapes = frozenset({(4096, 4096), (4096, 2048)})
 
     @staticmethod
-    def integer_panel_config(mode, n, experts, bits, group_k, rows_hint, fp16, half_accum, compact_scale, cus):
+    def integer_panel_config(mode, n, experts, activation_bits, group_k, rows_hint, fp16, half_accum, compact_scale, cus):
         """Return waves per block, persistent blocks and 16-column tiles per wave."""
-        if mode != 1 or experts > 64 or n % 32 or half_accum or (bits == 4 and group_k != 32):
+        if mode != 1 or experts > 64 or n % 32 or half_accum or (activation_bits == 16 and group_k != 32):
             return 4, 4 * cus, 1
         if 0 < rows_hint <= 2:
             return 4, 4 * cus, 1
-        if bits == 8:
+        if activation_bits in (4, 8):
             if 0 < rows_hint <= 8:
                 return 2, 8 * cus, 2
             return 4, 2 * cus, 2

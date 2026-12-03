@@ -3,22 +3,24 @@ import json
 
 import torch
 
-from humming import ops
+from humming import dtypes, ops
 from humming.config import LayerConfig
 from humming.tune import get_heuristics_class
 
 
 @functools.lru_cache(maxsize=1024)
-def _m_major_scale_from_str(compute_config: str) -> bool:
+def _forward_flags_from_str(compute_config: str) -> tuple[bool, bool]:
     parsed = json.loads(compute_config)
-    return isinstance(parsed, dict) and bool(parsed.get("use_m_major_input_scale", False))
+    if not isinstance(parsed, dict):
+        return False, False
+    return bool(parsed.get("use_m_major_input_scale")), parsed.get("gemm_type") == "grouped_masked"
 
 
 @torch.compiler.assume_constant_result
 def _prepare_forward_configs(
     compute_config: dict | str | None,
     tuning_config: dict | list | str | None,
-) -> tuple[str | None, str | None, bool]:
+) -> tuple[str | None, str | None, bool, bool]:
     """Constant-fold static config processing that Dynamo cannot trace.
 
     Keep JSON parsing/serialization and similar config-only work here so
@@ -26,17 +28,18 @@ def _prepare_forward_configs(
     metadata to avoid Dynamo guards on parsed dictionaries. Tensor- or
     shape-dependent work must stay outside this helper.
     """
-    m_major_scale = False
+    m_major_scale = masked = False
     if isinstance(compute_config, str) and compute_config:
-        m_major_scale = _m_major_scale_from_str(compute_config)
+        m_major_scale, masked = _forward_flags_from_str(compute_config)
     elif isinstance(compute_config, dict):
         m_major_scale = bool(compute_config.get("use_m_major_input_scale", False))
+        masked = compute_config.get("gemm_type") == "grouped_masked"
 
     if isinstance(compute_config, dict):
         compute_config = json.dumps(compute_config)
     if isinstance(tuning_config, (list, dict)):
         tuning_config = json.dumps(tuning_config)
-    return compute_config, tuning_config, m_major_scale
+    return compute_config, tuning_config, m_major_scale, masked
 
 
 def _resolve_use_pdl(
@@ -168,7 +171,7 @@ def humming_forward(
     hadamard_block_size: int | None = None,
     use_pdl: bool | None = None,
 ) -> torch.Tensor:
-    compute_config, tuning_config, m_major_scale = _prepare_forward_configs(compute_config, tuning_config)
+    compute_config, tuning_config, m_major_scale, masked = _prepare_forward_configs(compute_config, tuning_config)
 
     unquantized_dtype = [torch.bfloat16, torch.float16, torch.float32]
     should_quantize = config.input_quant_mode.should_quantize
@@ -178,9 +181,17 @@ def humming_forward(
     if should_process:
         group_scales = input_scale if config.input_quant_mode.has_group_scale else None
         token_scales = input_scale_2 if config.input_quant_mode.has_secondary_scale else input_scale
+        # Internal quantization buffers may skip padding. Caller-owned scales
+        # retain the existing full-row writes.
+        mask_quant = (
+            masked and config.hip_arch == "gfx936" and config.a_dtype == dtypes.int4
+            and config.is_token_input_scale and expert_layout is not None and token_scales is None
+        )
         inputs, group_scales, token_scales = may_process_input(
             config,
             inputs=inputs,
+            layout="grouped_mask" if mask_quant else "normal",
+            expert_tokens=expert_layout if mask_quant else None,
             group_scales=group_scales,
             token_scales=token_scales,
             hadamard_block_size=hadamard_block_size,

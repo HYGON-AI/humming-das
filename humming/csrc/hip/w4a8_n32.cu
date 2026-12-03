@@ -33,8 +33,8 @@ __device__ __forceinline__ void wait_n32_loads() {
   return;
 }
 
-// Each wave copies four rows of K64 into LDS. MMAC consumes 16 bytes per lane
-// across two K32 steps. The four waves reuse the same 16x64 activation tile.
+// Four waves share the activation panel in LDS. Each 64-byte row load covers
+// 64 INT8 or 128 packed INT4 values.
 __device__ __forceinline__ void n32_stage_a(N32Word src, int lane_offset, int k_offset, unsigned lds) {
   asm volatile("s_mov_b32 m0, %1\n\tbuffer_load_dword %0, %2, %3 offen lds" ::"v"(lane_offset), "s"(lds), "s"(src),
                "s"(k_offset)
@@ -70,12 +70,26 @@ __device__ __forceinline__ void n32_dot(N32Word a, N32Word b, I32x4 (&sum)[2]) {
   }
   return;
 }
-template <typename Out, typename Count>
+// Native INT4 consumes one K64 fragment per lane, with no nibble expansion.
+__device__ __forceinline__ void n32_dot(I32x2 a, N32Word b, I32x4 (&sum)[2]) {
+#if defined(__gfx936__)
+#pragma unroll
+  for (int p = 0; p < 2; p++) {
+    I32x2 v = {int(b[2 * p]), int(b[2 * p + 1])};
+    sum[p] =
+        __builtin_amdgcn_mmac_i32_16x16x64i4(__builtin_bit_cast(long, a), __builtin_bit_cast(long, v), sum[p]);
+  }
+#endif
+  return;
+}
+template <typename Out, typename Count, bool int4>
 __global__ __launch_bounds__(256, 1) void masked_w4a8_n32(
     const int8_t* __restrict__ input, const N32Word* __restrict__ weight, const float* __restrict__ token_scale,
     const float* __restrict__ channel_scale, Out* __restrict__ output, const Count* __restrict__ counts,
     int capacity, int experts, int n, int k) {
   constexpr int Tiles = 2;
+  using AFragment = std::conditional_t<int4, I32x2, N32Word>;
+  const int stride = int4 ? k / 2 : k;
 #if defined(__gfx936__)
   constexpr int columns = 128 * Tiles;
   const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x / 64), lane = threadIdx.x % 64, r = lane % 16,
@@ -101,11 +115,12 @@ __global__ __launch_bounds__(256, 1) void masked_w4a8_n32(
     auto wb = n32_resource(weight + long(e) * (n / 32) * chunks * 64, false);
     {
       long first = long(e) * capacity;
-      auto* act = reinterpret_cast<const N32Word*>(input + (first + min(r, live - 1)) * k);
+      auto* act = reinterpret_cast<const AFragment*>(input + (first + min(r, live - 1)) * stride);
       I32x4 acc[2] = {};
 #pragma clang loop unroll(disable)
       for (int base = 0; base < chunks; base += Splits * Batch) {
-        N32Word w[Batch], x[Batch];
+        N32Word w[Batch];
+        AFragment x[Batch];
 #pragma unroll
         for (int j = 0; j < Batch; j++) {
           int h = base + j * Splits + wave;
@@ -137,7 +152,7 @@ __global__ __launch_bounds__(256, 1) void masked_w4a8_n32(
         for (int j = 0; j < 4; j++) {
 #pragma unroll
           for (int p = 0; p < 2; p++) {
-            float y = float(acc[p][j] >> 4) * sx * channel_scale[long(e) * n + col + 2 * j + p];
+            float y = float(acc[p][j] >> (int4 ? 0 : 4)) * sx * channel_scale[long(e) * n + col + 2 * j + p];
             if constexpr (std::is_same_v<Out, __half>) asm("" : "+v"(y));
             output[(first + r) * n + col + 2 * j + p] = static_cast<Out>(y);
           }
@@ -170,15 +185,15 @@ __global__ __launch_bounds__(256, 1) void masked_w4a8_n32(
         first = __shfl(cum, expert) - (live + 15) / 16;
     int m = __builtin_amdgcn_readfirstlane((tile - first) * 16), col = (task % nblocks) * columns;
     long row = long(expert) * capacity + m;
-    auto ad = n32_resource(input + row * k, true);
+    auto ad = n32_resource(input + row * stride, true);
     const int wt = col / 32 + wave, chunks = k / 64;
     auto bd = n32_resource(weight + long(expert) * n * k / 32, false);
     auto stage = [&](int h) {
-      const int aoff = min(wave * 4 + g, live - m - 1) * k + r * 4;
+      const int aoff = min(wave * 4 + g, live - m - 1) * stride + r * 4;
 #pragma unroll
-      for (int j = 0; j < 2; j++) {
+      for (int j = 0; j < (int4 ? 1 : 2); j++) {
         unsigned dest = unsigned(reinterpret_cast<uintptr_t>(a_lds)) + wave * 256 + j * 1024;
-        n32_stage_a(ad, aoff, (h + j) * 64, dest);
+        n32_stage_a(ad, aoff, (h + j) * (int4 ? 32 : 64), dest);
       }
     };
     auto read_b = [&](int h, int t) {
@@ -201,7 +216,9 @@ __global__ __launch_bounds__(256, 1) void masked_w4a8_n32(
       __builtin_amdgcn_sched_barrier(0);
       N32Word b0 = read_b(h, 0), b1 = read_b(h + 1, 0);
       wait_n32_loads<2, true>();
-      N32Word x0 = a_lds[r * 4 + g], x1 = a_lds[64 + r * 4 + g];
+      auto* fragments = reinterpret_cast<AFragment*>(a_lds);
+      const int idx = r * (int4 ? 8 : 4) + g;
+      AFragment x0 = fragments[idx], x1 = fragments[idx + (int4 ? 4 : 64)];
 #pragma unroll
       for (int t = 1; t < Tiles; t++) {
         auto next0 = read_b(h, t), next1 = read_b(h + 1, t);
@@ -215,9 +232,9 @@ __global__ __launch_bounds__(256, 1) void masked_w4a8_n32(
       __syncthreads();
       if constexpr (decltype(more)::value) {
         stage(h + 2);
-        wait_n32_loads<3>();
+        wait_n32_loads<int4 ? 2 : 3>();
         n32_dot(x0, b0, sum[Tiles - 1]);
-        wait_n32_loads<2>();
+        wait_n32_loads<int4 ? 1 : 2>();
         n32_dot(x1, b1, sum[Tiles - 1]);
       } else {
         wait_n32_loads<1, true>();
@@ -240,7 +257,7 @@ __global__ __launch_bounds__(256, 1) void masked_w4a8_n32(
         for (int j = 0; j < 4; j++) {
 #pragma unroll
           for (int p = 0; p < 2; p++) {
-            float y = float(sum[t][p][j] >> 4) * scale * bs[t][2 * j + p];
+            float y = float(sum[t][p][j] >> (int4 ? 0 : 4)) * scale * bs[t][2 * j + p];
             if constexpr (std::is_same_v<Out, __half>) asm("" : "+v"(y));
             v[2 * j + p] = static_cast<Out>(y);
           }
@@ -260,7 +277,7 @@ __global__ __launch_bounds__(256, 1) void masked_w4a8_n32(
 #endif
   return;
 }
-template <typename Out, typename Count, bool indexed>
+template <typename Out, typename Count, bool indexed, bool int4>
 __global__ void n32_routed(const int8_t* a, const N32Word* w, const float* sa, const float* sw, Out* out,
                            const Count* offsets, const int* sorted, const int* ids, const int* padded, int rows,
                            int experts, int n, int k, int top_k, int block_rows, int sorted_capacity) {
@@ -289,10 +306,10 @@ __global__ void n32_routed(const int8_t* a, const N32Word* w, const float* sa, c
     if (!valid) src = 0;
     I32x4 sum[2] = {};
     const auto* weights = w + long(e) * (k / 64) * (n / 32) * 64 + lane;
-    const auto* act = a + long(src) * k;
+    const auto* act = a + long(src) * (int4 ? k / 2 : k);
     for (int h = 0; h < k / 64; h++) {
-      N32Word x;
-      __builtin_memcpy(&x, act + h * 64 + g * 16, 16);
+      std::conditional_t<int4, I32x2, N32Word> x;
+      __builtin_memcpy(&x, act + (4 * h + g) * sizeof(x), sizeof(x));
       n32_dot(x, weights[long(weight_tile_offset(h, tile, n / 32)) * 64], sum);
     }
     if (valid) {
@@ -301,7 +318,7 @@ __global__ void n32_routed(const int8_t* a, const N32Word* w, const float* sa, c
       for (int j = 0; j < 4; j++) {
 #pragma unroll
         for (int p = 0; p < 2; p++) {
-          float y = float(sum[p][j] / 16) * sa[src] * sw[long(e) * n + col + j * 2 + p];
+          float y = float(sum[p][j] / (int4 ? 1 : 16)) * sa[src] * sw[long(e) * n + col + j * 2 + p];
           if constexpr (std::is_same_v<Out, __half>) asm("" : "+v"(y));
           out[long(dst) * n + col + j * 2 + p] = static_cast<Out>(y);
         }
@@ -313,6 +330,7 @@ __global__ void n32_routed(const int8_t* a, const N32Word* w, const float* sa, c
 
 // Place both K32 fragments of two output columns in a single 128-bit lane
 // load. MMAC A-first gives the lane eight consecutive output channels.
+template <bool int4>
 __global__ void pack_n32(const unsigned* src, N32Word* dst, int n, int k) {
   const int t = blockIdx.x, h = blockIdx.y, e = blockIdx.z, lane = threadIdx.x;
   const int r = lane % 16, g = lane / 16;
@@ -323,28 +341,34 @@ __global__ void pack_n32(const unsigned* src, N32Word* dst, int n, int k) {
   for (int pair = 0; pair < 2; pair++) {
 #pragma unroll
     for (int half = 0; half < 2; half++) {
-      unsigned x = src[index + long(pair) * k / 8 + half] ^ 0x88888888u, packed = 0;
+      unsigned x = src[index + long(pair) * k / 8 + half] ^ 0x88888888u;
+      if constexpr (int4)
+        v[2 * pair + half] = x;
+      else {
+        unsigned packed = 0;
 #pragma unroll
-      for (int j = 0; j < 4; j++) packed |= ((((x >> (4 * j)) & 15) << 4) | ((x >> (16 + 4 * j)) & 15)) << (8 * j);
-      v[2 * pair + half] = packed;
+        for (int j = 0; j < 4; j++)
+          packed |= ((((x >> (4 * j)) & 15) << 4) | ((x >> (16 + 4 * j)) & 15)) << (8 * j);
+        v[2 * pair + half] = packed;
+      }
     }
   }
   dst[(long(e) * (k / 64) * (n / 32) + weight_tile_offset(h, t, n / 32)) * 64 + lane] = v;
   return;
 }
 
-template <class Out, class Count>
+template <class Out, class Count, bool int4 = false>
 int dispatch_n32(const int8_t* input, const N32Word* weight, const float* sa, const float* sw, Out* output,
                  const void* layout, const int* sorted, const int* ids, const int* padded, int rows, int experts,
                  int n, int k, int mode, int blocks, int top_k, int block_rows, int sorted_capacity,
                  hipStream_t stream) {
   auto counts = static_cast<const Count*>(layout);
   if (mode == 1) {
-    auto kernel = masked_w4a8_n32<Out, Count>;
+    auto kernel = masked_w4a8_n32<Out, Count, int4>;
     kernel<<<4 * (n / 32), 256, 2048, stream>>>(input, weight, sa, sw, output, counts, rows / experts, experts, n,
                                                 k);
   } else {
-    auto kernel = mode == 3 ? n32_routed<Out, Count, true> : n32_routed<Out, Count, false>;
+    auto kernel = mode == 3 ? n32_routed<Out, Count, true, int4> : n32_routed<Out, Count, false, int4>;
     kernel<<<dim3((n + 127) / 128, blocks, mode == 3 ? 1 : experts), 256, 0, stream>>>(
         input, weight, sa, sw, output, counts, sorted, ids, padded, rows, experts, n, k, top_k, block_rows,
         sorted_capacity);
@@ -356,19 +380,38 @@ int dispatch_n32(const int8_t* input, const N32Word* weight, const float* sa, co
 
 using namespace humming::hip::gfx936;
 extern "C" int humming_pack_n32(const unsigned* src, N32Word* dst, int e, int n, int k, hipStream_t s) {
-  pack_n32<<<dim3(n / 32, k / 64, e), 64, 0, s>>>(src, dst, n, k);
+  pack_n32<false><<<dim3(n / 32, k / 64, e), 64, 0, s>>>(src, dst, n, k);
   return hipGetLastError();
+}
+extern "C" int humming_pack_i4_n32(const unsigned* src, N32Word* dst, int e, int n, int k, hipStream_t s) {
+  pack_n32<true><<<dim3(n / 32, k / 64, e), 64, 0, s>>>(src, dst, n, k);
+  return hipGetLastError();
+}
+template <bool int4>
+static int launch_n32(const int8_t* a, const N32Word* w, const float* sa, const float* sw, void* o,
+                      const void* counts, const int* sorted, const int* ids, const int* padded, int rows, int e,
+                      int n, int k, int mode, int blocks, int top_k, int block_rows, int sorted_capacity, int fp16,
+                      int wide, hipStream_t stream) {
+  if (fp16) {
+    auto f = wide ? dispatch_n32<half, int64_t, int4> : dispatch_n32<half, int32_t, int4>;
+    return f(a, w, sa, sw, static_cast<half*>(o), counts, sorted, ids, padded, rows, e, n, k, mode, blocks, top_k,
+             block_rows, sorted_capacity, stream);
+  }
+  auto f = wide ? dispatch_n32<hip_bfloat16, int64_t, int4> : dispatch_n32<hip_bfloat16, int32_t, int4>;
+  return f(a, w, sa, sw, static_cast<hip_bfloat16*>(o), counts, sorted, ids, padded, rows, e, n, k, mode, blocks,
+           top_k, block_rows, sorted_capacity, stream);
 }
 extern "C" int humming_gemm_n32(const int8_t* a, const N32Word* w, const float* sa, const float* sw, void* o,
                                 const void* counts, const int* sorted, const int* ids, const int* padded, int rows,
                                 int e, int n, int k, int mode, int blocks, int top_k, int block_rows,
                                 int sorted_capacity, int fp16, int wide, hipStream_t stream) {
-  if (fp16) {
-    auto f = wide ? dispatch_n32<half, int64_t> : dispatch_n32<half, int32_t>;
-    return f(a, w, sa, sw, static_cast<half*>(o), counts, sorted, ids, padded, rows, e, n, k, mode, blocks, top_k,
-             block_rows, sorted_capacity, stream);
-  }
-  auto f = wide ? dispatch_n32<hip_bfloat16, int64_t> : dispatch_n32<hip_bfloat16, int32_t>;
-  return f(a, w, sa, sw, static_cast<hip_bfloat16*>(o), counts, sorted, ids, padded, rows, e, n, k, mode, blocks,
-           top_k, block_rows, sorted_capacity, stream);
+  return launch_n32<false>(a, w, sa, sw, o, counts, sorted, ids, padded, rows, e, n, k, mode, blocks, top_k,
+                           block_rows, sorted_capacity, fp16, wide, stream);
+}
+extern "C" int humming_gemm_i4_n32(const int8_t* a, const N32Word* w, const float* sa, const float* sw, void* o,
+                                   const void* counts, const int* sorted, const int* ids, const int* padded,
+                                   int rows, int e, int n, int k, int mode, int blocks, int top_k, int block_rows,
+                                   int sorted_capacity, int fp16, int wide, hipStream_t stream) {
+  return launch_n32<true>(a, w, sa, sw, o, counts, sorted, ids, padded, rows, e, n, k, mode, blocks, top_k,
+                          block_rows, sorted_capacity, fp16, wide, stream);
 }

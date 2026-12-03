@@ -180,8 +180,11 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
                     ),
                 }
             )
-            if _bmz_integer_layout(layer) is not None:
+            panel_shape = _bmz_integer_layout(layer)
+            if panel_shape is not None:
                 compile_library("bmz_integer", self.hip_arch)
+                if len(panel_shape) == 7:
+                    compile_library("w4a8_n32", self.hip_arch)
             self.kernel_filename = compile_mixed(
                 self.a_dtype,
                 self.b_dtype,

@@ -5,9 +5,10 @@ import math
 
 import torch
 
+from humming import dtypes
 from humming.config import ProcessInputLayoutType, ProcessInputTuningConfig
 from humming.config import ProcessInputQuantizationPhase as Phase
-from humming.jit.hip import LaunchConfig, launch_template
+from humming.jit.hip import LaunchConfig, device_arch, launch, launch_template
 from humming.kernel.process_input import ProcessInputKernel, ProcessInputScaleKernel
 from humming.utils.math import ceil_div, round_up
 
@@ -62,6 +63,19 @@ def launch_process_input(
     if not rows:
         return
     size = problem.hidden_size
+    if (
+        masked and mode.value == "dynamic_token" and problem.quant_dtype == dtypes.int4
+        and problem.activation_type.value == "none" and problem.hadamard_block_size <= 1
+        and not problem.zero_invalid and size in (2048, 4096)
+        and inputs.dtype in (torch.float16, torch.bfloat16) and expert_tokens.numel() <= 65535
+        and rows <= 2**31 - 1 and device_arch(inputs.device) == "gfx936"
+    ):
+        launch(
+            "bmz_integer", "humming_bmz_token_i4", "ppppiiiii", inputs.device,
+            inputs, outputs, token_scales, expert_tokens, rows // expert_tokens.numel(),
+            expert_tokens.numel(), size, int(inputs.dtype == torch.float16), int(expert_tokens.dtype == torch.int64),
+        )
+        return
     alignment = math.gcd(size, problem.quant_group_size)
     if problem.hadamard_block_size > 1:
         alignment = math.gcd(alignment, problem.hadamard_block_size)

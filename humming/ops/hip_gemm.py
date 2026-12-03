@@ -61,12 +61,20 @@ def _bmz_integer_layout(c):
         return None
     prefix = (c.num_experts,) if c.num_experts else ()
     if (
-        c.a_dtype == dtypes.int8 and c.b_dtype == dtypes.uint8
+        (c.a_dtype, c.b_dtype) in ((dtypes.int8, dtypes.uint8), (dtypes.int4, dtypes.uint4))
         and c.is_channel_weight_scale and not c.weight_scale_group_size
         and c.is_token_input_scale and c.as_dtype == dtypes.float32
-        and k % 64 == 0 and k < 131072  # signed INT32 accumulation bound
     ):
-        return (*prefix, k // 64, n // 16, 4, 16, 4)
+        bits = c.a_dtype.num_bits
+        tile_k = 512 // bits
+        if k % tile_k == 0 and k * (1 << (2 * bits - 2)) <= 2**31 - 1:
+            # N32 loads complete 512-column panels and its sparse split covers 1024 K values.
+            if (
+                bits == 4 and 0 < (c.num_experts or 0) <= 64 and n % 512 == 0
+                and k % 1024 == 0 and n * k // 2 < 2**31
+            ):
+                return (*prefix, k // 256, n // 512, 4, 16, 64, 4)
+            return (*prefix, k // tile_k, n // 16, 4, 16, 4)
     if (
         c.a_dtype == c.c_dtype and c.a_dtype in (dtypes.bfloat16, dtypes.float16)
         and c.b_dtype == dtypes.uint4 and not c.has_input_scale
@@ -80,12 +88,21 @@ def _bmz_integer_layout(c):
 
 def _pack_bmz_integer(c, prepared, shape):
     # Within a wave the lane is the K group times 16 plus the output column.
-    # INT8 packs two matrix instructions per vector load and INT4 packs eight.
+    # W8A8 and W4A4 both retain two matrix operands per 16-byte lane load.
     w = prepared["weight"]
     n, words = w.shape[-2:]
     leading = w.shape[:-2]
-    if c.b_dtype == dtypes.uint8:
-        w = torch.bitwise_xor(w, -2139062144)  # 0x80808080, convert offset-binary to signed
+    if c.a_dtype == dtypes.int4 and len(shape) == 7:
+        from humming.jit.hip import launch
+
+        result = w.new_empty(shape)
+        launch("w4a8_n32", "humming_pack_i4_n32", "ppiii", w.device, w, result, c.num_experts, n, words * 8)
+        prepared["weight"] = result
+        return
+    if c.a_dtype in (dtypes.int4, dtypes.int8):
+        # Convert offset binary to two's complement without widening the weight.
+        sign_bits = -2004318072 if c.a_dtype == dtypes.int4 else -2139062144
+        w = torch.bitwise_xor(w, sign_bits)  # 0x88888888 or 0x80808080
         w = w.view(-1, n // 16, 16, words // 16, 2, 4, 2)
         w = w.permute(0, 3, 1, 5, 2, 4, 6).contiguous()
     else:
@@ -139,7 +156,7 @@ def prepare_weights(config, tensors):
         if name == "weight_scale" and config.bs_dtype == dtypes.float8e5m3:
             tensor = decode_e5m3_scale(tensor)
         keep_scale_dtype = (
-            shape is not None and config.b_dtype == dtypes.uint4 and config.bs_dtype == config.c_dtype
+            shape is not None and config.a_dtype == config.c_dtype and config.bs_dtype == config.c_dtype
             and tensor.dtype == dtypes.torch_dtype_map[config.c_dtype]
         )
         if name == "weight_scale" and (keep_scale_dtype or config.use_int_weight_scale or config.use_fused_e8m0_scale):
@@ -251,7 +268,7 @@ def _mixed_out(
     packed_shape = (*prefix, n, k * w.num_bits // 32)
     if weight.ndim == 7 and c.num_experts and use_w4a8_layout(c):
         packed_shape = (experts, k // 256, n // 512, 4, 16, 64, 4)
-    panel = weight.ndim == len(prefix) + 5 and tuple(weight.shape) == _bmz_integer_layout(c)
+    panel = weight.ndim > len(prefix) + 2 and tuple(weight.shape) == _bmz_integer_layout(c)
     if panel:
         packed_shape = tuple(weight.shape)
     if weight.shape != packed_shape or weight.dtype != torch.int32:
@@ -312,7 +329,7 @@ def _mixed_out(
     encoding = 1 if c.use_int_weight_scale else 2 if c.use_fused_e8m0_scale else 0
     ws_dtype = (torch.float32, torch.int16, torch.uint8)[encoding]
     compact_scale = (
-        panel and w == dtypes.uint4 and c.bs_dtype == c.c_dtype
+        panel and a == c.c_dtype and c.bs_dtype == c.c_dtype
         and weight_scale is not None and weight_scale.dtype == outputs.dtype
     )
     if compact_scale:
@@ -404,16 +421,29 @@ def _mixed_out(
     if panel:
         from humming.jit.hip import launch
 
+        if a == dtypes.int4 and weight.ndim == 7:
+            # The N32 path vector-loads the packed activation and weight.
+            if inputs.data_ptr() % 8:
+                inputs = inputs.clone()
+            if weight.data_ptr() % 16:
+                weight = weight.clone()
+            launch(
+                "w4a8_n32", "humming_gemm_i4_n32", "p" * 9 + "i" * 11, inputs.device,
+                inputs, weight, input_scale, weight_scale, outputs, expert_layout, *routing,
+                rows, experts, n, k, mode, blocks, top_k, route_block, sorted_capacity,
+                int(outputs.dtype == torch.float16), int(wide),
+            )
+            return
         half_accum = bool(compute.get("use_f16_accum"))
         waves, grid_size, column_tiles = policy.integer_panel_config(
-            mode, n, experts, w.num_bits, wg, valid_shape_m, outputs.dtype == torch.float16,
+            mode, n, experts, a.num_bits, wg, valid_shape_m, outputs.dtype == torch.float16,
             half_accum, compact_scale, torch.cuda.get_device_properties(inputs.device).multi_processor_count,
         )
         launch(
             "bmz_integer", "humming_bmz_integer", "p" * 9 + "i" * 18, inputs.device,
             inputs, weight, weight_scale, input_scale, outputs, expert_layout, *routing,
             mode, rows, experts, n, k, wg, top_k, route_block, sorted_capacity, blocks,
-            w.num_bits, waves, grid_size, int(outputs.dtype == torch.float16), int(wide),
+            a.num_bits, waves, grid_size, int(outputs.dtype == torch.float16), int(wide),
             int(half_accum), column_tiles, int(compact_scale),
         )
         return
