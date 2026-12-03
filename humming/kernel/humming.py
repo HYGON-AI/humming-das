@@ -160,7 +160,8 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
 
     def init_kernel(self) -> None:
         if self.hip_arch:
-            from humming.ops.hip_gemm import ROUTING, compile_mixed
+            from humming.jit.hip import compile_library
+            from humming.ops.hip_gemm import ROUTING, _bmz_integer_layout, compile_mixed
             from humming.tune.hcu import hcu_heuristics_map
 
             layer = LayerConfig(**self.to_dict(LayerConfig))
@@ -179,6 +180,8 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
                     ),
                 }
             )
+            if _bmz_integer_layout(layer) is not None:
+                compile_library("bmz_integer", self.hip_arch)
             self.kernel_filename = compile_mixed(
                 self.a_dtype,
                 self.b_dtype,

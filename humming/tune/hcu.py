@@ -84,6 +84,28 @@ class HCUHeuristics(DeviceHeuristics):
 class Gfx936Heuristics(HCUHeuristics):
     masked_w4a8_shapes = frozenset({(4096, 4096), (4096, 2048)})
 
+    @staticmethod
+    def integer_panel_config(mode, n, experts, bits, group_k, rows_hint, fp16, half_accum, compact_scale, cus):
+        """Return waves per block, persistent blocks and 16-column tiles per wave."""
+        if mode != 1 or experts > 64 or n % 32 or half_accum or (bits == 4 and group_k != 32):
+            return 4, 4 * cus, 1
+        if 0 < rows_hint <= 2:
+            return 4, 4 * cus, 1
+        if bits == 8:
+            if 0 < rows_hint <= 8:
+                return 2, 8 * cus, 2
+            return 4, 2 * cus, 2
+        if n % 64 == 0 and rows_hint >= 8 * experts:
+            return 4, 4 * cus, 4
+        if compact_scale and not fp16:
+            if 0 < rows_hint <= 8:
+                return 2, 16 * cus, 1
+            if n % 64 == 0:
+                return 4, 8 * cus, 4
+        if fp16:
+            return 4, 16 * cus, 2
+        return 2, (8 if 0 < rows_hint <= 8 else 16) * cus, 2
+
     @classmethod
     def small_m_limit(cls, layer_config):
         # One 16-row tile per expert: narrow CTAs expose more independent

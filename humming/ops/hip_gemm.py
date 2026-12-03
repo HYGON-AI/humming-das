@@ -47,6 +47,61 @@ def use_w4a8_layout(c):
     )
 
 
+def _bmz_integer_layout(c):
+    """Return the shape of a wave-ordered weight, or None for the canonical layout."""
+    n, k = c.shape_n - c.pad_shape_n, c.shape_k - c.pad_shape_k
+    if (
+        c.hip_arch != "gfx936"
+        or n <= 0 or k <= 0 or n % 16
+        or c.has_bias or c.has_zero_point or c.has_input_scale_2
+        or c.is_tensor_weight_scale_2 or c.is_channel_weight_scale_2
+        or c.use_int_weight_scale or c.use_fused_e8m0_scale
+        or (c.weight_scale_group_size_n or 1) != 1
+    ):
+        return None
+    prefix = (c.num_experts,) if c.num_experts else ()
+    if (
+        c.a_dtype == dtypes.int8 and c.b_dtype == dtypes.uint8
+        and c.is_channel_weight_scale and not c.weight_scale_group_size
+        and c.is_token_input_scale and c.as_dtype == dtypes.float32
+        and k % 64 == 0 and k < 131072  # signed INT32 accumulation bound
+    ):
+        return (*prefix, k // 64, n // 16, 4, 16, 4)
+    if (
+        c.a_dtype == c.c_dtype and c.a_dtype in (dtypes.bfloat16, dtypes.float16)
+        and c.b_dtype == dtypes.uint4 and not c.has_input_scale
+        and (c.is_group_weight_scale or c.is_channel_weight_scale) and k % 128 == 0
+    ):
+        group = c.weight_scale_group_size or k
+        if group % 32 == 0 and k % group == 0:
+            return (*prefix, k // 128, n // 16, 4, 16, 4)
+    return None
+
+
+def _pack_bmz_integer(c, prepared, shape):
+    # Within a wave the lane is the K group times 16 plus the output column.
+    # INT8 packs two matrix instructions per vector load and INT4 packs eight.
+    w = prepared["weight"]
+    n, words = w.shape[-2:]
+    leading = w.shape[:-2]
+    if c.b_dtype == dtypes.uint8:
+        w = torch.bitwise_xor(w, -2139062144)  # 0x80808080, convert offset-binary to signed
+        w = w.view(-1, n // 16, 16, words // 16, 2, 4, 2)
+        w = w.permute(0, 3, 1, 5, 2, 4, 6).contiguous()
+    else:
+        w = w.view(torch.int16).view(-1, n // 16, 16, words // 16, 4, 2, 4)
+        w = w.permute(0, 3, 1, 6, 2, 4, 5).contiguous().view(torch.int32)
+        scale = prepared["weight_scale"].reshape(*leading, n, -1)
+        if c.weight_scale_group_size == 32:
+            # Four output scales are contiguous for each accumulator lane.
+            scale = scale.view(-1, n // 16, 4, 4, words // 16, 4)
+            scale = scale.permute(0, 4, 1, 3, 5, 2).contiguous().view(*leading, words // 16, n // 16, 4, 4, 4)
+        else:
+            scale = scale.transpose(-2, -1).contiguous()
+        prepared["weight_scale"] = scale
+    prepared["weight"] = w.view(shape)
+
+
 def prepare_weights(config, tensors):
     from humming import ops
     from humming.transform import process_fused_e8m0_scale, process_int_weight_scale
@@ -72,6 +127,7 @@ def prepare_weights(config, tensors):
             config, scale, tensors.get("weight_scale_2")
         )
         tensors["weight_scale"] = scale.view(torch.int16)
+    shape = _bmz_integer_layout(config)
     prepared = {"weight": tensors["weight"].contiguous()}
     for name in ("weight_scale", "weight_scale_2", "zero_point", "bias"):
         tensor = tensors.get(name)
@@ -82,7 +138,11 @@ def prepare_weights(config, tensors):
             tensor = tensor.transpose(-2, -1)
         if name == "weight_scale" and config.bs_dtype == dtypes.float8e5m3:
             tensor = decode_e5m3_scale(tensor)
-        if name == "weight_scale" and (config.use_int_weight_scale or config.use_fused_e8m0_scale):
+        keep_scale_dtype = (
+            shape is not None and config.b_dtype == dtypes.uint4 and config.bs_dtype == config.c_dtype
+            and tensor.dtype == dtypes.torch_dtype_map[config.c_dtype]
+        )
+        if name == "weight_scale" and (keep_scale_dtype or config.use_int_weight_scale or config.use_fused_e8m0_scale):
             prepared[name] = tensor.contiguous()
         else:
             prepared[name] = tensor.float().contiguous()
@@ -95,6 +155,8 @@ def prepare_weights(config, tensors):
         if config.b_dtype == dtypes.float4e0m3:
             weight = ops.convert_weight(weight, "float4e0m3", "uint4")
         prepared["weight"] = _pack_layer_w4a8(weight)
+    elif shape is not None:
+        _pack_bmz_integer(config, prepared, shape)
     return prepared
 
 
@@ -189,6 +251,9 @@ def _mixed_out(
     packed_shape = (*prefix, n, k * w.num_bits // 32)
     if weight.ndim == 7 and c.num_experts and use_w4a8_layout(c):
         packed_shape = (experts, k // 256, n // 512, 4, 16, 64, 4)
+    panel = weight.ndim == len(prefix) + 5 and tuple(weight.shape) == _bmz_integer_layout(c)
+    if panel:
+        packed_shape = tuple(weight.shape)
     if weight.shape != packed_shape or weight.dtype != torch.int32:
         raise ValueError("expected canonical INT32 checkpoint words")
     if inputs.ndim != 2 or inputs.shape[-1] != k * min(a.num_bits, 8) // 8:
@@ -246,6 +311,12 @@ def _mixed_out(
     groups = ceil_div(k, wg)
     encoding = 1 if c.use_int_weight_scale else 2 if c.use_fused_e8m0_scale else 0
     ws_dtype = (torch.float32, torch.int16, torch.uint8)[encoding]
+    compact_scale = (
+        panel and w == dtypes.uint4 and c.bs_dtype == c.c_dtype
+        and weight_scale is not None and weight_scale.dtype == outputs.dtype
+    )
+    if compact_scale:
+        ws_dtype = outputs.dtype
     _check_count(weight_scale, experts * ceil_div(n, ng) * groups, ws_dtype, "weight scales")
     optional = (
         (zero_point, c.has_zero_point, experts * n * groups, "zero points"),
@@ -330,6 +401,22 @@ def _mixed_out(
         # the device counts always determine which rows may be read or written.
         total = valid_shape_m if mode == 1 else rows
         blocks = policy.grouped_row_blocks(total, experts)
+    if panel:
+        from humming.jit.hip import launch
+
+        half_accum = bool(compute.get("use_f16_accum"))
+        waves, grid_size, column_tiles = policy.integer_panel_config(
+            mode, n, experts, w.num_bits, wg, valid_shape_m, outputs.dtype == torch.float16,
+            half_accum, compact_scale, torch.cuda.get_device_properties(inputs.device).multi_processor_count,
+        )
+        launch(
+            "bmz_integer", "humming_bmz_integer", "p" * 9 + "i" * 18, inputs.device,
+            inputs, weight, weight_scale, input_scale, outputs, expert_layout, *routing,
+            mode, rows, experts, n, k, wg, top_k, route_block, sorted_capacity, blocks,
+            w.num_bits, waves, grid_size, int(outputs.dtype == torch.float16), int(wide),
+            int(half_accum), column_tiles, int(compact_scale),
+        )
+        return
     integer_mmac = policy.use_integer_mmac(c)
     path = (
         kernel_path

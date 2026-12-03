@@ -131,6 +131,7 @@ def build_hip(output_dir: str | Path | None, targets: tuple[str, ...]) -> Path:
             artifacts = [compile_library(unit, arch) for unit in ("w4a8", "tops")]
             if arch == "gfx936":
                 artifacts.append(compile_library("w4a8_n32", arch))
+                artifacts.append(compile_library("bmz_integer", arch))
             kernels = [
                 DequantKernel(),
                 ProcessMxfp4W4A8Kernel(),
