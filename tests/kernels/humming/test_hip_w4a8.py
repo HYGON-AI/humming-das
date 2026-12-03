@@ -7,7 +7,7 @@ pytestmark = pytest.mark.skipif(
     not torch.version.hip
     or not torch.cuda.is_available()
     or torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] not in ("gfx936", "gfx938"),
-    reason="requires Hygon gfx936 or gfx938",
+    reason="requires HCU gfx936 or gfx938",
 )
 
 
@@ -215,11 +215,11 @@ def test_mmac_refresh_after_state_and_dtype_changes():
     torch.testing.assert_close(y.cpu(), expected, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("k", [2048, 4096])
+@pytest.mark.parametrize("k,use_gate_lds", [(2048, False), (4096, False), (4096, True)])
 @pytest.mark.parametrize(
     "count_dtype, out_dtype", [(torch.int32, torch.bfloat16), (torch.int64, torch.float16)]
 )
-def test_x3_masked_k_partition(k, count_dtype, out_dtype):
+def test_x3_masked_k_partition(k, use_gate_lds, count_dtype, out_dtype):
     from humming.ops import hip_w4a8_gemm
     from humming.ops.hip_w4a8 import pack_mmac_w4a8
 
@@ -227,6 +227,8 @@ def test_x3_masked_k_partition(k, count_dtype, out_dtype):
     torch.manual_seed(2027)
     capacity, n = 34, 4096
     counts = [0, 1, 16, 17, 33] * 3 + [2, 32]
+    if use_gate_lds:
+        counts = [1, 7, 8, 9, 16, 17, 33, 0] * 5
     e = len(counts)
     raw = torch.randint(-(2**31), 2**31 - 1, (e, n, k // 8), dtype=torch.int32, device="cuda")
     w = pack_mmac_w4a8(raw)
@@ -250,13 +252,17 @@ def test_x3_masked_k_partition(k, count_dtype, out_dtype):
             outputs=output,
             output_dtype=out_dtype,
             weight_format="mmac",
+            use_gate_lds=use_gate_lds,
         )
 
     launch()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         launch()
-    for layout in (counts, [0] * e, list(reversed(counts))):
+    layouts = [counts, [0] * e, list(reversed(counts))]
+    if use_gate_lds:
+        layouts.extend([[1] + [0] * (e - 1), [1] * 8 + [0] * (e - 8), [1] * e])
+    for layout in layouts:
         live.copy_(torch.tensor(layout, dtype=count_dtype))
         output.fill_(-777)
         graph.replay()

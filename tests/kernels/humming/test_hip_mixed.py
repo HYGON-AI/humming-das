@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -10,7 +12,7 @@ pytestmark = pytest.mark.skipif(
     not torch.version.hip
     or not torch.cuda.is_available()
     or torch.cuda.get_device_properties(0).gcnArchName.partition(":")[0] not in TARGETS,
-    reason="requires Hygon DCU",
+    reason="requires HCU",
 )
 
 
@@ -153,3 +155,17 @@ def test_fused_int8_mxfp4_scale(group_size):
         name="fused-int8-mxfp4", layer_config=config, compute_config=ComputeConfig(gemm_type="dense"), seed=73
     )
     assert KernelTestRunner(case).run(shape_ms=[1, 17, 63])
+
+
+@pytest.mark.parametrize("arch, uses_split_k", [("gfx936", True), ("gfx938", False)])
+def test_hcu_masked_w4a8_policy(monkeypatch, arch, uses_split_k):
+    from humming import tune
+
+    device = SimpleNamespace(sm_version=0, hip_arch=arch, is_ppu=False)
+    monkeypatch.setattr(tune, "DeviceInfo", lambda index: device)
+    policy = tune.get_heuristics_class(0)
+    for k in (2048, 4096):
+        assert policy.supports_masked_w4a8_split_k(64, 4096, k) == uses_split_k
+    assert not policy.supports_masked_w4a8_split_k(65, 4096, 4096)
+    assert not policy.supports_masked_w4a8_split_k(64, 2048, 4096)
+    assert not policy.supports_masked_w4a8_split_k(64, 4096, 1024)

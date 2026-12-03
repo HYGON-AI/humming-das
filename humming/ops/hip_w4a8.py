@@ -7,6 +7,7 @@ from torch._subclasses.fake_tensor import FakeTensor
 
 from humming.jit.hip import device_arch, launch
 from humming.ops.utils import register_op
+from humming.tune.hcu import hcu_heuristics_map
 
 
 @triton.jit
@@ -110,6 +111,7 @@ def hip_w4a8_gemm(
     outputs: torch.Tensor | None = None,
     output_dtype: torch.dtype = torch.bfloat16,
     weight_format: str = "humming",
+    use_gate_lds: bool = False,
 ) -> torch.Tensor:
     """Quantized GEMM. Masked counts, contiguous offsets and indexed routes are device data.
 
@@ -117,6 +119,7 @@ def hip_w4a8_gemm(
     Spark uses two's-complement nibbles in bytes, high nibble first, before
     HIPC repacking. Both take the original (unadjusted) per-channel scales.
     Only valid output rows are written. Supply outputs to preserve padding.
+    use_gate_lds selects shared activation loads for supported masked Gate + Up shapes.
     """
     if torch.compiler.is_compiling() or isinstance(inputs, FakeTensor):
         if outputs is None:
@@ -140,6 +143,7 @@ def hip_w4a8_gemm(
             top_k,
             block_size,
             weight_format,
+            use_gate_lds,
         )
         return outputs
     if not inputs.is_cuda or torch.version.hip is None:
@@ -242,10 +246,11 @@ def hip_w4a8_gemm(
                 inputs = inputs.clone()
             if weight.data_ptr() % 16:
                 weight = weight.clone()
-            if masked and arch == "gfx936" and experts <= 64 and n == 4096 and k in (2048, 4096):
+            if masked and hcu_heuristics_map[arch].supports_masked_w4a8_split_k(experts, n, k):
+                gate_lds = use_gate_lds and arch == "gfx936" and k == 4096 and inputs.data_ptr() % 16 == 0
                 launch(
                     "w4a8",
-                    "humming_masked_w4a8_split_k",
+                    "humming_masked_w4a8_gate_lds" if gate_lds else "humming_masked_w4a8_split_k",
                     "p" * 6 + "i" * 6,
                     inputs.device,
                     inputs,
@@ -324,6 +329,7 @@ def _w4a8_out(
     top_k: int,
     block_size: int | None,
     weight_format: str,
+    use_gate_lds: bool = False,
 ) -> None:
     if isinstance(inputs, FakeTensor):
         return
@@ -340,6 +346,7 @@ def _w4a8_out(
         top_k=top_k,
         block_size=block_size,
         weight_format=weight_format,
+        use_gate_lds=use_gate_lds,
         outputs=outputs,
         output_dtype=outputs.dtype,
     )

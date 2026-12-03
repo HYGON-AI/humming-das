@@ -96,6 +96,7 @@ def humming_gemm(
             num_tokens_padded,
             top_k,
             _hip_kernel_path,
+            valid_shape_m,
         )
         return outputs
     use_ops = _should_use_torch_op(inputs)

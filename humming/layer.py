@@ -786,11 +786,17 @@ class HummingLayer(torch.nn.Module):
                 raise NotImplementedError("secondary input scales and PDL are unsupported for HIP W4A8")
             tuning = json.loads(tuning_config) if isinstance(tuning_config, str) else tuning_config
             block_size = None
-            if gemm_type == "indexed" and tuning:
+            masked = gemm_type == "grouped_masked" or (gemm_type is None and expert_layout is not None)
+            use_gate_lds = False
+            if (gemm_type == "indexed" or masked) and tuning:
                 if isinstance(tuning, list):
                     m = valid_shape_m or inputs.numel() // inputs.shape[-1]
-                    tuning = next(cfg for lo, hi, cfg in tuning if lo < max(1, m) and (hi <= 0 or m <= hi))
-                block_size = tuning.get("block_shape", [None])[0]
+                    choices = (cfg for lo, hi, cfg in tuning if lo < max(1, m) and (hi <= 0 or m <= hi))
+                    tuning = next(choices, {}) if masked else next(choices)
+                if masked:
+                    use_gate_lds = tuning.get("use_gate_lds", False)
+                else:
+                    block_size = tuning.get("block_shape", [None])[0]
             return hip_w4a8_gemm(
                 inputs,
                 self._hip_mmac_weight
@@ -808,6 +814,7 @@ class HummingLayer(torch.nn.Module):
                 outputs=outputs,
                 output_dtype=self.torch_dtype,
                 weight_format="mmac" if self._hip_mmac_weight is not None else "humming",
+                use_gate_lds=use_gate_lds,
             )
 
         assert self.humming_config is not None, "call transform() before forward()"

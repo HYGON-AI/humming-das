@@ -4,11 +4,12 @@ import os
 
 import torch
 
-from humming import dtypes
 from humming.config import GemmType, LayerConfig, MmaType
 from humming.config.mma import get_default_mma_type
 from humming.device import DeviceInfo, get_device_index
 from humming.tune.base import DeviceHeuristics
+from humming.tune.hcu import HCUHeuristics as HCUHeuristics
+from humming.tune.hcu import hcu_heuristics_map
 from humming.tune.ppu_sm80 import PPUSm80Heuristics
 from humming.tune.raster import raster_group_m_for_config
 from humming.tune.sm8x import (
@@ -42,39 +43,11 @@ heuristics_map: dict[int, type[DeviceHeuristics]] = {
 ppu_heuristics_map: dict[int, type[DeviceHeuristics]] = {80: PPUSm80Heuristics}
 
 
-class HygonHeuristics(DeviceHeuristics):
-    @classmethod
-    def get_config(cls, layer_config, shape_m, use_f16_accum=False, **options):
-        integer_mmac = layer_config.a_dtype.is_integer_type and layer_config.b_dtype.is_integer_type
-        integer_mmac &= not layer_config.is_fp_zero_point
-        integer_mmac &= not layer_config.has_zero_point or layer_config.b_dtype.num_bits < 8
-        integer_mmac |= layer_config.use_fused_e8m0_scale and layer_config.a_dtype == dtypes.int8
-        native_fp8 = (
-            layer_config.hip_arch == "gfx938"
-            and layer_config.a_dtype == dtypes.float8e4m3
-            and layer_config.b_dtype in (dtypes.float8e4m3, dtypes.float4e2m1)
-            and not layer_config.has_zero_point
-            and not use_f16_accum
-        )
-        tile_k = 32 if integer_mmac or native_fp8 else 16
-        return {
-            "block_shape": (16, 64, tile_k),
-            "warp_shape": (16, 16, tile_k),
-            "mma_type": "mmac",
-            "use_f16_accum": use_f16_accum,
-            "use_stream_k": False,
-        }
-
-    @classmethod
-    def get_configs(cls, layer_config, **options):
-        return [(0, 1 << 30, cls.get_config(layer_config, 1, **options))]
-
-
 def get_heuristics_class(device: int | torch.device | None = None) -> type[DeviceHeuristics]:
     info = DeviceInfo(device)
     sm_version = info.sm_version
-    if sm_version == 0 and getattr(info, "hip_arch", None) in ("gfx936", "gfx938"):
-        return HygonHeuristics
+    if sm_version == 0 and getattr(info, "hip_arch", None) in hcu_heuristics_map:
+        return hcu_heuristics_map[info.hip_arch]
     if info.is_ppu:
         return ppu_heuristics_map[80]
     if sm_version == 90:

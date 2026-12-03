@@ -155,6 +155,7 @@ def _mixed_out(
     num_tokens_padded: torch.Tensor | None,
     top_k: int,
     kernel_path: str | None = None,
+    valid_shape_m: int = 0,
 ) -> None:
     if isinstance(inputs, FakeTensor):
         return
@@ -278,6 +279,13 @@ def _mixed_out(
     if use_w4a8_layout(c):
         from humming.ops.hip_w4a8 import hip_w4a8_gemm
 
+        use_gate_lds = False
+        if mode == 1 and tuning_config:
+            tuning = json.loads(tuning_config)
+            if isinstance(tuning, list):
+                m = max(1, valid_shape_m or rows)
+                tuning = next((cfg for lo, hi, cfg in tuning if lo < m and (hi <= 0 or m <= hi)), {})
+            use_gate_lds = tuning.get("use_gate_lds", False)
         hip_w4a8_gemm(
             inputs,
             weight,
@@ -293,6 +301,7 @@ def _mixed_out(
             block_size=route_block if mode == 3 else None,
             output_dtype=outputs.dtype,
             weight_format="mmac",
+            use_gate_lds=use_gate_lds,
         )
         return
     if not rows or not blocks:
