@@ -84,6 +84,98 @@ __global__ void w4a8(const int8_t *__restrict__ a, const U32x4 *__restrict__ b,
   }
 }
 
+constexpr int kMaskedWorkgroups = 800; // Tuned for the X3 projections on gfx936.
+
+// Each of four waves reads a different K32 fragment of the same 16x64 output
+// tile. Accumulate locally and combine exact INT32 partials once per tile.
+template <int K, int Rotate, typename Out, typename Count>
+__global__ __launch_bounds__(256) void masked_split_k(const int8_t *__restrict__ inputs,
+    const U32x4 *__restrict__ weights, const float *__restrict__ token_scales,
+    const float *__restrict__ channel_scales, Out *__restrict__ output,
+    const Count *__restrict__ counts, int capacity, int experts, int n) {
+  constexpr int splits = 4, prefetch = 4, steps = K / 32;
+  static_assert((steps & (steps - 1)) == 0 && steps % (splits * prefetch) == 0);
+  __shared__ I32x4 partials[splits - 1][4][64];
+  __shared__ unsigned char live_ids[64];
+  const int wave = threadIdx.x / 64, lane = threadIdx.x % 64;
+  const int row_lane = lane % 16, group = lane / 16, n_tiles = n / 64;
+  // Each block builds its own active list from device counts on every replay.
+  // All four waves observe the same mask, including for an entirely empty rank.
+  const bool has_rows = lane < experts && counts[lane] > 0;
+  const uint64_t mask = __ballot(has_rows);
+  const int tasks = __popcll(mask) * n_tiles;
+  if (blockIdx.x >= tasks) return;
+  if (wave == 0 && has_rows) live_ids[__popcll(mask & ((uint64_t{1} << lane) - 1))] = lane;
+  __syncthreads();
+  for (int task = blockIdx.x; task < tasks; task += kMaskedWorkgroups) {
+    const int tile = task % n_tiles, expert = live_ids[task / n_tiles];
+    const int64_t live = min(static_cast<int64_t>(counts[expert]), static_cast<int64_t>(capacity));
+    const auto *w = weights + (static_cast<int64_t>(expert) * (n / 64) + tile) * steps * 64 + lane;
+    for (int64_t m = 0; m < live; m += 16) {
+      const bool active = m + row_lane < live;
+      // Inactive lanes reuse the first live row; all lanes issue the same loads.
+      const auto row = static_cast<int64_t>(expert) * capacity + m + (active ? row_lane : 0);
+      const auto *a = reinterpret_cast<const I32x2 *>(inputs) + row * (K / 8) + group;
+      I32x4 acc[4] = {};
+#pragma clang loop unroll(disable)
+      for (int base = 0; base < steps / splits; base += prefetch) {
+        U32x4 packed[prefetch];
+        I32x2 activations[prefetch];
+#pragma unroll
+        for (int j = 0; j < prefetch; ++j) {
+          const int step = ((base + j) * splits + wave + tile * Rotate) & (steps - 1);
+          packed[j] = w[step * 64];
+          activations[j] = a[step * 4];
+        }
+#pragma unroll
+        for (int j = 0; j < prefetch; ++j) {
+#pragma unroll
+          for (int t = 0; t < 4; ++t) {
+            const unsigned v = packed[j][t];
+            I32x2 expanded = {static_cast<int>(v & 0xf0f0f0f0u), static_cast<int>((v << 4) & 0xf0f0f0f0u)};
+            acc[t] = mmac_i8(activations[j], expanded, acc[t]);
+          }
+        }
+      }
+      if (wave && active) {
+#pragma unroll
+        for (int t = 0; t < 4; ++t)
+          partials[wave - 1][t][lane] = acc[t];
+      }
+      __syncthreads();
+      if (wave == 0 && active) {
+#pragma unroll
+        for (int part = 0; part < splits - 1; ++part) {
+#pragma unroll
+          for (int t = 0; t < 4; ++t)
+            acc[t] += partials[part][t][lane];
+        }
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+#pragma unroll
+          for (int r = 0; r < 4; ++r) {
+            const int col = tile * 64 + 16 * t + group + 4 * r;
+            const float value = static_cast<float>(acc[t][r] / 16) * token_scales[row] * channel_scales[static_cast<int64_t>(expert) * n + col];
+            output[row * n + col] = static_cast<Out>(value);
+          }
+        }
+      }
+      if (m + 16 < live || task + kMaskedWorkgroups < tasks) __syncthreads();
+    }
+  }
+}
+
+template <typename Out, typename Count>
+hipError_t launch_masked_split_k(const int8_t *a, const U32x4 *b, const float *sa, const float *sb, Out *c,
+    const void *counts, int capacity, int experts, int n, int k, hipStream_t stream) {
+  auto kernel = masked_split_k<4096, 8, Out, Count>;
+  if (k == 2048) kernel = masked_split_k<2048, 0, Out, Count>;
+  else if (k != 4096) return hipErrorInvalidValue;
+  const int blocks = std::min(kMaskedWorkgroups, experts * (n / 64));
+  hipLaunchKernelGGL(kernel, dim3(blocks), dim3(256), 0, stream, a, b, sa, sb, c, static_cast<const Count *>(counts), capacity, experts, n);
+  return hipGetLastError();
+}
+
 template <typename Out, typename Count>
 hipError_t launch(const int8_t *a, const U32x4 *b, const float *sa, const float *sb, Out *c,
     Routes routes, Routing mode, int blocks, int n, int k, hipStream_t stream) {
@@ -99,6 +191,17 @@ hipError_t launch(const int8_t *a, const U32x4 *b, const float *sa, const float 
   return hipGetLastError();
 }
 } // namespace
+
+extern "C" int humming_masked_w4a8_split_k(const int8_t *a, const U32x4 *b, const float *sa, const float *sb, void *c,
+    const void *counts, int capacity, int experts, int n, int k, int fp16, int count64, hipStream_t stream) {
+  if (experts < 1 || experts > 64 || n != 4096) return hipErrorInvalidValue;
+  if (fp16) {
+    auto fn = count64 ? launch_masked_split_k<half, int64_t> : launch_masked_split_k<half, int32_t>;
+    return fn(a, b, sa, sb, static_cast<half *>(c), counts, capacity, experts, n, k, stream);
+  }
+  auto fn = count64 ? launch_masked_split_k<hip_bfloat16, int64_t> : launch_masked_split_k<hip_bfloat16, int32_t>;
+  return fn(a, b, sa, sb, static_cast<hip_bfloat16 *>(c), counts, capacity, experts, n, k, stream);
+}
 
 extern "C" int humming_w4a8(const int8_t *a, const U32x4 *b, const float *sa, const float *sb, void *c,
     const void *layout, const int *sorted, const int *experts, const int *padded,

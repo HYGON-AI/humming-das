@@ -213,3 +213,55 @@ def test_mmac_refresh_after_state_and_dtype_changes():
     y = layer(x.cuda(), input_scale=torch.ones(3, device="cuda"))
     expected = ((x.int() @ w.int().T).float() * scales.bfloat16().float().T).bfloat16()
     torch.testing.assert_close(y.cpu(), expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("k", [2048, 4096])
+@pytest.mark.parametrize(
+    "count_dtype, out_dtype", [(torch.int32, torch.bfloat16), (torch.int64, torch.float16)]
+)
+def test_x3_masked_k_partition(k, count_dtype, out_dtype):
+    from humming.ops import hip_w4a8_gemm
+    from humming.ops.hip_w4a8 import pack_mmac_w4a8
+
+    # Cover empty experts, a partial tile, and shared-memory reuse across three tiles.
+    torch.manual_seed(2027)
+    capacity, n = 34, 4096
+    counts = [0, 1, 16, 17, 33] * 3 + [2, 32]
+    e = len(counts)
+    raw = torch.randint(-(2**31), 2**31 - 1, (e, n, k // 8), dtype=torch.int32, device="cuda")
+    w = pack_mmac_w4a8(raw)
+    x = torch.randint(-128, 128, (e, capacity, k), device="cuda", dtype=torch.int8)
+    token = torch.rand(e, capacity, device="cuda") * 0.01
+    channel = torch.rand(e, n, device="cuda") * 0.03
+    live = torch.tensor(counts, device="cuda", dtype=count_dtype)
+    output = torch.full((e, capacity, n), -777, device="cuda", dtype=out_dtype)
+    cols = [0, 1, 15, 16, 63, 64, 255, 256, 2047, 4095]
+    words = raw[:, cols, :].cpu().unsqueeze(-1)
+    shifts = torch.arange(8, dtype=torch.int32) * 4
+    unpacked = (((words >> shifts) & 15) - 8).reshape(e, len(cols), k)
+
+    def launch():
+        hip_w4a8_gemm(
+            x,
+            w,
+            token,
+            channel,
+            expert_layout=live,
+            outputs=output,
+            output_dtype=out_dtype,
+            weight_format="mmac",
+        )
+
+    launch()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        launch()
+    for layout in (counts, [0] * e, list(reversed(counts))):
+        live.copy_(torch.tensor(layout, dtype=count_dtype))
+        output.fill_(-777)
+        graph.replay()
+        for expert, count in enumerate(layout):
+            assert (output[expert, count:] == -777).all()
+            dots = x[expert, :count].int().cpu() @ unpacked[expert].T
+            want = dots.float() * token[expert, :count, None].cpu() * channel[expert, cols].cpu()
+            torch.testing.assert_close(output[expert, :count, cols].cpu(), want.to(out_dtype), atol=0, rtol=0)

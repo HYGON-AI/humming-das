@@ -144,7 +144,7 @@ def hip_w4a8_gemm(
         return outputs
     if not inputs.is_cuda or torch.version.hip is None:
         raise ValueError("hip_w4a8_gemm requires a HIP device")
-    device_arch(inputs.device)
+    arch = device_arch(inputs.device)
     modes = ("dense", "grouped_masked", "grouped_contiguous", "indexed")
     if gemm_type is None:
         gemm_type = "grouped_masked" if expert_layout is not None else "dense"
@@ -242,6 +242,26 @@ def hip_w4a8_gemm(
                 inputs = inputs.clone()
             if weight.data_ptr() % 16:
                 weight = weight.clone()
+            if masked and arch == "gfx936" and experts <= 64 and n == 4096 and k in (2048, 4096):
+                launch(
+                    "w4a8",
+                    "humming_masked_w4a8_split_k",
+                    "p" * 6 + "i" * 6,
+                    inputs.device,
+                    inputs,
+                    weight,
+                    input_scale,
+                    weight_scale,
+                    outputs,
+                    expert_layout,
+                    capacity,
+                    experts,
+                    n,
+                    k,
+                    int(output_dtype == torch.float16),
+                    int(expert_layout.dtype == torch.int64),
+                )
+                return outputs
             launch(
                 "w4a8",
                 "humming_w4a8",
