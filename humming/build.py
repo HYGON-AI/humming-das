@@ -178,6 +178,25 @@ def build_hip(output_dir: str | Path | None, targets: tuple[str, ...]) -> Path:
                 artifacts.append(
                     compile_mixed(a, b, dtypes.float32, dtypes.bfloat16, 0, False, arch, a.is_integer_type)
                 )
+            if arch == "gfx938":
+                # Representative native FP8 panels. Other widths and scale types are JIT specializations.
+                for weight, encoding in ((dtypes.float8e4m3, 0), (dtypes.uint4, 0), (dtypes.float4e2m1, 3)):
+                    for mode, width in ((0, 64), (1, 16), (2, 64), (3, 16)):
+                        artifacts.append(
+                            compile_mixed(
+                                dtypes.float8e4m3, weight, dtypes.float32, dtypes.bfloat16, mode, False, arch,
+                                block_n=width, scale_encoding=encoding, fp8_panel=True,
+                            )
+                        )
+                for quant_mode in ("dynamic_token", "dynamic_group"):
+                    kernels.append(
+                        ProcessInputKernel(
+                            input_dtype=dtypes.bfloat16, hidden_size=2048, quant_dtype=dtypes.float8e4m3,
+                            quant_mode=quant_mode, quant_group_size=128, layout="grouped_mask",
+                            activation_type="binary_split", activation_impl="(a / (1.0f + expf(-a))) * b",
+                            threads_per_task=256, values_per_thread=8,
+                        )
+                    )
             # The small-M BMZ policy and explicit NMZ tile overrides share the same ABI.
             for weight in (dtypes.uint4, dtypes.float4e2m1):
                 artifacts.append(

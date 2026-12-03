@@ -161,13 +161,15 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
     def init_kernel(self) -> None:
         if self.hip_arch:
             from humming.jit.hip import compile_library
-            from humming.ops.hip_gemm import ROUTING, _bmz_integer_layout, compile_mixed
+            from humming.ops.hip_gemm import ROUTING, _bmz_integer_layout, _nmz_fp8_layout, compile_mixed, weight_scale_encoding
             from humming.tune.hcu import hcu_heuristics_map
 
             layer = LayerConfig(**self.to_dict(LayerConfig))
             compute = ComputeConfig(**self.to_dict(ComputeConfig))
             mode = ROUTING.index((compute.gemm_type or GemmType.DENSE).value)
             block_n = hcu_heuristics_map[self.hip_arch].mixed_block_n(self.block_shape)
+            fp8_panel = _nmz_fp8_layout(layer) is not None
+            scale_encoding = weight_scale_encoding(layer)
             meta = json.dumps(
                 {
                     "name": "humming::hip::mixed_gemm",
@@ -176,7 +178,11 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
                     "layer": layer.to_str(),
                     "compute": compute.to_str(),
                     "tuning": json.dumps(
-                        {"block_shape": self.block_shape, "hip_block_n": block_n, "use_gate_lds": self.use_gate_lds}
+                        {
+                            "block_shape": self.block_shape, "hip_block_n": block_n,
+                            "use_gate_lds": self.use_gate_lds, "hip_fp8_panel": fp8_panel,
+                            "hip_scale_encoding": scale_encoding,
+                        }
                     ),
                 }
             )
@@ -198,7 +204,8 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
                 half_accum=self.use_f16_accum,
                 has_zero_point=self.has_zero_point,
                 block_n=block_n,
-                scale_encoding=1 if self.use_int_weight_scale else 2 if self.use_fused_e8m0_scale else 0,
+                fp8_panel=fp8_panel,
+                scale_encoding=scale_encoding,
             )
             self.register_kernel()
             return

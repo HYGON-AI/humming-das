@@ -22,6 +22,7 @@ pytestmark = pytest.mark.skipif(
         ("float16", "uint4"),
         ("bfloat16", "float6e3m2"),
         ("float8e4m3", "float4e2m1"),
+        ("float8e4m3", "uint4"),
         ("float8e5m2", "float8e5m2"),
         ("float8e4m3", "float8e5m2"),
         ("float8e5m2", "float8e4m3"),
@@ -62,6 +63,8 @@ def test_checkpoint_to_mixed_mmac(a, b):
     ("int8", "uint8", False),
     ("int8", "float4e2m1", False),
     ("float8e4m3", "float8e5m2", False),
+    ("float8e4m3", "uint4", False),
+    ("float8e4m3", "float4e2m1", False),
     ("float4e2m1", "float4e2m1", False),
 ])
 def test_mixed_expert_routing(layout, a, b, zp):
@@ -189,7 +192,7 @@ def test_hcu_masked_w4a8_policy(monkeypatch, arch, uses_split_k):
 
 @pytest.mark.parametrize("arch", ["gfx936", "gfx938"])
 @pytest.mark.parametrize("a", [dtypes.float8e4m3, dtypes.float8e5m2])
-@pytest.mark.parametrize("b", [dtypes.float8e4m3, dtypes.float8e5m2, dtypes.float4e2m1, dtypes.float4e0m3])
+@pytest.mark.parametrize("b", [dtypes.float8e4m3, dtypes.float8e5m2, dtypes.float4e2m1, dtypes.float4e0m3, dtypes.uint4])
 def test_hcu_fp8_instruction_policy(arch, a, b):
     from humming.tune.hcu import hcu_heuristics_map
 
@@ -312,3 +315,89 @@ def test_hcu_checkpoint_to_ragged_grouped_moe(checkpoint, lower, n):
             torch.testing.assert_close(outputs[expert, :rows].cpu(), reference[expert, :rows], rtol=.012, atol=.08)
             assert (outputs[expert, rows:] == -777).all()
     assert layer.w13_weight.data_ptr() == weight_ptr
+
+
+@pytest.mark.parametrize("weight_dtype", ["float8e4m3", "uint4", "float4e2m1"])
+@pytest.mark.parametrize("experts", [0, 3])
+def test_nmz_fp8_weight_layout(weight_dtype, experts):
+    from humming.config import LayerConfig
+    from humming.ops.hip_gemm import prepare_weights
+
+    bits = dtypes.DataType.from_str(weight_dtype).num_bits
+    is_mx = weight_dtype == "float4e2m1"
+    n, k = 48, 192
+    config = LayerConfig(
+        hip_arch="gfx938", sm_version=90, num_experts=experts, shape_n=n, shape_k=k,
+        a_dtype="float8e4m3", b_dtype=weight_dtype, c_dtype="bfloat16",
+        bs_dtype="float8e8m0" if is_mx else "float32", weight_scale_group_size=32,
+    )
+    prefix = (experts,) if experts else ()
+    source = torch.arange((experts or 1) * n * k * bits // 32, dtype=torch.int32).view(*prefix, n, -1)
+    scales = torch.arange((experts or 1) * n * (k // 32)).view(*prefix, n, -1)
+    scales = scales.to(torch.uint8).view(torch.float8_e8m0fnu) if is_mx else scales.float()
+    result = prepare_weights(config, {"weight": source, "weight_scale": scales})
+    words_per_lane = bits // 4
+    assert result["weight"].shape == (*prefix, n // 16, k // 32, 4, 16, words_per_lane)
+    words = result["weight"].reshape(experts or 1, n // 16, k // 32, 64, words_per_lane)
+    rows = source.view(experts or 1, n, -1)
+    # For each wave lane, verify the checkpoint word that hardware operand B should receive.
+    for lane in range(64):
+        src = rows[:, lane % 16::16].reshape(experts or 1, n // 16, k // 32, 4, words_per_lane)
+        torch.testing.assert_close(words[:, :, :, lane], src[:, :, :, lane // 16])
+    if is_mx:
+        assert not config.use_fused_e8m0_scale
+        assert "weight_scale_2" not in result
+        assert torch.equal(result["weight_scale"], scales.view(torch.uint8))
+
+
+@pytest.mark.parametrize("group_size,n", [(48, 64), (32, 65)])
+def test_nmz_fp8_canonical_tail(group_size, n):
+    from humming.config import LayerConfig
+    from humming.ops.hip_gemm import prepare_weights
+
+    c = LayerConfig(
+        hip_arch="gfx938", sm_version=90, shape_n=n, shape_k=192, a_dtype="float8e4m3",
+        b_dtype="uint4", c_dtype="bfloat16", weight_scale_group_size=group_size,
+    )
+    words = torch.arange(n * 24, dtype=torch.int32).view(n, 24)
+    assert prepare_weights(c, {"weight": words})["weight"].data_ptr() == words.data_ptr()
+
+
+def test_nmz_mxfp4_preserves_distant_group_exponents():
+    from humming.jit.hip import device_arch
+
+    if device_arch(torch.device("cuda", 0)) != "gfx938":
+        pytest.skip("requires native NMZ FP8")
+    n, k = 32, 64
+    layer = HummingLayer(
+        n, k, {"dtype": "float4e2m1", "scale_dtype": "float8e8m0", "group_size": 32},
+        {"dtype": "float8e4m3"}, torch_dtype=torch.bfloat16,
+    ).cuda()
+    layer.weight.data.fill_(0x22222222)  # E2M1 code 2 denotes 1.
+    scale_codes = torch.tensor([107, 127], dtype=torch.uint8, device="cuda")
+    layer.weight_scale.data.view(torch.uint8).view(n, 2).copy_(scale_codes)
+    layer.transform()
+    x = torch.eye(2, device="cuda").repeat_interleave(32, dim=1).to(torch.float8_e4m3fn)
+    y = layer(x, input_scale=torch.ones(2, 1, device="cuda"))
+    expected = torch.tensor([32 * 2.0**-20, 32.0]).view(2, 1).expand(2, n)
+    torch.testing.assert_close(y.float().cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("mode", ["dynamic_token", "dynamic_group"])
+def test_nmz_masked_swiglu_fp8(mode):
+    from humming.jit.hip import device_arch
+    from humming.testing.process_input import assert_process_input_close, process_input_ref
+
+    if device_arch(torch.device("cuda", 0)) != "gfx938":
+        pytest.skip("requires native NMZ FP8")
+    torch.manual_seed(37)
+    x = torch.randn(6, 4096, dtype=torch.bfloat16, device="cuda")
+    counts = torch.tensor([2, 0, 1], dtype=torch.int32, device="cuda")
+    options = dict(quant_mode=mode, quant_dtype="float8e4m3", quant_group_size=128,
+                   group_scale_dtype="float32", layout="grouped_mask", expert_tokens=counts)
+    actual = ops.process_input(x, activation_type="binary_split", activation_impl="(a / (1.0f + expf(-a))) * b", **options)
+    gate, up = x.float().chunk(2, dim=1)
+    expected = process_input_ref(torch.nn.functional.silu(gate) * up, **options)
+    valid = torch.tensor([0, 1, 4], device="cuda")
+    assert_process_input_close(actual, expected, quant_mode=mode, quant_dtype="float8e4m3",
+                               quant_group_size=128, valid_rows=valid)

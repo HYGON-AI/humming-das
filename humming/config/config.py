@@ -285,6 +285,15 @@ class LayerConfig(BaseHummingConfig):
 
         return False
 
+    @property
+    def supports_nmz_mxfp4_scale_bytes(self):
+        return (
+            self.hip_arch == "gfx938" and self.a_dtype in (dtypes.float8e4m3, dtypes.float8e5m2)
+            and self.b_dtype == dtypes.float4e2m1 and self.bs_dtype == dtypes.float8e8m0
+            and self.weight_scale_group_size == 32 and self.weight_scale_type == WeightScaleType.GROUP
+            and not self.has_zero_point
+        )
+
     def __post_init__(self):
         if self.hip_arch is None and self.sm_version is None and torch.version.hip:
             self.hip_arch = current_device.hip_arch
@@ -366,7 +375,8 @@ class LayerConfig(BaseHummingConfig):
                 )
             if self.use_fused_e8m0_scale is None:
                 self.use_fused_e8m0_scale = (
-                    self.a_dtype in (dtypes.int8, dtypes.float8e4m3)
+                    not self.supports_nmz_mxfp4_scale_bytes
+                    and self.a_dtype in (dtypes.int8, dtypes.float8e4m3)
                     and self.b_dtype == dtypes.float4e2m1
                     and self.bs_dtype == dtypes.float8e8m0
                     and self.weight_scale_group_size >= 32

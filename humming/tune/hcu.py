@@ -41,7 +41,7 @@ class HCUHeuristics(DeviceHeuristics):
             return False
         if a not in cls.b8_allowed_dtypes:
             return False
-        return b in (dtypes.float8e4m3, dtypes.float8e5m2, dtypes.float4e2m1, dtypes.float4e0m3)
+        return b in (dtypes.float8e4m3, dtypes.float8e5m2, dtypes.float4e2m1, dtypes.float4e0m3, dtypes.uint4)
 
     @staticmethod
     def grouped_row_blocks(total_rows, experts):
@@ -121,6 +121,15 @@ class Gfx936Heuristics(HCUHeuristics):
 
 class Gfx938Heuristics(HCUHeuristics):
     b8_allowed_dtypes = [dtypes.int8, dtypes.float8e4m3, dtypes.float8e5m2]
+
+    @classmethod
+    def small_m_limit(cls, layer_config):
+        if not cls.use_fp8_mmac(layer_config.a_dtype, layer_config.b_dtype, layer_config.has_zero_point):
+            return 0
+        n = layer_config.shape_n - layer_config.pad_shape_n
+        experts = layer_config.num_experts or 1
+        # At most one M tile per active expert. Avoid a narrow tile when N already fills the device.
+        return 16 * experts if (n + 63) // 64 < current_device.sm_count else 0
 
 
 hcu_heuristics_map = {"gfx936": Gfx936Heuristics, "gfx938": Gfx938Heuristics}

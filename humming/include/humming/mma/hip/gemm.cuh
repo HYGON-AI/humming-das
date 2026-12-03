@@ -106,35 +106,66 @@ __device__ __forceinline__ float weight_scale_value(const void *ws, int64_t inde
     int exponent = static_cast<const uint8_t *>(ws)[index] + int(std::is_same_v<A, Int8>);
     return ldexpf(1.f, exponent);
   }
+  if constexpr (encoding == 3) {
+    const uint32_t code = static_cast<const uint8_t *>(ws)[index];
+    // OCP E8M0 represents 2^(code-127), including subnormal FP32 at 0 and NaN at 255.
+    const uint32_t bits = code == 0 ? 0x00400000u : code == 255 ? 0x7fc00000u : code << 23;
+    return __builtin_bit_cast(float, bits);
+  }
   return static_cast<const float *>(ws)[index];
 }
 
-// Expand a packed FP4 weight to its exact E4M3 representation in a register.
+// Convert one canonical weight nibble to exact E4M3 register bits.
 template <typename T>
-__device__ __forceinline__ uint8_t fp4_to_e4m3(uint8_t code) {
-  static_assert(std::is_same_v<T, Float4E2M1> || std::is_same_v<T, Float4E0M3>);
+__host__ __device__ constexpr uint8_t nibble_to_e4m3(uint8_t code) {
+  static_assert(std::is_same_v<T, UInt4> || std::is_same_v<T, Float4E2M1> || std::is_same_v<T, Float4E0M3>);
+  if constexpr (std::is_same_v<T, UInt4>) {
+    // Checkpoint codes 0..15 represent -8..7, including the asymmetric endpoint -8.
+    constexpr uint64_t negative = 0xb8c0c4c8caccced0ULL;
+    constexpr uint64_t positive = 0x4e4c4a4844403800ULL;
+    return uint8_t(((code & 8) ? positive : negative) >> (8 * (code & 7)));
+  }
   // Magnitudes are {0,.5,1,1.5,2,3,4,6} or {0,1,2,3,4,5,6,7}.
   constexpr uint64_t magnitudes = std::is_same_v<T, Float4E2M1>
       ? 0x4c4844403c383000ULL : 0x4e4c4a4844403800ULL;
   return uint8_t(magnitudes >> (8 * (code & 7))) | ((code & 8) << 4);
 }
 
+// One wave consumes 64 consecutive lane fragments per 16-column x 32-K weight tile.
+template <class W>
+__device__ __forceinline__ const uint32_t *fp8_panel_fragment(const uint32_t *weight, int64_t channel, int k, int pos) {
+  const int64_t tile = (channel / 16) * (k / 32) + pos / 32;
+  const int lane = (pos % 32) / 8 * 16 + channel % 16;
+  return weight + (tile * 64 + lane) * (W::kBits / 4);
+}
+
+template <class T>
+__device__ __forceinline__ I32x2 load_aligned_fp8_fragment(const uint8_t *source) {
+  uint64_t bytes = 0;
+  if constexpr (T::kBits == 8) {
+    __builtin_memcpy(&bytes, source, sizeof(bytes));
+  } else {
+    uint32_t word;
+    __builtin_memcpy(&word, source, sizeof(word));
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+      bytes |= uint64_t(nibble_to_e4m3<T>(word >> (4 * j))) << (8 * j);
+  }
+  return __builtin_bit_cast(I32x2, bytes);
+}
+
 template <typename T>
 __device__ __forceinline__ I32x2 load_fp8_fragment(const uint8_t *row, int first, int end) {
   uint64_t data = 0;
-  if constexpr (T::kBits == 8) {
-    if (first + 8 <= end) {
-      __builtin_memcpy(&data, row + first, sizeof(data));
-      return __builtin_bit_cast(I32x2, data);
-    }
-  }
+  if (first + 8 <= end && (T::kBits == 8 || first % 2 == 0))
+    return load_aligned_fp8_fragment<T>(row + int64_t(first) * T::kBits / 8);
 #pragma unroll
   for (int j = 0; j < 8; ++j) {
     const int k = first + j;
     if (k < end) {
       uint8_t code;
       if constexpr (T::kBits == 8) code = row[k];
-      else code = fp4_to_e4m3<T>(row[k / 2] >> (4 * (k % 2)));
+      else code = nibble_to_e4m3<T>(row[k / 2] >> (4 * (k % 2)));
       data |= uint64_t(code) << (8 * j);
     }
   }
@@ -165,7 +196,7 @@ __device__ __forceinline__ uint64_t unpack_i8_fragment(uint32_t word) {
 
 // Each wave produces 16x16 outputs. Low-bit weights remain packed in global
 // memory. Accumulate each quantization group before applying FP32 scales.
-template <class A, class W, class AS, class Out, int mode, bool wide_layout, bool use_bf16, bool integer_mmac, bool half_accum = false, int scale_encoding = 0, bool native_fp8 = false, int waves_n = 4>
+template <class A, class W, class AS, class Out, int mode, bool wide_layout, bool use_bf16, bool integer_mmac, bool half_accum = false, int scale_encoding = 0, bool native_fp8 = false, int waves_n = 4, bool fp8_panel = false>
 __global__ void mixed_gemm(const void *input, const uint32_t *weight, const void *ws, const float *zp,
     const float *ws2, const float *bias, const void *as, const float *as2, Out *output,
     const void *layout_ptr, const int *sorted, const int *expert_ids, const int *padded,
@@ -257,7 +288,13 @@ __global__ void mixed_gemm(const void *input, const uint32_t *weight, const void
           const int first_k = pos + g * 8;
           I32x2 av{}, bv{};
           if (active) av = load_fp8_fragment<A>(a_row, first_k, end);
-          if (operand_col < n) bv = load_fp8_fragment<W>(w_row, first_k, end);
+          if constexpr (fp8_panel) {
+            // Panel eligibility guarantees full N and K tiles, including scale-group boundaries.
+            const auto *fragment = fp8_panel_fragment<W>(weight, b_row, k, first_k);
+            bv = load_aligned_fp8_fragment<W>(reinterpret_cast<const uint8_t *>(fragment));
+          } else if (operand_col < n) {
+            bv = load_fp8_fragment<W>(w_row, first_k, end);
+          }
           partial = mmac_fp8<std::is_same_v<A, Float8E5M2>, std::is_same_v<W, Float8E5M2>>(av, bv, partial);
         }
 #elif defined(__HIP_DEVICE_COMPILE__)
@@ -276,7 +313,13 @@ __global__ void mixed_gemm(const void *input, const uint32_t *weight, const void
                 av[j] = operand<use_bf16>(v);
               }
               if (operand_col < n) {
-                float v = unpack_weight<W>(weights, ix, zp, b_row, groups, wg);
+                float v;
+                if constexpr (fp8_panel) {
+                  const auto *fragment = fp8_panel_fragment<W>(weight, b_row, k, ix);
+                  v = unpack_weight<W>(fragment, ix % 8, nullptr, 0, 1, 8);
+                } else {
+                  v = unpack_weight<W>(weights, ix, zp, b_row, groups, wg);
+                }
                 if constexpr (half_accum) v *= weight_scale_value<scale_encoding, A>(ws, scale_base + int64_t(operand_col / ng) * groups + start / wg);
                 bv[j] = operand<use_bf16>(v);
               }
