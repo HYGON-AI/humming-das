@@ -218,11 +218,15 @@ class CompressedTensorsWeightSchema(BaseWeightSchema):
             weight = ops.convert_weight(weight.view(torch.int32), "int8", "uint8", inplace=allow_inplace)
         weight = weight.view(torch.int32)
         weight_scale = tensors["weight_scale"]
+        preserve_channel_scale = (
+            torch.version.hip is not None and self.format == "pack-quantized"
+            and self.strategy == "channel" and weight_scale.dtype == torch.float32
+        )
         if self.format.startswith("mxfp"):
             weight_scale = weight_scale.view(torch.float8_e8m0fnu)
         elif self.format.startswith("nvfp4"):
             weight_scale = weight_scale.view(torch.float8_e4m3fn)
-        elif self.strategy != "tensor":
+        elif self.strategy != "tensor" and not preserve_channel_scale:
             weight_scale = weight_scale.to(param_dtype)
 
         if self.strategy in ["group", "tensor_group"]:
@@ -264,7 +268,7 @@ class CompressedTensorsWeightSchema(BaseWeightSchema):
                 weight_scale = weight_scale.float() * weight_scale_2.float()
                 output_tensors["weight_scale"] = weight_scale.to(param_dtype)
 
-        bs_dtype = dtypes.float32 if self.strategy == "tensor" else None
+        bs_dtype = dtypes.float32 if self.strategy == "tensor" or preserve_channel_scale else None
         if self.format in ["int-quantized", "float-quantized", "naive-quantized"]:
             assert self.num_bits == 8
             b_dtype = dtypes.uint8 if self.type == "int" else dtypes.float8e4m3

@@ -1,6 +1,6 @@
 import torch
 
-from humming.ops.utils import _prepare_output_arg, _should_use_torch_op, init_humming_launcher
+from humming.ops.utils import _prepare_output_arg, init_humming_launcher
 
 
 def register_kernel(cubin_path: str) -> tuple[int, str]:
@@ -49,29 +49,17 @@ def launch_kernel(
     locks: torch.Tensor | None = None,
     top_k: int = 1,
     valid_shape_m: int = 0,
-    _infer_route_block: bool = False,
 ) -> torch.Tensor:
     assert weight_scale is not None, "weight_scale is required (a lone scale also rides this slot)"
     if isinstance(configs, list):
         configs = torch.tensor(configs, dtype=torch.int64, device="cpu")
     if torch.version.hip:
-        from humming.jit.hip import registered_config
-        from humming.ops.gemm import _get_humming_gemm_output_meta
-        from humming.ops.hip_gemm import _registered_out
+        from humming.ops.hip_gemm import _launch_registered
 
-        if outputs is None:
-            meta = registered_config(configs, valid_shape_m or inputs.size(0))
-            n, dtype, indexed = _get_humming_gemm_output_meta(meta["layer"], meta["compute"])
-            outputs = inputs.new_empty((inputs.size(0) * (top_k if indexed else 1), n), dtype=dtype)
-        launch = (
-            torch.ops.humming.hip_registered_gemm_out if _should_use_torch_op(inputs) else _registered_out
+        return _launch_registered(
+            inputs, configs, weight, weight_scale, outputs, input_scale, input_scale_2, zero_point,
+            bias, weight_scale_2, expert_layout, sorted_ids, expert_ids, num_tokens_padded, top_k, valid_shape_m,
         )
-        launch(
-            inputs, configs, weight, weight_scale, outputs, input_scale, input_scale_2,
-            zero_point, bias, weight_scale_2, expert_layout, sorted_ids, expert_ids,
-            num_tokens_padded, top_k, valid_shape_m, _infer_route_block,
-        )
-        return outputs
 
     outputs = _prepare_output_arg(inputs, outputs, inputs.dtype)
     if outputs.nelement() > 0 and locks is None:

@@ -175,6 +175,14 @@ def build_hip(output_dir: str | Path | None, targets: tuple[str, ...]) -> Path:
                 artifacts.append(
                     compile_mixed(a, b, dtypes.float32, dtypes.bfloat16, 0, False, arch, a.is_integer_type)
                 )
+            # The small-M BMZ policy and explicit NMZ tile overrides share the same ABI.
+            for weight in (dtypes.uint4, dtypes.float4e2m1):
+                artifacts.append(
+                    compile_mixed(
+                        dtypes.int8, weight, dtypes.float32, dtypes.bfloat16, 0, False, arch,
+                        integer_mmac=True, block_n=16,
+                    )
+                )
             for mode, wide in ((1, False), (1, True), (2, False), (2, True), (3, False)):
                 artifacts.append(
                     compile_mixed(

@@ -166,6 +166,7 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
             layer = LayerConfig(**self.to_dict(LayerConfig))
             compute = ComputeConfig(**self.to_dict(ComputeConfig))
             mode = ROUTING.index((compute.gemm_type or GemmType.DENSE).value)
+            block_n = hcu_heuristics_map[self.hip_arch].mixed_block_n(self.block_shape)
             meta = json.dumps(
                 {
                     "name": "humming::hip::mixed_gemm",
@@ -173,7 +174,9 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
                     "kind": "gemm",
                     "layer": layer.to_str(),
                     "compute": compute.to_str(),
-                    "tuning": json.dumps({"block_shape": self.block_shape, "use_gate_lds": self.use_gate_lds}),
+                    "tuning": json.dumps(
+                        {"block_shape": self.block_shape, "hip_block_n": block_n, "use_gate_lds": self.use_gate_lds}
+                    ),
                 }
             )
             self.kernel_filename = compile_mixed(
@@ -188,6 +191,7 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
                 meta,
                 half_accum=self.use_f16_accum,
                 has_zero_point=self.has_zero_point,
+                block_n=block_n,
                 scale_encoding=1 if self.use_int_weight_scale else 2 if self.use_fused_e8m0_scale else 0,
             )
             self.register_kernel()
@@ -761,14 +765,24 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
             if not tuning_obj:
                 tuning_obj = get_heuristics_config(layer_config_obj, **compute_obj, device=device_index)
             elif layer_config_obj.hip_arch:
-                # HCU callers may override only the routing block or the masked Gate + Up schedule.
-                defaults = get_heuristics_config(
-                    layer_config_obj, shape_m=1, **compute_obj, device=device_index
-                )
                 if isinstance(tuning_obj, list):
-                    tuning_obj = [(lo, hi, defaults | entry) for lo, hi, entry in tuning_obj]
-                else:
+                    tuning_obj = [
+                        (
+                            lo,
+                            hi,
+                            get_heuristics_config(
+                                layer_config_obj, shape_m=lo + 1, **compute_obj, device=device_index
+                            ) | entry,
+                        )
+                        for lo, hi, entry in tuning_obj
+                    ]
+                elif "block_shape" in tuning_obj:
+                    defaults = get_heuristics_config(layer_config_obj, shape_m=1, **compute_obj, device=device_index)
                     tuning_obj = defaults | tuning_obj
+                else:
+                    # A scheduling flag alone preserves the device's load-dependent tiles.
+                    ranges = get_heuristics_config(layer_config_obj, **compute_obj, device=device_index)
+                    tuning_obj = [(lo, hi, config | tuning_obj) for lo, hi, config in ranges]
         return layer_obj, compute_obj, tuning_obj
 
     @classmethod

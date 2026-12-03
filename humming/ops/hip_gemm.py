@@ -12,7 +12,7 @@ from torch._subclasses.fake_tensor import FakeTensor
 from humming import dtypes
 from humming.config import LayerConfig
 from humming.jit.hip import LaunchConfig, compile_template, device_arch, launch_template, template_function
-from humming.ops.utils import register_op
+from humming.ops.utils import _should_use_torch_op, register_op
 from humming.utils.math import ceil_div
 from humming.utils.weight import decode_e5m3_scale
 
@@ -34,7 +34,7 @@ def use_w4a8_layout(c):
     n, k = c.shape_n - c.pad_shape_n, c.shape_k - c.pad_shape_k
     return (
         c.a_dtype == dtypes.int8
-        and c.b_dtype == dtypes.uint4
+        and c.b_dtype in (dtypes.uint4, dtypes.float4e0m3)
         and c.is_token_input_scale
         and c.is_channel_weight_scale
         and c.as_dtype == dtypes.float32
@@ -89,14 +89,19 @@ def prepare_weights(config, tensors):
     if use_w4a8_layout(config):
         from humming.ops.hip_w4a8 import pack_mmac_w4a8
 
-        prepared["weight"] = pack_mmac_w4a8(prepared["weight"])
+        # The upstream schema may express symmetric INT4 as E0M3 sign-magnitude.
+        # Normalize packed words during loading, before applying the native wave layout.
+        weight = prepared["weight"]
+        if config.b_dtype == dtypes.float4e0m3:
+            weight = ops.convert_weight(weight, "float4e0m3", "uint4")
+        prepared["weight"] = pack_mmac_w4a8(weight)
     return prepared
 
 
 @functools.cache
 def compile_mixed(
     a, b, scale, out, mode, wide, arch, integer_mmac=False, metadata="", half_accum=False, scale_encoding=0,
-    *, has_zero_point=False,
+    *, has_zero_point=False, block_n=64,
 ):
     if a not in ACTIVATIONS or not 1 <= b.num_bits <= 8:
         raise ValueError(f"unsupported DCU operand types {a}, {b}")
@@ -107,6 +112,8 @@ def compile_mixed(
     from humming.tune.hcu import hcu_heuristics_map
 
     native_fp8 = hcu_heuristics_map[arch].use_fp8_mmac(a, b, has_zero_point, half_accum)
+    if block_n not in (16, 32, 64):
+        raise ValueError(f"unsupported HCU output tile width {block_n}")
     output = {dtypes.bfloat16: "hip_bfloat16", dtypes.float16: "half"}[out]
     args = [
         a.to_cpp_str(),
@@ -120,6 +127,7 @@ def compile_mixed(
         str(half_accum).lower(),
         str(scale_encoding),
         str(native_fp8).lower(),
+        str(block_n // 16),
     ]
     expr = "humming::hip::mixed_gemm<" + ", ".join(args) + ">"
     from humming.jit.hip import describe_gemm
@@ -161,6 +169,7 @@ def _mixed_out(
     top_k: int,
     kernel_path: str | None = None,
     valid_shape_m: int = 0,
+    infer_route_block: bool = False,
 ) -> None:
     if isinstance(inputs, FakeTensor):
         return
@@ -204,6 +213,12 @@ def _mixed_out(
         ):
             raise ValueError("invalid expert counts or offsets")
         wide = expert_layout.dtype == torch.int64
+    tuning = json.loads(tuning_config or "{}")
+    if isinstance(tuning, list):
+        m = max(1, valid_shape_m or rows)
+        tuning = next(cfg for lo, hi, cfg in tuning if lo < m and (hi <= 0 or m <= hi))
+    # Historical descriptors used arbitrary CUDA tile hints with a fixed 64-column HIP kernel.
+    tile = tuning.get("hip_block_n", 64)
     route_block = 1
     sorted_capacity = 0
     blocks = min(ceil_div(rows, 16), 1024) if mode == 0 else 1
@@ -214,10 +229,7 @@ def _mixed_out(
         if sorted_ids.ndim != 1 or expert_ids.ndim != 1 or num_tokens_padded.numel() != 1:
             raise ValueError("invalid indexed metadata")
         blocks, sorted_capacity = expert_ids.numel(), sorted_ids.numel()
-        if tuning_config:
-            tuning = json.loads(tuning_config)
-            if isinstance(tuning, list):
-                tuning = next(entry[2] for entry in tuning if entry[0] < rows <= entry[1])
+        if not infer_route_block and "block_shape" in tuning:
             route_block = tuning["block_shape"][0]
         elif blocks and sorted_capacity % blocks == 0:
             route_block = sorted_capacity // blocks
@@ -284,13 +296,7 @@ def _mixed_out(
     if use_w4a8_layout(c):
         from humming.ops.hip_w4a8 import hip_w4a8_gemm
 
-        use_gate_lds = False
-        if mode == 1 and tuning_config:
-            tuning = json.loads(tuning_config)
-            if isinstance(tuning, list):
-                m = max(1, valid_shape_m or rows)
-                tuning = next((cfg for lo, hi, cfg in tuning if lo < m and (hi <= 0 or m <= hi)), {})
-            use_gate_lds = tuning.get("use_gate_lds", False)
+        use_gate_lds = mode == 1 and tuning.get("use_gate_lds", False)
         hip_w4a8_gemm(
             inputs,
             weight,
@@ -315,7 +321,13 @@ def _mixed_out(
         raise ValueError("GEMM dimensions exceed HIP launch limits")
     from humming.tune.hcu import hcu_heuristics_map
 
-    integer_mmac = hcu_heuristics_map[arch].use_integer_mmac(c)
+    policy = hcu_heuristics_map[arch]
+    if mode in (1, 2):
+        # Masked storage can be mostly padding. A host-side hint is optional;
+        # the device counts always determine which rows may be read or written.
+        total = valid_shape_m if mode == 1 else rows
+        blocks = policy.grouped_row_blocks(total, experts)
+    integer_mmac = policy.use_integer_mmac(c)
     path = (
         kernel_path
         if kernel_path is not None and not wide
@@ -331,11 +343,12 @@ def _mixed_out(
             half_accum=bool(compute.get("use_f16_accum")),
             scale_encoding=encoding,
             has_zero_point=c.has_zero_point,
+            block_n=tile,
         )
     )
     grid = LaunchConfig()
-    grid.gridDimX, grid.gridDimY, grid.gridDimZ = ceil_div(n, 64), blocks, experts if mode != 3 else 1
-    grid.blockDimX = 256
+    grid.gridDimX, grid.gridDimY, grid.gridDimZ = ceil_div(n, tile), blocks, experts if mode != 3 else 1
+    grid.blockDimX = tile // 16 * 64
     grid.hStream = torch.cuda.current_stream(inputs.device).cuda_stream
     scalar_args = [
         rows,
@@ -383,9 +396,29 @@ def _registered_out(
     from humming.jit.hip import registered_config
 
     meta = registered_config(configs, valid_shape_m or inputs.size(0))
-    tuning = None if infer_route_block and sorted_ids is not None else meta["tuning"]
     _mixed_out(
-        inputs, weight, weight_scale, outputs, meta["layer"], meta["compute"], tuning,
+        inputs, weight, weight_scale, outputs, meta["layer"], meta["compute"], meta["tuning"],
         input_scale, input_scale_2, zero_point, bias, weight_scale_2, expert_layout,
-        sorted_ids, expert_ids, num_tokens_padded, top_k, meta["path"], valid_shape_m,
+        sorted_ids, expert_ids, num_tokens_padded, top_k, meta["path"], valid_shape_m, infer_route_block,
     )
+
+
+def _launch_registered(
+    inputs, configs, weight, weight_scale, outputs, input_scale, input_scale_2, zero_point,
+    bias, weight_scale_2, expert_layout, sorted_ids, expert_ids, num_tokens_padded, top_k, valid_shape_m,
+    *, infer_route_block=False,
+):
+    if outputs is None:
+        from humming.jit.hip import registered_config
+        from humming.ops.gemm import _get_humming_gemm_output_meta
+
+        meta = registered_config(configs, valid_shape_m or inputs.size(0))
+        n, dtype, indexed = _get_humming_gemm_output_meta(meta["layer"], meta["compute"])
+        outputs = inputs.new_empty((inputs.size(0) * (top_k if indexed else 1), n), dtype=dtype)
+    launch = torch.ops.humming.hip_registered_gemm_out if _should_use_torch_op(inputs) else _registered_out
+    launch(
+        inputs, configs, weight, weight_scale, outputs, input_scale, input_scale_2, zero_point,
+        bias, weight_scale_2, expert_layout, sorted_ids, expert_ids, num_tokens_padded, top_k, valid_shape_m,
+        infer_route_block,
+    )
+    return outputs

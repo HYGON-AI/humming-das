@@ -3,6 +3,7 @@
 import math
 
 from humming import dtypes
+from humming.device import current_device
 from humming.tune.base import DeviceHeuristics
 
 
@@ -42,14 +43,28 @@ class HCUHeuristics(DeviceHeuristics):
             return False
         return b in (dtypes.float8e4m3, dtypes.float8e5m2, dtypes.float4e2m1, dtypes.float4e0m3)
 
+    @staticmethod
+    def grouped_row_blocks(total_rows, experts):
+        return max(1, min(1024, (total_rows + 16 * experts - 1) // (16 * experts)))
+
+    @staticmethod
+    def mixed_block_n(block_shape):
+        width = block_shape[1]
+        return width if width in (16, 32) else 64
+
+    @classmethod
+    def small_m_limit(cls, layer_config):
+        return 0
+
     @classmethod
     def get_config(cls, layer_config, shape_m, use_f16_accum=False, **options):
         native_fp8 = cls.use_fp8_mmac(
             layer_config.a_dtype, layer_config.b_dtype, layer_config.has_zero_point, use_f16_accum
         )
         tile_k = 32 if cls.use_integer_mmac(layer_config) or native_fp8 else 16
+        block_n = 16 if 0 < shape_m <= cls.small_m_limit(layer_config) else 64
         return {
-            "block_shape": (16, 64, tile_k),
+            "block_shape": (16, block_n, tile_k),
             "warp_shape": (16, 16, tile_k),
             "mma_type": "mmac",
             "use_f16_accum": use_f16_accum,
@@ -58,11 +73,28 @@ class HCUHeuristics(DeviceHeuristics):
 
     @classmethod
     def get_configs(cls, layer_config, **options):
-        return [(0, 1 << 30, cls.get_config(layer_config, 1, **options))]
+        boundary = cls.small_m_limit(layer_config)
+        configs = []
+        if boundary:
+            configs.append((0, boundary, cls.get_config(layer_config, boundary, **options)))
+        configs.append((boundary, 1 << 30, cls.get_config(layer_config, boundary + 1, **options)))
+        return configs
 
 
 class Gfx936Heuristics(HCUHeuristics):
     masked_w4a8_shapes = frozenset({(4096, 4096), (4096, 2048)})
+
+    @classmethod
+    def small_m_limit(cls, layer_config):
+        # One 16-row tile per expert: narrow CTAs expose more independent
+        # column work when the default grid would leave compute units idle.
+        if layer_config.a_dtype != dtypes.int8 or layer_config.b_dtype.num_bits != 4:
+            return 0
+        if not layer_config.is_group_weight_scale or layer_config.has_zero_point:
+            return 0
+        n = layer_config.shape_n - layer_config.pad_shape_n
+        experts = layer_config.num_experts or 1
+        return 16 * experts if (n + 63) // 64 * experts < current_device.sm_count else 0
 
 
 class Gfx938Heuristics(HCUHeuristics):

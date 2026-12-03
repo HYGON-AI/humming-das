@@ -141,16 +141,38 @@ __device__ __forceinline__ I32x2 load_fp8_fragment(const uint8_t *row, int first
   return __builtin_bit_cast(I32x2, data);
 }
 
+// Expand eight consecutive checkpoint nibbles to one signed-byte MMAC operand.
+template <class W>
+__device__ __forceinline__ uint64_t unpack_i8_fragment(uint32_t word) {
+  uint64_t bytes = 0;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const unsigned nibble = (word >> (4 * j)) & 15;
+    int value;
+    if constexpr (W::kIsIntegerType) {
+      value = int(nibble) - 8;
+    } else {
+      const unsigned magnitude = nibble & 7;
+      // E2M1 uses twice its exact value; the accumulator rescales after MMAC.
+      const int absolute = std::is_same_v<W, Float4E2M1>
+          ? int((0xc8643210u >> (4 * magnitude)) & 15) : int(magnitude);
+      value = (nibble & 8) ? -absolute : absolute;
+    }
+    bytes |= uint64_t(uint8_t(value)) << (8 * j);
+  }
+  return bytes;
+}
+
 // Each wave produces 16x16 outputs. Low-bit weights remain packed in global
 // memory. Accumulate each quantization group before applying FP32 scales.
-template <class A, class W, class AS, class Out, int mode, bool wide_layout, bool use_bf16, bool integer_mmac, bool half_accum = false, int scale_encoding = 0, bool native_fp8 = false>
+template <class A, class W, class AS, class Out, int mode, bool wide_layout, bool use_bf16, bool integer_mmac, bool half_accum = false, int scale_encoding = 0, bool native_fp8 = false, int waves_n = 4>
 __global__ void mixed_gemm(const void *input, const uint32_t *weight, const void *ws, const float *zp,
     const float *ws2, const float *bias, const void *as, const float *as2, Out *output,
     const void *layout_ptr, const int *sorted, const int *expert_ids, const int *padded,
     int rows, int n, int k, int experts, int top_k, int route_block, int sorted_capacity,
     int ag, int wg, int ng, int step_size, int ws2_width, int as_rows, int as2_rows, bool m_major) {
   const int lane = threadIdx.x % 64, r = lane % 16, g = lane / 16;
-  const int col_start = (blockIdx.x * 4 + threadIdx.x / 64) * 16;
+  const int col_start = (blockIdx.x * waves_n + threadIdx.x / 64) * 16;
   if (col_start >= n) return;
   const int operand_col = col_start + r;
   int expert = blockIdx.z;
@@ -192,13 +214,19 @@ __global__ void mixed_gemm(const void *input, const uint32_t *weight, const void
         I32x4 iacc{};
         for (int pos = start; pos < end; pos += 32) {
           uint64_t av = 0, bv = 0;
-          if constexpr (std::is_same_v<A, Int8> && W::kIsIntegerType && W::kBits == 8) {
+          constexpr bool packed4 = W::kBits == 4 && (W::kIsIntegerType ||
+              std::is_same_v<W, Float4E2M1> || std::is_same_v<W, Float4E0M3>);
+          if constexpr (std::is_same_v<A, Int8> && (packed4 || (W::kIsIntegerType && W::kBits == 8))) {
             const int first_k = pos + g * 8;
-            if (!zp && pos + 32 <= end) {
+            if (!zp && pos + 32 <= end && (!packed4 || first_k % 8 == 0)) {
               if (active) __builtin_memcpy(&av, static_cast<const uint8_t *>(input) + in_row * k + first_k, 8);
               if (operand_col < n) {
-                __builtin_memcpy(&bv, reinterpret_cast<const uint8_t *>(weights) + first_k, 8);
-                bv ^= 0x8080808080808080ULL; // checkpoint offset-binary to signed INT8 bytes
+                if constexpr (packed4) {
+                  bv = unpack_i8_fragment<W>(weights[first_k / 8]);
+                } else {
+                  __builtin_memcpy(&bv, reinterpret_cast<const uint8_t *>(weights) + first_k, 8);
+                  bv ^= 0x8080808080808080ULL;
+                }
               }
               iacc = mmac_i8(__builtin_bit_cast(I32x2, av), __builtin_bit_cast(I32x2, bv), iacc);
               continue;

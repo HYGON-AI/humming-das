@@ -199,7 +199,7 @@ def test_hcu_fp8_instruction_policy(arch, a, b):
     assert not policy.use_fp8_mmac(a, b, use_f16_accum=True)
 
 
-@pytest.mark.parametrize("weight_dtype", ["uint8", "float4e2m1", "float4e0m3"])
+@pytest.mark.parametrize("weight_dtype", ["uint4", "uint8", "float4e2m1", "float4e0m3"])
 def test_registered_gemm_with_partial_k_tile(weight_dtype):
     from humming.kernel.humming import HummingKernel
 
@@ -225,3 +225,90 @@ def test_registered_gemm_with_partial_k_tile(weight_dtype):
 
     captured = torch.compile(forward, fullgraph=True, backend="eager")(x)
     torch.testing.assert_close(captured, y, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("fmt", ["uint4", "float4e2m1"])
+def test_hcu_load_range_dispatch(fmt):
+    from humming.jit.hip import device_arch, registered_config
+    from humming.kernel.humming import HummingKernel
+
+    layer = HummingLayer(128, 384, {"dtype": fmt, "group_size": 48}, {"dtype": "int8"},
+                         torch_dtype=torch.bfloat16).cuda()
+    layer.load_from_unquantized(torch.randn(128, 384, device="cuda", dtype=torch.bfloat16))
+    reference = layer.weight_schema.dequant_tensors(layer.state_dict()).float()
+    layer.transform()
+    weight_ptr = layer.weight.data_ptr()
+    configs = HummingKernel.prepare_kernels(layer.humming_config.to_str(), device=layer.weight.device)
+    if device_arch(layer.weight.device) == "gfx936":
+        assert registered_config(configs, 16)["path"] != registered_config(configs, 17)["path"]
+        override = HummingKernel.prepare_kernels(
+            layer.humming_config.to_str(), tuning_config={"use_gate_lds": False}, device=layer.weight.device
+        )
+        for rows in (16, 17):
+            assert registered_config(override, rows)["path"] == registered_config(configs, rows)["path"]
+    for rows in (1, 16, 17, 128):
+        x = torch.randint(-127, 128, (rows, 384), device="cuda", dtype=torch.int8)
+        scale = torch.rand(rows, 1, device="cuda") / 127
+        result = layer(x, input_scale=scale)
+        torch.testing.assert_close(result.float(), (x.float() * scale) @ reference.T, atol=.08, rtol=.012)
+    assert layer.weight.data_ptr() == weight_ptr
+
+
+@pytest.mark.parametrize(
+    "checkpoint,lower,n", [("compressed-tensors", -8, 96), ("compressed-tensors", -7, 128), ("gptq", -8, 96)]
+)
+def test_hcu_checkpoint_to_ragged_grouped_moe(checkpoint, lower, n):
+    from humming.layer import HummingMethod
+    from humming.schema.compressed_tensors import CompressedTensorsWeightSchema
+    from humming.schema.gptq import GPTQWeightSchema
+    from humming.schema.humming import HummingInputSchema
+
+    torch.manual_seed(472)
+    experts, capacity, k = 3, 79, 192
+    signed = torch.randint(lower, 8, (experts, n, k), dtype=torch.int32)
+    shifts = torch.arange(8, dtype=torch.int32) * 4
+    packed = ((signed + 8).view(experts, n, -1, 8) << shifts).sum(-1).int().cuda()
+    if checkpoint == "compressed-tensors":
+        schema = CompressedTensorsWeightSchema(format="pack-quantized", type="int", num_bits=4, strategy="channel")
+        scales = torch.rand(experts, n, 1) * .01
+        group_k = k
+        weights = {"weight_packed": packed, "weight_scale": scales.cuda()}
+    else:
+        group_k = 48
+        schema = GPTQWeightSchema(bits=4, group_size=group_k)
+        scales = torch.randn(experts, n, k // group_k).bfloat16()
+        weights = {"qweight": packed.transpose(1, 2), "scales": scales.cuda().transpose(1, 2)}
+
+    canonical, tensors = schema.convert_humming(
+        weights, [n // 2, n // 2], [k], torch.bfloat16, num_experts=experts,
+        device=packed.device,
+    )
+    if checkpoint == "compressed-tensors":
+        assert canonical.bs_dtype == dtypes.float32
+        assert canonical.b_dtype == (dtypes.float4e0m3 if lower == -7 else dtypes.uint4)
+    torch.testing.assert_close(tensors["weight_scale"].cpu(), scales, rtol=0, atol=0)
+    layer = torch.nn.Module()
+    for key, tensor in tensors.items():
+        HummingMethod.may_set_param(layer, "w13_" + key, tensor)
+    input_schema = HummingInputSchema(a_dtype="int8", input_scale_dtype="float32", input_quant_mode="dynamic_token")
+    HummingMethod.prepare_layer_meta(
+        layer, n, k, canonical, input_schema, num_experts=experts, torch_dtype=torch.bfloat16, sublayer_name="w13",
+    )
+    HummingMethod.transform_humming_layer(layer, sublayer_name="w13")
+    weight_ptr = layer.w13_weight.data_ptr()
+    x = torch.randint(-127, 128, (experts, capacity, k), dtype=torch.int8)
+    token_scales = torch.rand(experts, capacity, 1)
+    dequant = signed * scales.float().repeat_interleave(group_k, -1)
+    reference = ((x.float() @ dequant.transpose(1, 2)) * token_scales).bfloat16()
+    for live in ([0, 1, 13], [77, 0, 48]):
+        counts = torch.tensor(live, device=packed.device, dtype=torch.int64)
+        outputs = torch.full((experts, capacity, n), -777, dtype=torch.bfloat16, device=packed.device)
+        HummingMethod.forward_layer(
+            layer, inputs=x.cuda().flatten(0, 1), input_scale=token_scales.cuda().flatten(0, 1),
+            outputs=outputs.flatten(0, 1), expert_layout=counts, valid_shape_m=sum(live),
+            compute_config={"gemm_type": "grouped_masked"}, sublayer_name="w13",
+        )
+        for expert, rows in enumerate(live):
+            torch.testing.assert_close(outputs[expert, :rows].cpu(), reference[expert, :rows], rtol=.012, atol=.08)
+            assert (outputs[expert, rows:] == -777).all()
+    assert layer.w13_weight.data_ptr() == weight_ptr

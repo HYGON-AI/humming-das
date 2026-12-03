@@ -80,6 +80,14 @@ def humming_gemm(
     else:
         configs = _prepare_kernels_op(inputs, layer_config, compute_config, tuning_config)
 
+    if torch.version.hip:
+        from humming.ops.hip_gemm import _launch_registered
+
+        return _launch_registered(
+            inputs, configs, weight, weight_scale, outputs, input_scale, input_scale_2, zero_point,
+            bias, weight_scale_2, expert_layout, sorted_ids, expert_ids, num_tokens_padded, top_k, valid_shape_m,
+            infer_route_block=not tuning_config,
+        )
     return launch_kernel(
         configs=configs,
         inputs=inputs,
@@ -98,5 +106,4 @@ def humming_gemm(
         locks=locks,
         top_k=top_k,
         valid_shape_m=valid_shape_m,
-        _infer_route_block=not tuning_config,
     )
