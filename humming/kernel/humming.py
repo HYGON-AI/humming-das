@@ -126,6 +126,7 @@ extern "C" __constant__ uint32_t BS_DTYPE_ID = {{bs_dtype}}::kId;
 
 @dataclasses.dataclass(kw_only=True)
 class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
+    use_gate_lds: bool = False
     name: ClassVar[str] = "humming"
     disable_fast_math: ClassVar[bool] = True
     _str2kernel_cache: ClassVar[dict[tuple, torch.Tensor]] = {}
@@ -160,6 +161,7 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
     def init_kernel(self) -> None:
         if self.hip_arch:
             from humming.ops.hip_gemm import ROUTING, compile_mixed
+            from humming.tune.hcu import hcu_heuristics_map
 
             layer = LayerConfig(**self.to_dict(LayerConfig))
             compute = ComputeConfig(**self.to_dict(ComputeConfig))
@@ -171,18 +173,8 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
                     "kind": "gemm",
                     "layer": layer.to_str(),
                     "compute": compute.to_str(),
-                    "tuning": json.dumps({"block_shape": self.block_shape}),
+                    "tuning": json.dumps({"block_shape": self.block_shape, "use_gate_lds": self.use_gate_lds}),
                 }
-            )
-            integer_mmac = (
-                self.a_dtype.is_integer_type and self.b_dtype.is_integer_type and not self.is_fp_zero_point
-            )
-            integer_mmac &= not self.has_zero_point or self.b_dtype.num_bits < 8
-            integer_mmac |= self.use_fused_e8m0_scale and self.a_dtype == dtypes.int8
-            k = self.shape_k - self.pad_shape_k
-            integer_mmac &= (
-                math.gcd(self.weight_scale_group_size or k, self.input_scale_group_size or k)
-                <= (2**31 - 1) // 16384
             )
             self.kernel_filename = compile_mixed(
                 self.a_dtype,
@@ -192,9 +184,10 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
                 mode,
                 False,
                 self.hip_arch,
-                integer_mmac,
+                hcu_heuristics_map[self.hip_arch].use_integer_mmac(layer),
                 meta,
                 half_accum=self.use_f16_accum,
+                has_zero_point=self.has_zero_point,
                 scale_encoding=1 if self.use_int_weight_scale else 2 if self.use_fused_e8m0_scale else 0,
             )
             self.register_kernel()
@@ -763,8 +756,19 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
             layer_config_obj = LayerConfig(**layer_obj)
             layer_config_obj.check_device(device_index)
             layer_obj["sm_version"] = layer_config_obj.sm_version
+            if layer_config_obj.hip_arch:
+                layer_obj["hip_arch"] = layer_config_obj.hip_arch
             if not tuning_obj:
                 tuning_obj = get_heuristics_config(layer_config_obj, **compute_obj, device=device_index)
+            elif layer_config_obj.hip_arch:
+                # HCU callers may override only the routing block or the masked Gate + Up schedule.
+                defaults = get_heuristics_config(
+                    layer_config_obj, shape_m=1, **compute_obj, device=device_index
+                )
+                if isinstance(tuning_obj, list):
+                    tuning_obj = [(lo, hi, defaults | entry) for lo, hi, entry in tuning_obj]
+                else:
+                    tuning_obj = defaults | tuning_obj
         return layer_obj, compute_obj, tuning_obj
 
     @classmethod

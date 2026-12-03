@@ -95,7 +95,8 @@ def prepare_weights(config, tensors):
 
 @functools.cache
 def compile_mixed(
-    a, b, scale, out, mode, wide, arch, integer_mmac=False, metadata="", half_accum=False, scale_encoding=0
+    a, b, scale, out, mode, wide, arch, integer_mmac=False, metadata="", half_accum=False, scale_encoding=0,
+    *, has_zero_point=False,
 ):
     if a not in ACTIVATIONS or not 1 <= b.num_bits <= 8:
         raise ValueError(f"unsupported DCU operand types {a}, {b}")
@@ -103,6 +104,9 @@ def compile_mixed(
         out != dtypes.float16 or a not in (dtypes.float16, dtypes.float8e4m3, dtypes.float8e5m2)
     ):
         raise ValueError("FP16 accumulation requires FP16/FP8 activation and FP16 output")
+    from humming.tune.hcu import hcu_heuristics_map
+
+    native_fp8 = hcu_heuristics_map[arch].use_fp8_mmac(a, b, has_zero_point, half_accum)
     output = {dtypes.bfloat16: "hip_bfloat16", dtypes.float16: "half"}[out]
     args = [
         a.to_cpp_str(),
@@ -115,6 +119,7 @@ def compile_mixed(
         str(integer_mmac).lower(),
         str(half_accum).lower(),
         str(scale_encoding),
+        str(native_fp8).lower(),
     ]
     expr = "humming::hip::mixed_gemm<" + ", ".join(args) + ">"
     from humming.jit.hip import describe_gemm
@@ -164,7 +169,7 @@ def _mixed_out(
     if c.hip_arch != arch:
         raise ValueError(f"weight configuration targets {c.hip_arch}, activations are on {arch}")
     compute = json.loads(compute_config or "{}")
-    mode = ROUTING.index(compute.get("gemm_type", "dense"))
+    mode = ROUTING.index(compute.get("gemm_type") or "dense")
     m_major = bool(compute.get("use_m_major_input_scale", False))
     n, k = c.shape_n - c.pad_shape_n, c.shape_k - c.pad_shape_k
     experts = c.num_experts or 1
@@ -308,11 +313,9 @@ def _mixed_out(
         return
     if blocks > 65535 or experts > 65535 or max(n, k, rows * top_k, sorted_capacity) > 2**31 - 1:
         raise ValueError("GEMM dimensions exceed HIP launch limits")
-    # An unsigned 8-bit code minus an arbitrary zero point may exceed INT8.
-    integer_mmac = a.is_integer_type and w.is_integer_type and not c.is_fp_zero_point
-    integer_mmac &= not c.has_zero_point or w.num_bits < 8
-    integer_mmac |= c.use_fused_e8m0_scale and a == dtypes.int8
-    integer_mmac &= math.gcd(ag, wg) <= (2**31 - 1) // 16384
+    from humming.tune.hcu import hcu_heuristics_map
+
+    integer_mmac = hcu_heuristics_map[arch].use_integer_mmac(c)
     path = (
         kernel_path
         if kernel_path is not None and not wide
@@ -327,6 +330,7 @@ def _mixed_out(
             integer_mmac,
             half_accum=bool(compute.get("use_f16_accum")),
             scale_encoding=encoding,
+            has_zero_point=c.has_zero_point,
         )
     )
     grid = LaunchConfig()
@@ -352,3 +356,36 @@ def _mixed_out(
     args = [t.data_ptr() if t is not None else 0 for t in tensors] + scalar_args + [m_major]
     types = [ctypes.c_void_p] * len(tensors) + [ctypes.c_int] * len(scalar_args) + [ctypes.c_bool]
     launch_template(grid, template_function(path), (args, types), 0)
+
+
+@register_op("humming::hip_registered_gemm_out", mutates_args=["outputs"])
+def _registered_out(
+    inputs: torch.Tensor,
+    configs: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    outputs: torch.Tensor,
+    input_scale: torch.Tensor | None,
+    input_scale_2: torch.Tensor | None,
+    zero_point: torch.Tensor | None,
+    bias: torch.Tensor | None,
+    weight_scale_2: torch.Tensor | None,
+    expert_layout: torch.Tensor | None,
+    sorted_ids: torch.Tensor | None,
+    expert_ids: torch.Tensor | None,
+    num_tokens_padded: torch.Tensor | None,
+    top_k: int,
+    valid_shape_m: int,
+    infer_route_block: bool,
+) -> None:
+    if isinstance(inputs, FakeTensor):
+        return
+    from humming.jit.hip import registered_config
+
+    meta = registered_config(configs, valid_shape_m or inputs.size(0))
+    tuning = None if infer_route_block and sorted_ids is not None else meta["tuning"]
+    _mixed_out(
+        inputs, weight, weight_scale, outputs, meta["layer"], meta["compute"], tuning,
+        input_scale, input_scale_2, zero_point, bias, weight_scale_2, expert_layout,
+        sorted_ids, expert_ids, num_tokens_padded, top_k, meta["path"], valid_shape_m,
+    )

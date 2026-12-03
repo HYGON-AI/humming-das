@@ -14,12 +14,12 @@ def tops_bench(dtype: str, mma_type: str | None = None, use_f16_accum: bool = Fa
         arch = device_arch(device)
         native = ["int8", "float16", "bfloat16"]
         if arch == "gfx938":
-            native.append("float8e4m3")
+            native.extend(("float8e4m3", "float8e5m2"))
         if dtype not in native or mma_type not in (None, "mmac", "mma") or use_f16_accum:
             raise ValueError(
                 f"{arch} supports native MMAC benchmarks for {', '.join(native)} with 32-bit accumulation"
             )
-        tiles_k = 32 if dtype in ("int8", "float8e4m3") else 16
+        tiles_k = 32 if dtype in ("int8", "float8e4m3", "float8e5m2") else 16
         blocks = torch.cuda.get_device_properties(device).multi_processor_count * 8
         repeat = 4096
         output = torch.empty(blocks * 4, dtype=torch.float32, device=device)

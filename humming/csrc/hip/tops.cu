@@ -20,7 +20,7 @@ __global__ void bench(float *out, int repeat) {
       if constexpr (type == 0) ci = mmac_i8(ia, ib, ci);
       else if constexpr (type == 1 || type == 2) cf = mmac_f16<type == 2>(a, b, cf);
 #if defined(__gfx938__)
-      else cf = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(ia, ib, cf, false, false);
+      else cf = mmac_fp8<type == 4, type == 4>(ia, ib, cf);
 #endif
     }
   }
@@ -34,6 +34,7 @@ extern "C" int humming_tops(float *out, int type, int blocks, int repeat, hipStr
     case 1: hipLaunchKernelGGL(bench<1>, dim3(blocks), dim3(256), 0, stream, out, repeat); break;
     case 2: hipLaunchKernelGGL(bench<2>, dim3(blocks), dim3(256), 0, stream, out, repeat); break;
     case 3: hipLaunchKernelGGL(bench<3>, dim3(blocks), dim3(256), 0, stream, out, repeat); break;
+    case 4: hipLaunchKernelGGL(bench<4>, dim3(blocks), dim3(256), 0, stream, out, repeat); break;
     default: return hipErrorInvalidValue;
   }
   return hipGetLastError();

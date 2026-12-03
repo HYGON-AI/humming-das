@@ -23,6 +23,12 @@ pytestmark = pytest.mark.skipif(
         ("bfloat16", "float6e3m2"),
         ("float8e4m3", "float4e2m1"),
         ("float8e5m2", "float8e5m2"),
+        ("float8e4m3", "float8e5m2"),
+        ("float8e5m2", "float8e4m3"),
+        ("float8e5m2", "float4e0m3"),
+        ("int8", "uint8"),
+        ("int8", "float4e2m1"),
+        ("int8", "float4e0m3"),
         ("float8e3m4", "uint2"),
         ("float4e2m1", "float4e2m1"),
         ("float4e0m3", "uint3"),
@@ -51,7 +57,14 @@ def test_checkpoint_to_mixed_mmac(a, b):
 
 
 @pytest.mark.parametrize("layout", ["grouped_masked", "grouped_contiguous", "indexed"])
-def test_mixed_expert_routing(layout):
+@pytest.mark.parametrize("a,b,zp", [
+    ("bfloat16", "uint4", True),
+    ("int8", "uint8", False),
+    ("int8", "float4e2m1", False),
+    ("float8e4m3", "float8e5m2", False),
+    ("float4e2m1", "float4e2m1", False),
+])
+def test_mixed_expert_routing(layout, a, b, zp):
     from humming.testing.data import generate_moe_tensors
 
     torch.manual_seed(441)
@@ -59,8 +72,8 @@ def test_mixed_expert_routing(layout):
     layer = HummingLayer(
         n,
         k,
-        {"dtype": "uint4", "group_size": 32, "has_zero_point": True},
-        {"dtype": "bfloat16"},
+        {"dtype": b, "group_size": 32, "has_zero_point": zp},
+        {"dtype": a},
         num_experts=e,
         torch_dtype=torch.bfloat16,
     ).cuda()
@@ -68,6 +81,9 @@ def test_mixed_expert_routing(layout):
     w = layer.weight_schema.dequant_tensors(layer.state_dict()).float().cpu()
     x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
     xx = x.float().cpu()
+    if a != "bfloat16":
+        codes, _, scales = ops.process_input(x, quant_mode="dynamic_token", quant_dtype=a)
+        xx = decode_quantized(codes, a).cpu() * scales.cpu()
     layer.transform()
     if layout == "indexed":
         top_k = 2
@@ -169,3 +185,43 @@ def test_hcu_masked_w4a8_policy(monkeypatch, arch, uses_split_k):
     assert not policy.supports_masked_w4a8_split_k(65, 4096, 4096)
     assert not policy.supports_masked_w4a8_split_k(64, 2048, 4096)
     assert not policy.supports_masked_w4a8_split_k(64, 4096, 1024)
+
+
+@pytest.mark.parametrize("arch", ["gfx936", "gfx938"])
+@pytest.mark.parametrize("a", [dtypes.float8e4m3, dtypes.float8e5m2])
+@pytest.mark.parametrize("b", [dtypes.float8e4m3, dtypes.float8e5m2, dtypes.float4e2m1, dtypes.float4e0m3])
+def test_hcu_fp8_instruction_policy(arch, a, b):
+    from humming.tune.hcu import hcu_heuristics_map
+
+    policy = hcu_heuristics_map[arch]
+    assert policy.use_fp8_mmac(a, b) == (arch == "gfx938")
+    assert not policy.use_fp8_mmac(a, b, has_zero_point=True)
+    assert not policy.use_fp8_mmac(a, b, use_f16_accum=True)
+
+
+@pytest.mark.parametrize("weight_dtype", ["uint8", "float4e2m1", "float4e0m3"])
+def test_registered_gemm_with_partial_k_tile(weight_dtype):
+    from humming.kernel.humming import HummingKernel
+
+    torch.manual_seed(395)
+    n, k, rows = 83, 192, 19
+    layer = HummingLayer(
+        n, k, {"dtype": weight_dtype, "group_size": 48}, {"dtype": "int8"}, torch_dtype=torch.bfloat16
+    ).cuda()
+    layer.load_from_unquantized(torch.randn(n, k, dtype=torch.bfloat16, device="cuda"))
+    ref_weight = layer.weight_schema.dequant_tensors(layer.state_dict()).cpu().float()
+    x = torch.randint(-128, 128, (rows, k), device="cuda", dtype=torch.int8)
+    scale = torch.rand(rows, 1, device="cuda") * 0.025
+    expected = (x.float().cpu() * scale.cpu()) @ ref_weight.T
+    layer.transform()
+    config = layer.humming_config.to_str()
+    args = dict(weight=layer.weight, weight_scale=layer.weight_scale, input_scale=scale)
+    configs = HummingKernel.prepare_kernels(config, device=x.device)
+    y = ops.launch_kernel(configs=configs.tolist(), inputs=x, **args)
+    torch.testing.assert_close(y.float().cpu(), expected, rtol=0.01, atol=0.05)
+
+    def forward(inputs):
+        return ops.humming_gemm(layer_config=config, inputs=inputs, **args)
+
+    captured = torch.compile(forward, fullgraph=True, backend="eager")(x)
+    torch.testing.assert_close(captured, y, rtol=0, atol=0)

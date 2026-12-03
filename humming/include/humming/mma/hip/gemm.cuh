@@ -6,7 +6,6 @@
 #include <humming/mma/hip/mmac.cuh>
 
 namespace humming::hip {
-using F32x4 = float __attribute__((ext_vector_type(4)));
 using F16x4 = _Float16 __attribute__((ext_vector_type(4)));
 using B16x4 = short __attribute__((ext_vector_type(4)));
 
@@ -32,7 +31,11 @@ __device__ __forceinline__ float decode(unsigned code) {
     constexpr unsigned mask = (1u << bits) - 1;
     const bool negative = T::kIsSigned && (code & (1u << bits));
     const unsigned magnitude = code & mask;
-    if constexpr (T::kExponentBits == 0) return negative ? -float(magnitude) : float(magnitude);
+    if constexpr (std::is_same_v<T, Float4E2M1>) {
+      constexpr unsigned twice_magnitude = 0xc8643210;
+      float x = float((twice_magnitude >> (4 * magnitude)) & 15) * 0.5f;
+      return negative ? -x : x;
+    } else if constexpr (T::kExponentBits == 0) return negative ? -float(magnitude) : float(magnitude);
     else {
       constexpr int bias = (1 << (T::kExponentBits - 1)) - 1;
       const int exp = magnitude >> T::kMantissaBits;
@@ -106,9 +109,41 @@ __device__ __forceinline__ float weight_scale_value(const void *ws, int64_t inde
   return static_cast<const float *>(ws)[index];
 }
 
+// Expand a packed FP4 weight to its exact E4M3 representation in a register.
+template <typename T>
+__device__ __forceinline__ uint8_t fp4_to_e4m3(uint8_t code) {
+  static_assert(std::is_same_v<T, Float4E2M1> || std::is_same_v<T, Float4E0M3>);
+  // Magnitudes are {0,.5,1,1.5,2,3,4,6} or {0,1,2,3,4,5,6,7}.
+  constexpr uint64_t magnitudes = std::is_same_v<T, Float4E2M1>
+      ? 0x4c4844403c383000ULL : 0x4e4c4a4844403800ULL;
+  return uint8_t(magnitudes >> (8 * (code & 7))) | ((code & 8) << 4);
+}
+
+template <typename T>
+__device__ __forceinline__ I32x2 load_fp8_fragment(const uint8_t *row, int first, int end) {
+  uint64_t data = 0;
+  if constexpr (T::kBits == 8) {
+    if (first + 8 <= end) {
+      __builtin_memcpy(&data, row + first, sizeof(data));
+      return __builtin_bit_cast(I32x2, data);
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const int k = first + j;
+    if (k < end) {
+      uint8_t code;
+      if constexpr (T::kBits == 8) code = row[k];
+      else code = fp4_to_e4m3<T>(row[k / 2] >> (4 * (k % 2)));
+      data |= uint64_t(code) << (8 * j);
+    }
+  }
+  return __builtin_bit_cast(I32x2, data);
+}
+
 // Each wave produces 16x16 outputs. Low-bit weights remain packed in global
 // memory. Accumulate each quantization group before applying FP32 scales.
-template <class A, class W, class AS, class Out, int mode, bool wide_layout, bool use_bf16, bool integer_mmac, bool half_accum = false, int scale_encoding = 0>
+template <class A, class W, class AS, class Out, int mode, bool wide_layout, bool use_bf16, bool integer_mmac, bool half_accum = false, int scale_encoding = 0, bool native_fp8 = false>
 __global__ void mixed_gemm(const void *input, const uint32_t *weight, const void *ws, const float *zp,
     const float *ws2, const float *bias, const void *as, const float *as2, Out *output,
     const void *layout_ptr, const int *sorted, const int *expert_ids, const int *padded,
@@ -157,6 +192,18 @@ __global__ void mixed_gemm(const void *input, const uint32_t *weight, const void
         I32x4 iacc{};
         for (int pos = start; pos < end; pos += 32) {
           uint64_t av = 0, bv = 0;
+          if constexpr (std::is_same_v<A, Int8> && W::kIsIntegerType && W::kBits == 8) {
+            const int first_k = pos + g * 8;
+            if (!zp && pos + 32 <= end) {
+              if (active) __builtin_memcpy(&av, static_cast<const uint8_t *>(input) + in_row * k + first_k, 8);
+              if (operand_col < n) {
+                __builtin_memcpy(&bv, reinterpret_cast<const uint8_t *>(weights) + first_k, 8);
+                bv ^= 0x8080808080808080ULL; // checkpoint offset-binary to signed INT8 bytes
+              }
+              iacc = mmac_i8(__builtin_bit_cast(I32x2, av), __builtin_bit_cast(I32x2, bv), iacc);
+              continue;
+            }
+          }
 #pragma unroll
           for (int j = 0; j < 8; ++j) {
             int ix = pos + g * 8 + j;
@@ -164,7 +211,7 @@ __global__ void mixed_gemm(const void *input, const uint32_t *weight, const void
               if (active) av |= uint64_t(uint8_t(int(load_activation<A>(input, in_row * k + ix)))) << (8 * j);
               if (operand_col < n) {
                 float v = unpack_weight<W>(weights, ix, zp, b_row, groups, wg);
-                if constexpr (scale_encoding == 2 && std::is_same_v<W, Float4E2M1>) v *= 2.f;
+                if constexpr (std::is_same_v<W, Float4E2M1>) v *= 2.f;
                 bv |= uint64_t(uint8_t(int(v))) << (8 * j);
               }
             }
@@ -172,41 +219,23 @@ __global__ void mixed_gemm(const void *input, const uint32_t *weight, const void
           iacc = mmac_i8(__builtin_bit_cast(I32x2, av), __builtin_bit_cast(I32x2, bv), iacc);
         }
         partial = __builtin_convertvector(iacc, F32x4);
-        if constexpr (scale_encoding == 2 && std::is_same_v<W, Float4E2M1>) partial *= 0.5f;
+        if constexpr (std::is_same_v<W, Float4E2M1>) partial *= 0.5f;
       }
+      else if constexpr (native_fp8) {
 #if defined(__gfx938__)
-      else if constexpr (std::is_same_v<A, Float8E4M3> && (std::is_same_v<W, Float8E4M3> || std::is_same_v<W, Float4E2M1>)) {
-        // Both codebooks are exactly representable as E4M3. Floating zero
-        // points require the higher precision path below.
-        if (!zp && !half_accum) {
-          for (int pos = start; pos < end; pos += 32) {
-            uint64_t av = 0, bv = 0;
-#pragma unroll
-            for (int j = 0; j < 8; j += 2) {
-              int ix = pos + g * 8 + j;
-              float pair[2] = {};
-#pragma unroll
-              for (int t = 0; t < 2; ++t) {
-                if (ix + t < end) {
-                  if (active) av |= uint64_t(static_cast<const uint8_t *>(input)[in_row * k + ix + t]) << (8 * (j + t));
-                  if (operand_col < n) pair[t] = decode<W>(unpack<W::kBits>(weights, ix + t));
-                }
-              }
-              auto packed = __builtin_hcu_cvt_pk_fp8_f32(pair[0], pair[1], 0, false);
-              bv |= uint64_t(uint16_t(packed)) << (8 * j);
-            }
-            partial = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(
-                __builtin_bit_cast(I32x2, av), __builtin_bit_cast(I32x2, bv), partial, false, false);
-          }
+        const auto *a_row = static_cast<const uint8_t *>(input) + in_row * k;
+        const auto *w_row = reinterpret_cast<const uint8_t *>(weights);
+        for (int pos = start; pos < end; pos += 32) {
+          const int first_k = pos + g * 8;
+          I32x2 av{}, bv{};
+          if (active) av = load_fp8_fragment<A>(a_row, first_k, end);
+          if (operand_col < n) bv = load_fp8_fragment<W>(w_row, first_k, end);
+          partial = mmac_fp8<std::is_same_v<A, Float8E5M2>, std::is_same_v<W, Float8E5M2>>(av, bv, partial);
         }
-      }
+#elif defined(__HIP_DEVICE_COMPILE__)
+        static_assert(!native_fp8, "Native FP8 MMAC requires gfx938");
 #endif
-      bool use_half = !integer_mmac;
-#if defined(__gfx938__)
-      if constexpr (std::is_same_v<A, Float8E4M3> && (std::is_same_v<W, Float8E4M3> || std::is_same_v<W, Float4E2M1>))
-        use_half = zp != nullptr || half_accum;
-#endif
-      if (use_half) {
+      } else {
         for (int pos = start; pos < end; pos += 16) {
           F16x4 av{}, bv{};
 #pragma unroll
