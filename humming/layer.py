@@ -407,12 +407,12 @@ class HummingLayer(torch.nn.Module):
         self.register_buffer("locks", locks)
 
     def _refresh_hip_weight(self, module, incompatible_keys):
-        from humming.ops.hip_w4a8 import can_pack_mmac, pack_mmac_w4a8
+        from humming.ops.hip_w4a8 import _pack_layer_w4a8, can_pack_mmac
 
         if self._hip_weight_name is not None:
             weight = getattr(self, self._hip_weight_name)
             if can_pack_mmac(weight, self.weight_scale):
-                self._hip_mmac_weight = pack_mmac_w4a8(weight)
+                self._hip_mmac_weight = _pack_layer_w4a8(weight)
                 self._hip_mmac_scale = self.weight_scale.detach().float()
             else:
                 self._hip_mmac_weight = None

@@ -95,6 +95,19 @@ def pack_mmac_w4a8(weight: torch.Tensor) -> torch.Tensor:
     return result
 
 
+def _pack_layer_w4a8(weight: torch.Tensor) -> torch.Tensor:
+    arch = device_arch(weight.device)
+    if arch == "gfx936" and weight.ndim == 3:
+        e, n, words = weight.shape
+        if hcu_heuristics_map[arch].supports_masked_w4a8_split_k(e, n, words * 8):
+            # Shape tags the physical layout, so persisted legacy MMAC weights
+            # retain their meaning and all routes can consume this single buffer.
+            result = weight.new_empty((e, words // 32, n // 512, 4, 16, 64, 4))
+            launch("w4a8_n32", "humming_pack_n32", "ppiii", weight.device, weight, result, e, n, words * 8)
+            return result
+    return pack_mmac_w4a8(weight)
+
+
 def hip_w4a8_gemm(
     inputs: torch.Tensor,
     weight: torch.Tensor,
@@ -121,6 +134,12 @@ def hip_w4a8_gemm(
     Only valid output rows are written. Supply outputs to preserve padding.
     use_gate_lds selects shared activation loads for supported masked Gate + Up shapes.
     """
+    if weight_format == "mmac" and weight.ndim == 7:
+        e, k_panels, n_panels, *tile = weight.shape
+        if tuple(tile) != (4, 16, 64, 4) or k_panels * 256 != inputs.size(-1):
+            raise ValueError("invalid HCU N32/K64 packed weights")
+        weight = weight.view(e, n_panels * 512, k_panels * 32)
+        weight_format = "mmac_n32"
     if torch.compiler.is_compiling() or isinstance(inputs, FakeTensor):
         if outputs is None:
             shape = (
@@ -158,7 +177,7 @@ def hip_w4a8_gemm(
     contiguous = gemm_type == "grouped_contiguous"
     indexed = gemm_type == "indexed"
     grouped = gemm_type != "dense"
-    if (indexed or contiguous) and weight_format != "mmac":
+    if (indexed or contiguous) and weight_format not in ("mmac", "mmac_n32"):
         raise ValueError("indexed and contiguous routing require native-packed weights")
     if top_k < 1 or (not indexed and top_k != 1):
         raise ValueError("top_k applies only to indexed routing")
@@ -171,7 +190,7 @@ def hip_w4a8_gemm(
     k = inputs.shape[-1]
     if weight_format == "spark":
         valid_packing = weight.dtype in (torch.uint8, torch.int8) and packed_k * 2 == k
-    elif weight_format in ("humming", "mmac"):
+    elif weight_format in ("humming", "mmac", "mmac_n32"):
         valid_packing = weight.dtype == torch.int32 and packed_k * 8 == k
     else:
         raise ValueError(f"unknown INT4 weight format {weight_format!r}")
@@ -228,7 +247,7 @@ def hip_w4a8_gemm(
     tensors.extend(t for t in routing if t is not None)
     if any(t.device != inputs.device or not t.is_contiguous() for t in tensors):
         raise ValueError("all tensors must be contiguous and on the same HIP device")
-    if weight_format == "mmac":
+    if weight_format in ("mmac", "mmac_n32"):
         if not can_pack_mmac(weight, weight_scale) or weight_scale.dtype != torch.float32:
             raise ValueError("invalid native W4A8 shape or channel scale format")
         if indexed:
@@ -242,10 +261,24 @@ def hip_w4a8_gemm(
         if blocks > 65535 or experts > 65535:
             raise ValueError("W4A8 grid exceeds HIP grid dimensions")
         if capacity and blocks:
-            if inputs.data_ptr() % 8:
+            alignment = 16 if weight_format == "mmac_n32" else 8
+            if inputs.data_ptr() % alignment:
                 inputs = inputs.clone()
             if weight.data_ptr() % 16:
                 weight = weight.clone()
+            if weight_format == "mmac_n32":
+                if arch != "gfx936" or not grouped or not hcu_heuristics_map[arch].supports_masked_w4a8_split_k(experts, n, k):
+                    raise ValueError("unsupported shape or architecture for HCU N32/K64")
+                if contiguous:
+                    blocks = max(1, min(1024, triton.cdiv(rows, 16 * experts)))
+                launch(
+                    "w4a8_n32", "humming_gemm_n32", "p" * 9 + "i" * 11, inputs.device,
+                    inputs, weight, input_scale, weight_scale, outputs, expert_layout, *routing,
+                    rows, experts, n, k, modes.index(gemm_type), blocks, top_k, block_size or 1,
+                    sorted_ids.numel() if indexed else 0, int(output_dtype == torch.float16),
+                    int(expert_layout is not None and expert_layout.dtype == torch.int64),
+                )
+                return outputs
             if masked and hcu_heuristics_map[arch].supports_masked_w4a8_split_k(experts, n, k):
                 gate_lds = use_gate_lds and arch == "gfx936" and k == 4096 and inputs.data_ptr() % 16 == 0
                 launch(

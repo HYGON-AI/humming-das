@@ -271,3 +271,78 @@ def test_x3_masked_k_partition(k, use_gate_lds, count_dtype, out_dtype):
             dots = x[expert, :count].int().cpu() @ unpacked[expert].T
             want = dots.float() * token[expert, :count, None].cpu() * channel[expert, cols].cpu()
             torch.testing.assert_close(output[expert, :count, cols].cpu(), want.to(out_dtype), atol=0, rtol=0)
+
+@pytest.mark.parametrize("k,dtype", [(4096, torch.bfloat16), (2048, torch.float16)])
+def test_panel_weight_routes_and_graph(k, dtype):
+    from humming.ops.hip_w4a8 import _pack_layer_w4a8, hip_w4a8_gemm
+
+    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx936":
+        pytest.skip("gfx936 packed W4A8 path")
+    e, n, capacity = 6, 4096, 35
+    torch.manual_seed(951)
+    raw = torch.randint(-(2**31), 2**31 - 1, (e, n, k // 8), device="cuda", dtype=torch.int32)
+    packed = _pack_layer_w4a8(raw)
+    assert packed.shape == (e, k // 256, n // 512, 4, 16, 64, 4)
+    assert packed.nbytes == raw.nbytes
+    # Use valid contiguous views whose first elements are not vector aligned.
+    x = torch.randint(-128, 128, (e * capacity * k + 8,), dtype=torch.int8, device="cuda")[8:].view(e, capacity, k)
+    sx = torch.rand(e, capacity, device="cuda") * 0.01
+    sw = torch.rand(e, n, device="cuda") * 0.01
+    out = torch.empty(e * capacity * n + 1, device="cuda", dtype=dtype)[1:].view(e, capacity, n)
+    # CPU INT32 and FP32 scaling give an independent round-to-nearest oracle.
+    # Include all columns and all routing rows, including FP16 halfway cases.
+    reference_rows, reference_indexed = [], []
+    shifts = torch.arange(8, dtype=torch.int32) * 4
+    cpu_x = x.cpu().int()
+    for expert in range(e):
+        w = (((raw[expert].cpu().unsqueeze(-1) >> shifts) & 15) - 8).reshape(n, k)
+        activation = torch.cat((cpu_x[expert], cpu_x[0, :7]))
+        scale = torch.cat((sx[expert].cpu(), sx[0, :7].cpu()))[:, None]
+        reference = ((activation @ w.T).float() * scale * sw[expert].cpu()).to(dtype)
+        reference_rows.append(reference[:capacity])
+        reference_indexed.append(reference[capacity:])
+    expected = torch.empty(e, capacity, n, dtype=dtype)
+    counts = torch.zeros(e, dtype=torch.int64 if dtype == torch.float16 else torch.int32, device="cuda")
+
+    def gemm(a, w, scales, result, **route):
+        return hip_w4a8_gemm(a, w, scales, sw, outputs=result, weight_format="mmac", output_dtype=dtype, **route)
+
+    gemm(x, packed, sx, out, expert_layout=counts)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        gemm(x, packed, sx, out, expert_layout=counts)
+    for mask in ([0] * e, [1, 0, 2, 0, 4, 1], [0, 7, 0, 4, 1, 0], [1, 17, 0, 5, 35, 4]):
+        counts.copy_(torch.tensor(mask))
+        expected.fill_(-777)
+        out.fill_(-777)
+        for expert, count in enumerate(mask):
+            expected[expert, :count] = reference_rows[expert][:count]
+        graph.replay()
+        assert torch.equal(out.cpu(), expected)
+
+    # The same transformed weight must remain usable when the routing mode changes.
+    a, scales = x.flatten(0, 1)[:7].contiguous(), sx.flatten()[:7].contiguous()
+    offsets = torch.tensor([0, 0, 2, 2, 3, 4, 7], device="cuda", dtype=torch.int64)
+    indexed = dict(
+        gemm_type="indexed", top_k=2, block_size=4,
+        sorted_ids=torch.tensor([7, 3, 0, 9, 11, 15, 13, 14, 4, 1, 12, 2], device="cuda", dtype=torch.int32),
+        expert_ids=torch.tensor([2, 0, 5], device="cuda", dtype=torch.int32),
+        num_tokens_padded=torch.tensor([11], device="cuda", dtype=torch.int32),
+    )
+    for num_rows, route in ((7, dict(gemm_type="grouped_contiguous", expert_layout=offsets)), (14, indexed)):
+        observed = out.view(-1, n)[:num_rows]
+        reference = expected.view(-1, n)[:num_rows]
+        reference.fill_(-777)
+        observed.fill_(-777)
+        if route["gemm_type"] == "grouped_contiguous":
+            boundaries = offsets.tolist()
+            for expert, (first, last) in enumerate(zip(boundaries, boundaries[1:])):
+                reference[first:last] = reference_indexed[expert][first:last]
+        else:
+            indices = indexed["sorted_ids"].tolist()[:11]
+            assignments = indexed["expert_ids"].tolist()
+            for position, dest in enumerate(indices):
+                if 0 <= dest < num_rows:
+                    reference[dest] = reference_indexed[assignments[position // 4]][dest // 2]
+        gemm(a, packed, scales, observed, **route)
+        assert torch.equal(reference, observed.cpu())

@@ -87,14 +87,14 @@ def prepare_weights(config, tensors):
         else:
             prepared[name] = tensor.float().contiguous()
     if use_w4a8_layout(config):
-        from humming.ops.hip_w4a8 import pack_mmac_w4a8
+        from humming.ops.hip_w4a8 import _pack_layer_w4a8
 
         # The upstream schema may express symmetric INT4 as E0M3 sign-magnitude.
         # Normalize packed words during loading, before applying the native wave layout.
         weight = prepared["weight"]
         if config.b_dtype == dtypes.float4e0m3:
             weight = ops.convert_weight(weight, "float4e0m3", "uint4")
-        prepared["weight"] = pack_mmac_w4a8(weight)
+        prepared["weight"] = _pack_layer_w4a8(weight)
     return prepared
 
 
@@ -186,7 +186,10 @@ def _mixed_out(
     if n <= 0 or k <= 0 or k * w.num_bits % 32:
         raise ValueError("invalid packed weight dimensions")
     prefix = (experts,) if c.num_experts else ()
-    if weight.shape != (*prefix, n, k * w.num_bits // 32) or weight.dtype != torch.int32:
+    packed_shape = (*prefix, n, k * w.num_bits // 32)
+    if weight.ndim == 7 and c.num_experts and use_w4a8_layout(c):
+        packed_shape = (experts, k // 256, n // 512, 4, 16, 64, 4)
+    if weight.shape != packed_shape or weight.dtype != torch.int32:
         raise ValueError("expected canonical INT32 checkpoint words")
     if inputs.ndim != 2 or inputs.shape[-1] != k * min(a.num_bits, 8) // 8:
         raise ValueError("invalid activation matrix shape")
