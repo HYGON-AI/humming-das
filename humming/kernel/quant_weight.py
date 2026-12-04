@@ -1,3 +1,5 @@
+# Modified by Hygon Information Technology Co., Ltd., 2026.
+
 import ctypes
 import dataclasses
 from typing import ClassVar

@@ -1,3 +1,4 @@
+// Modified by Hygon Information Technology Co., Ltd., 2026.
 #pragma once
 #include <cstdint>
 #ifdef __HIPCC__
@@ -5,7 +6,6 @@
 #else
 #include <cuda.h>
 #endif
-
 
 #ifndef USE_PPU
   #define USE_PPU 0

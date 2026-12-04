@@ -213,7 +213,7 @@ def compile_mixed(
     *, has_zero_point=False, block_n=64, fp8_panel=False,
 ):
     if a not in ACTIVATIONS or not 1 <= b.num_bits <= 8:
-        raise ValueError(f"unsupported DCU operand types {a}, {b}")
+        raise ValueError(f"unsupported HCU operand types {a}, {b}")
     if half_accum and (
         out != dtypes.float16 or a not in (dtypes.float16, dtypes.float8e4m3, dtypes.float8e5m2)
     ):

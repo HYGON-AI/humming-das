@@ -1,4 +1,4 @@
-
+// Modified by Hygon Information Technology Co., Ltd., 2026.
 #ifdef __HIPCC__
 #include <humming/utils/base.cuh>
 #else

@@ -39,7 +39,9 @@ Full charts, setups, and software versions are in the [launch blog](https://vllm
 
 ## Support Matrix
 
-This fork includes a DTK/HIP backend for HCU gfx936 and gfx938. See [DCU build instructions, kernel coverage, and weight formats](docs/gfx936.md).
+Based on [Humming](https://github.com/vllm-project/humming), branch `main`, commit [600acf156a41c3fae3b576b59f376bec692eb29d](https://github.com/vllm-project/humming/commit/600acf156a41c3fae3b576b59f376bec692eb29d), licensed under [Apache-2.0](LICENSE). Modified by Hygon Information Technology Co., Ltd.
+
+This fork includes a DTK/HIP backend for HCU gfx936 and gfx938. See [HCU build instructions, kernel coverage, and weight formats](docs/gfx936.md).
 
 | Activation Type | Supported Devices | Supported Weight Types |
 | :--- | :--- | :--- |

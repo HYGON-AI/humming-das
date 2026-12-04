@@ -1,3 +1,5 @@
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 #pragma once
 
 #ifdef __HIPCC__
@@ -10,7 +12,7 @@
 #endif
 
 
-// Preserve CUDA's 32-lane subgroup convention on a wave64 DCU.
+// Preserve CUDA's 32-lane subgroup convention on a wave64 HCU.
 #ifdef __HIPCC__
 #define humming_shuffle_xor(mask, value, lane, ...) __shfl_xor(value, lane, ##__VA_ARGS__)
 #define humming_shuffle_down(mask, value, lane, ...) __shfl_down(value, lane, ##__VA_ARGS__)

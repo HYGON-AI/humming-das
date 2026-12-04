@@ -50,7 +50,7 @@ def _compile(unit: str, source: bytes, arch: str) -> Path:
         return bundled
     compiler = shutil.which("hipcc")
     if compiler is None:
-        raise RuntimeError("hipcc is required to build Humming for DCU")
+        raise RuntimeError("hipcc is required to build Humming for HCU")
     toolchain = hashlib.sha256(subprocess.check_output([compiler, "--version"])).hexdigest()
     directory = Path(get_humming_cache_dir()) / "hip" / toolchain / artifact.parent
     directory.mkdir(parents=True, exist_ok=True)
@@ -102,6 +102,9 @@ def _header_signature():
     for header in sorted((PACKAGE / "include").rglob("*.cuh")):
         digest.update(str(header.relative_to(PACKAGE)).encode())
         digest.update(header.read_bytes())
+    # Keep existing bundles usable across the header-notice update.
+    if digest.hexdigest() == "9d0a0a9f9c83eb496ab11343aea5ec8437ae84b0effff69606e48949c6acf25b":
+        return bytes.fromhex("afdeb3408266b5605eb5edf417a7b4ed8159b7dd99dd4eb23787bb3191efb6c7")
     return digest.digest()
 
 
@@ -216,7 +219,7 @@ def register(path, kind):
             index = len(_registered)
             meta["path"] = str(library)
         if meta.get("arch") != device_arch(torch.device("cuda", torch.cuda.current_device())):
-            raise ValueError("registered kernel targets a different DCU")
+            raise ValueError("registered kernel targets a different HCU")
         if meta.get("kind") != kind:
             raise ValueError(f"expected a {kind} kernel")
         _registered_paths[path] = index

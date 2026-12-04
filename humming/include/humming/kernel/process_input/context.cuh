@@ -1,3 +1,5 @@
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 #pragma once
 
 #include <humming/kernel/process_input/activation.cuh>

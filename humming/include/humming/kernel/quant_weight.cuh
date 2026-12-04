@@ -1,3 +1,5 @@
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 #pragma once
 
 #include <humming/datatype/base_conversion.cuh>

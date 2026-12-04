@@ -1,4 +1,4 @@
-"""DCU W4A8 with a wave64 MMAC layout and canonical packed-weight support."""
+"""HCU W4A8 with a wave64 MMAC layout and canonical packed-weight support."""
 
 import torch
 import triton
