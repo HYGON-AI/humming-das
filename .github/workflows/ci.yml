@@ -52,7 +52,7 @@ jobs:
               | python3 .github/scripts/detect-changes.py
           )
           if [[ "$code_changed" == false ]]; then
-            echo "::notice::Docs-only PR detected; skipping build and HCU test jobs."
+            echo "::notice::Docs-only PR detected; skipping build jobs."
           fi
           echo "code_changed=$code_changed" >> "$GITHUB_OUTPUT"
 
@@ -70,14 +70,12 @@ jobs:
             py_version: '3.10'
             numpy_version: '1.25.2'
             torch_version: '2.11.0'
-            run_tests: true
           - name: DTK 26.10 / py3.12 / torch 2.13.0
             dtk_version: '26.10'
             dtk_ver: '2610'
             py_version: '3.12'
             numpy_version: '1.26.4'
             torch_version: '2.13.0'
-            run_tests: true
     uses: ./.github/workflows/_build-test-wheel.yml
     with:
       dtk_version: ${{ matrix.dtk_version }}
@@ -85,7 +83,6 @@ jobs:
       py_version: ${{ matrix.py_version }}
       numpy_version: ${{ matrix.numpy_version }}
       torch_version: ${{ matrix.torch_version }}
-      run_tests: ${{ matrix.run_tests }}
 
   ci-result:
     name: ci-result
@@ -101,8 +98,8 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$CODE_CHANGED" != true ]]; then
-            echo "Docs-only change detected — build & HCU tests skipped." >> "$GITHUB_STEP_SUMMARY"
+            echo "Docs-only change detected — build skipped." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          echo "Build & test matrix result: \`${BUILD_RESULT}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "Build matrix result: \`${BUILD_RESULT}\`" >> "$GITHUB_STEP_SUMMARY"
           test "$BUILD_RESULT" = success

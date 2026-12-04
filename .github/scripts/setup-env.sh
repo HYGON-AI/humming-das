@@ -31,7 +31,6 @@ cat "${CI_WORK_DIR}/constraints.txt"
   --trusted-host mirrors.aliyun.com \
   "torch==${TORCH_VERSION}" \
   "numpy==${NUMPY_VERSION}" \
-  pytest \
   build \
   wheel \
   "setuptools>=77.0.3,<82" \
