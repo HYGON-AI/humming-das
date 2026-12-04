@@ -1,26 +1,73 @@
-name: Publish to PyPI
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+name: Humming Publish
 
 on:
-  release:
-    types: [published]
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - 'mkdocs.yml'
+      - 'LICENSE'
+      - 'LICENSE.*'
+      - '.github/CODEOWNERS'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/PULL_REQUEST_TEMPLATE*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  build:
-    uses: ./.github/workflows/build-wheel.yml
+  build2604:
+    name: DTK 26.04 / py3.10 / torch 2.11.0
+    uses: ./.github/workflows/_build-test-wheel.yml
+    with:
+      dtk_version: '26.04'
+      dtk_ver: '2604'
+      py_version: '3.10'
+      numpy_version: '1.25.2'
+      torch_version: '2.11.0'
+      run_tests: true
 
-  publish:
-    needs: build
-    runs-on: ubuntu-24.04
-    environment:
-      name: pypi
-      url: https://pypi.org/p/humming-kernels
-    permissions:
-      id-token: write
+  build2610:
+    name: DTK 26.10 / py3.12 / torch 2.13.0
+    uses: ./.github/workflows/_build-test-wheel.yml
+    with:
+      dtk_version: '26.10'
+      dtk_ver: '2610'
+      py_version: '3.12'
+      numpy_version: '1.26.4'
+      torch_version: '2.13.0'
+      run_tests: true
 
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: humming-kernels-*
-          path: dist
-          merge-multiple: true
-      - uses: pypa/gh-action-pypi-publish@release/v1
+  publish-2604:
+    name: Publish DTK 26.04 / py3.10 / torch 2.11.0
+    if: ${{ github.ref == 'refs/heads/main' && github.repository == 'HYGON-AI/humming-das' }}
+    needs: [build2604]
+    uses: ./.github/workflows/_publish.yml
+    with:
+      dtk_version: '26.04'
+      dtk_ver: '2604'
+      artifact_pattern: wheel-dtk2604-py3.10-torch2.11.0
+      artifact_suffix: -py3.10-torch2.11.0
+    secrets:
+      PYPI_PASSWORD: ${{ secrets.PYPI_PASSWORD }}
+
+  publish-2610:
+    name: Publish DTK 26.10 / py3.12 / torch 2.13.0
+    if: ${{ github.ref == 'refs/heads/main' && github.repository == 'HYGON-AI/humming-das' }}
+    needs: [build2610]
+    uses: ./.github/workflows/_publish.yml
+    with:
+      dtk_version: '26.10'
+      dtk_ver: '2610'
+      artifact_pattern: wheel-dtk2610-py3.12-torch2.13.0
+      artifact_suffix: -py3.12-torch2.13.0
+    secrets:
+      PYPI_PASSWORD: ${{ secrets.PYPI_PASSWORD }}
