@@ -34,16 +34,6 @@ jobs:
       numpy_version: '1.25.2'
       torch_version: '2.11.0'
 
-  build2610:
-    name: DTK 26.10 / py3.12 / torch 2.13.0
-    uses: ./.github/workflows/_build-test-wheel.yml
-    with:
-      dtk_version: '26.10'
-      dtk_ver: '2610'
-      py_version: '3.12'
-      numpy_version: '1.26.4'
-      torch_version: '2.13.0'
-
   publish-2604:
     name: Publish DTK 26.04 / py3.10 / torch 2.11.0
     if: ${{ github.ref == 'refs/heads/main' && github.repository == 'HYGON-AI/humming-das' }}
@@ -54,18 +44,5 @@ jobs:
       dtk_ver: '2604'
       artifact_pattern: wheel-dtk2604-py3.10-torch2.11.0
       artifact_suffix: -py3.10-torch2.11.0
-    secrets:
-      PYPI_PASSWORD: ${{ secrets.PYPI_PASSWORD }}
-
-  publish-2610:
-    name: Publish DTK 26.10 / py3.12 / torch 2.13.0
-    if: ${{ github.ref == 'refs/heads/main' && github.repository == 'HYGON-AI/humming-das' }}
-    needs: [build2610]
-    uses: ./.github/workflows/_publish.yml
-    with:
-      dtk_version: '26.10'
-      dtk_ver: '2610'
-      artifact_pattern: wheel-dtk2610-py3.12-torch2.13.0
-      artifact_suffix: -py3.12-torch2.13.0
     secrets:
       PYPI_PASSWORD: ${{ secrets.PYPI_PASSWORD }}
