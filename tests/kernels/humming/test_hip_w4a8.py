@@ -346,3 +346,60 @@ def test_panel_weight_routes_and_graph(k, dtype):
                     reference[dest] = reference_indexed[assignments[position // 4]][dest // 2]
         gemm(a, packed, scales, observed, **route)
         assert torch.equal(reference, observed.cpu())
+
+
+@pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+def test_hip_w4a8_general_prefill_n32_and_k32(output_dtype, index_dtype):
+    from humming.ops.hip_w4a8 import _pack_layer_w4a8, hip_w4a8_gemm
+
+    device = torch.device("cuda")
+    gen = torch.Generator(device=device).manual_seed(1234)
+
+    def unpack(w):
+        shifts = torch.arange(8, device=w.device, dtype=torch.int32) * 4
+        return (((w.unsqueeze(-1) >> shifts) & 0xF) - 8).reshape(*w.shape[:-1], -1).float()
+
+    # 1. General N%512==0, K%256==0 (mmac_n32) with E>64, zero-token experts, unaligned M
+    for E, N, K in [(8, 512, 256), (96, 512, 256), (4, 1024, 512)]:
+        w_raw = torch.randint(-2**31, 2**31 - 1, (E, N, K // 8), device=device, dtype=torch.int32, generator=gen)
+        w_pack = _pack_layer_w4a8(w_raw)
+        assert w_pack.ndim == 7
+        sb = torch.randn((E, N), device=device, dtype=torch.float32, generator=gen) * 0.05
+        cnts = [0 if i % 5 == 0 else ((i * 29 + 17) % 193) for i in range(E)]
+        offs = torch.tensor([0] + list(torch.cumsum(torch.tensor(cnts), 0).tolist()), device=device, dtype=index_dtype)
+        M = int(offs[-1].item())
+        a = torch.randint(-127, 128, (M, K), device=device, dtype=torch.int8, generator=gen)
+        sa = torch.rand((M,), device=device, dtype=torch.float32, generator=gen) * 0.1 + 0.01
+        out = hip_w4a8_gemm(
+            a, w_pack, sa, sb, expert_layout=offs, gemm_type="grouped_contiguous",
+            output_dtype=output_dtype, weight_format="mmac",
+        )
+        w_f = unpack(w_raw)
+        ref = torch.empty_like(out)
+        for e, (s, t) in enumerate(zip(offs[:-1].tolist(), offs[1:].tolist())):
+            if t > s:
+                ref[s:t] = ((a[s:t].float() @ w_f[e].T) * sa[s:t, None] * sb[e][None, :]).to(output_dtype)
+        torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-2)
+
+    # 2. General non-512-aligned N%64==0, K%32==0 (w4a8_tiled_k32)
+    E, N, K = 6, 192, 96
+    w_raw = torch.randint(-2**31, 2**31 - 1, (E, N, K // 8), device=device, dtype=torch.int32, generator=gen)
+    w_pack = _pack_layer_w4a8(w_raw)
+    assert w_pack.ndim == 3
+    sb = torch.randn((E, N), device=device, dtype=torch.float32, generator=gen) * 0.05
+    cnts = [0, 17, 65, 131, 3, 160]
+    offs = torch.tensor([0] + list(torch.cumsum(torch.tensor(cnts), 0).tolist()), device=device, dtype=index_dtype)
+    M = int(offs[-1].item())
+    a = torch.randint(-127, 128, (M, K), device=device, dtype=torch.int8, generator=gen)
+    sa = torch.rand((M,), device=device, dtype=torch.float32, generator=gen) * 0.1 + 0.01
+    out = hip_w4a8_gemm(
+        a, w_pack, sa, sb, expert_layout=offs, gemm_type="grouped_contiguous",
+        output_dtype=output_dtype, weight_format="mmac",
+    )
+    w_f = unpack(w_raw)
+    ref = torch.empty_like(out)
+    for e, (s, t) in enumerate(zip(offs[:-1].tolist(), offs[1:].tolist())):
+        if t > s:
+            ref[s:t] = ((a[s:t].float() @ w_f[e].T) * sa[s:t, None] * sb[e][None, :]).to(output_dtype)
+    torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-2)

@@ -355,6 +355,521 @@ __global__ void pack_n32(const unsigned* src, N32Word* dst, int n, int k) {
   return;
 }
 
+
+using U16x8 = unsigned short __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ N32Word prefill_rsrc_a(const void* ptr, int stride, uint32_t size_bytes) {
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+  uint32_t hi = uint32_t(addr >> 32);
+  if (((stride ^ (stride - 1)) == 0) || ((stride & 128) == 0)) {
+    hi |= (1u << 30) | ((uint32_t(stride) & 0x3fffu) << 16);
+  }
+  return {
+      uint32_t(__builtin_amdgcn_readfirstlane(uint32_t(addr))),
+      uint32_t(__builtin_amdgcn_readfirstlane(hi)),
+      size_bytes,
+      0x00020000u};
+}
+
+template <uint32_t B_FLAGS>
+__device__ __forceinline__ N32Word prefill_rsrc_b(const void* ptr) {
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+  return {
+      uint32_t(__builtin_amdgcn_readfirstlane(uint32_t(addr))),
+      uint32_t(__builtin_amdgcn_readfirstlane(uint32_t(addr >> 32))) | B_FLAGS,
+      0x80000000u,
+      0x00020000u};
+}
+
+__device__ __forceinline__ N32Word prefill_rsrc_c(const void* ptr, uint32_t size_bytes) {
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+  return {
+      uint32_t(__builtin_amdgcn_readfirstlane(uint32_t(addr))),
+      uint32_t(__builtin_amdgcn_readfirstlane(uint32_t(addr >> 32))),
+      size_bytes,
+      0x00020000u};
+}
+
+__device__ __forceinline__ void prefill_sync_cta() {
+  __builtin_amdgcn_sched_barrier(0);
+  asm volatile("s_barrier" ::: "memory");
+  __builtin_amdgcn_sched_barrier(0);
+}
+
+template <typename Out>
+__device__ __forceinline__ uint32_t pack_out_pair_n32(float v0, float v1) {
+  if constexpr (std::is_same_v<Out, hip_bfloat16>) {
+    uint32_t u0 = __builtin_bit_cast(uint32_t, v0);
+    uint32_t u1 = __builtin_bit_cast(uint32_t, v1);
+    u0 += 0x7fffu + ((u0 >> 16) & 1u);
+    u1 += 0x7fffu + ((u1 >> 16) & 1u);
+    return (u0 >> 16) | (u1 & 0xffff0000u);
+  } else {
+    __half h0 = __float2half(v0);
+    __half h1 = __float2half(v1);
+    uint16_t r0 = __builtin_bit_cast(uint16_t, h0);
+    uint16_t r1 = __builtin_bit_cast(uint16_t, h1);
+    return uint32_t(r0) | (uint32_t(r1) << 16);
+  }
+}
+
+template <typename Count, bool ML_INNER>
+__device__ __forceinline__ void lookup_csr_n32(
+    const Count* __restrict__ offsets,
+    int total_rows,
+    int experts,
+    int n_blocks,
+    int cta_id,
+    int& expert,
+    int& m_start,
+    int& m_valid,
+    int& bx) {
+  const int lane = threadIdx.x & 63;
+  int cum_prev = 0;
+  int found_e = -1, found_start = 0, found_valid = 0, found_bx = 0;
+  for (int e_base = 0; e_base < experts; e_base += 64) {
+    const int e = e_base + lane;
+    int e_start = 0, e_end = 0, tiles = 0;
+    if (e < experts) {
+      int64_t s64 = max(int64_t{0}, min(int64_t(total_rows), static_cast<int64_t>(offsets[e])));
+      int64_t e64 = max(s64, min(int64_t(total_rows), static_cast<int64_t>(offsets[e + 1])));
+      e_start = int(s64);
+      e_end = int(e64);
+      tiles = (e_end - e_start + 127) >> 7;
+    }
+    const int ctas_e = tiles * n_blocks;
+    int prefix = ctas_e;
+#pragma unroll
+    for (int sh = 1; sh < 64; sh <<= 1) {
+      int up = __shfl_up(prefix, sh, 64);
+      if (lane >= sh) prefix += up;
+    }
+    const int e_cta_end = cum_prev + prefix;
+    const int e_cta_start = e_cta_end - ctas_e;
+    const bool hit = (e < experts) && (ctas_e > 0) && (cta_id >= e_cta_start) && (cta_id < e_cta_end);
+    const uint64_t mask = __ballot(hit);
+    if (mask != 0ULL) {
+      const int src_lane = __ffsll(static_cast<unsigned long long>(mask)) - 1;
+      const int hit_e = __shfl(e, src_lane, 64);
+      const int hit_start = __shfl(e_start, src_lane, 64);
+      const int hit_end = __shfl(e_end, src_lane, 64);
+      const int hit_tiles = __shfl(tiles, src_lane, 64);
+      const int hit_local = cta_id - __shfl(e_cta_start, src_lane, 64);
+      int hit_m_tile, hit_bx;
+      if constexpr (ML_INNER) {
+        hit_bx = hit_local / hit_tiles;
+        hit_m_tile = hit_local - hit_bx * hit_tiles;
+      } else {
+        hit_m_tile = hit_local / n_blocks;
+        hit_bx = hit_local - hit_m_tile * n_blocks;
+      }
+      found_e = hit_e;
+      found_start = hit_start + hit_m_tile * 128;
+      found_valid = min(128, hit_end - found_start);
+      found_bx = hit_bx;
+      break;
+    }
+    cum_prev += __shfl(prefix, 63, 64);
+    if (cta_id < cum_prev) break;
+  }
+  expert = __builtin_amdgcn_readfirstlane(found_e);
+  m_start = __builtin_amdgcn_readfirstlane(found_start);
+  m_valid = __builtin_amdgcn_readfirstlane(found_valid);
+  bx = __builtin_amdgcn_readfirstlane(found_bx);
+}
+
+template <typename Count, bool ML_INNER>
+__device__ __forceinline__ void lookup_masked_n32(
+    const Count* __restrict__ counts,
+    int capacity,
+    int experts,
+    int n_blocks,
+    int cta_id,
+    int& expert,
+    int& m_start,
+    int& m_valid,
+    int& bx) {
+  const int lane = threadIdx.x & 63;
+  int cum_prev = 0;
+  int found_e = -1, found_start = 0, found_valid = 0, found_bx = 0;
+  for (int e_base = 0; e_base < experts; e_base += 64) {
+    const int e = e_base + lane;
+    int live = 0, tiles = 0;
+    if (e < experts) {
+      int64_t lv = max(int64_t{0}, min(int64_t(capacity), static_cast<int64_t>(counts[e])));
+      live = int(lv);
+      tiles = (live + 127) >> 7;
+    }
+    const int ctas_e = tiles * n_blocks;
+    int prefix = ctas_e;
+#pragma unroll
+    for (int sh = 1; sh < 64; sh <<= 1) {
+      int up = __shfl_up(prefix, sh, 64);
+      if (lane >= sh) prefix += up;
+    }
+    const int e_cta_end = cum_prev + prefix;
+    const int e_cta_start = e_cta_end - ctas_e;
+    const bool hit = (e < experts) && (ctas_e > 0) && (cta_id >= e_cta_start) && (cta_id < e_cta_end);
+    const uint64_t mask = __ballot(hit);
+    if (mask != 0ULL) {
+      const int src_lane = __ffsll(static_cast<unsigned long long>(mask)) - 1;
+      const int hit_e = __shfl(e, src_lane, 64);
+      const int hit_live = __shfl(live, src_lane, 64);
+      const int hit_tiles = __shfl(tiles, src_lane, 64);
+      const int hit_local = cta_id - __shfl(e_cta_start, src_lane, 64);
+      int hit_m_tile, hit_bx;
+      if constexpr (ML_INNER) {
+        hit_bx = hit_local / hit_tiles;
+        hit_m_tile = hit_local - hit_bx * hit_tiles;
+      } else {
+        hit_m_tile = hit_local / n_blocks;
+        hit_bx = hit_local - hit_m_tile * n_blocks;
+      }
+      found_e = hit_e;
+      found_start = hit_e * capacity + hit_m_tile * 128;
+      found_valid = min(128, hit_live - hit_m_tile * 128);
+      found_bx = hit_bx;
+      break;
+    }
+    cum_prev += __shfl(prefix, 63, 64);
+    if (cta_id < cum_prev) break;
+  }
+  expert = __builtin_amdgcn_readfirstlane(found_e);
+  m_start = __builtin_amdgcn_readfirstlane(found_start);
+  m_valid = __builtin_amdgcn_readfirstlane(found_valid);
+  bx = __builtin_amdgcn_readfirstlane(found_bx);
+}
+
+union PrefillReg16 {
+  N32Word u4;
+  I32x2 half[2];
+};
+
+template <int M_TILES, int BUF>
+__device__ __forceinline__ void prefill_read_a_lds(PrefillReg16 (&a_reg)[M_TILES], uint32_t lds_base, int row, int cg) {
+  const uint32_t off = lds_base + uint32_t(BUF * 8192 + row * 64 + ((cg ^ ((row >> 1) & 3)) * 16));
+  if constexpr (M_TILES == 8) {
+    asm volatile(
+        "ds_read_b128 %0, %8 offset:0\n\t"
+        "ds_read_b128 %1, %8 offset:1024\n\t"
+        "ds_read_b128 %2, %8 offset:2048\n\t"
+        "ds_read_b128 %3, %8 offset:3072\n\t"
+        "ds_read_b128 %4, %8 offset:4096\n\t"
+        "ds_read_b128 %5, %8 offset:5120\n\t"
+        "ds_read_b128 %6, %8 offset:6144\n\t"
+        "ds_read_b128 %7, %8 offset:7168\n"
+        : "=&v"(a_reg[0].u4), "=&v"(a_reg[1].u4), "=&v"(a_reg[2].u4), "=&v"(a_reg[3].u4),
+          "=&v"(a_reg[4].u4), "=&v"(a_reg[5].u4), "=&v"(a_reg[6].u4), "=&v"(a_reg[7].u4)
+        : "v"(off) : "memory");
+  } else if constexpr (M_TILES == 4) {
+    asm volatile(
+        "ds_read_b128 %0, %4 offset:0\n\t"
+        "ds_read_b128 %1, %4 offset:1024\n\t"
+        "ds_read_b128 %2, %4 offset:2048\n\t"
+        "ds_read_b128 %3, %4 offset:3072\n"
+        : "=&v"(a_reg[0].u4), "=&v"(a_reg[1].u4), "=&v"(a_reg[2].u4), "=&v"(a_reg[3].u4)
+        : "v"(off) : "memory");
+  } else if constexpr (M_TILES == 2) {
+    asm volatile(
+        "ds_read_b128 %0, %2 offset:0\n\t"
+        "ds_read_b128 %1, %2 offset:1024\n"
+        : "=&v"(a_reg[0].u4), "=&v"(a_reg[1].u4)
+        : "v"(off) : "memory");
+  } else {
+    asm volatile("ds_read_b128 %0, %1 offset:0\n" : "=&v"(a_reg[0].u4) : "v"(off) : "memory");
+  }
+  __builtin_amdgcn_sched_barrier(0);
+}
+
+__device__ __forceinline__ void prefill_load_b_pair(N32Word* dst, uint32_t b_lane, N32Word br, uint32_t soff) {
+  asm volatile(
+      "buffer_load_dwordx4 %0, %2, %3, %4 offen offset:0\n\t"
+      "buffer_load_dwordx4 %1, %2, %3, %4 offen offset:1024\n"
+      : "=&v"(dst[0]), "=&v"(dst[1])
+      : "v"(b_lane), "s"(br), "s"(soff)
+      : "memory");
+  __builtin_amdgcn_sched_barrier(0);
+}
+
+__device__ __forceinline__ void prefill_decode_b(const N32Word& src_vec, uint32_t mask_hi, I32x2 (&bd)[4]) {
+#pragma unroll
+  for (int p = 0; p < 2; ++p) {
+    union Pair64 { uint64_t q; uint32_t d[2]; } src, shl;
+    src.d[0] = src_vec[p * 2 + 0];
+    src.d[1] = src_vec[p * 2 + 1];
+    asm volatile("v_lshlrev_b64 %0, 4, %1\n" : "=v"(shl.q) : "v"(src.q));
+    bd[p * 2 + 0] = {int(src.d[0] & mask_hi), int(shl.d[0] & mask_hi)};
+    bd[p * 2 + 1] = {int(src.d[1] & mask_hi), int(shl.d[1] & mask_hi)};
+  }
+}
+
+template <int M_TILES, int NG, int GRP, bool FIRST>
+__device__ __forceinline__ void prefill_mma_half(
+    const PrefillReg16 (&a_reg)[M_TILES], const I32x2 (&bd)[4], I32x4 (&acc)[M_TILES][4]) {
+  constexpr int HALF_M = (M_TILES + 1) / 2;
+  constexpr int MI_START = GRP * HALF_M;
+  constexpr int MI_END = (GRP + 1) * HALF_M < M_TILES ? (GRP + 1) * HALF_M : M_TILES;
+#pragma unroll
+  for (int p = 0; p < 2; ++p) {
+#pragma unroll
+    for (int mi = MI_START; mi < MI_END; ++mi) {
+      if constexpr (FIRST) {
+        acc[mi][NG * 2 + p] = mmac_i8(a_reg[mi].half[0], bd[p * 2 + 0], I32x4{0, 0, 0, 0});
+      } else {
+        acc[mi][NG * 2 + p] = mmac_i8(a_reg[mi].half[0], bd[p * 2 + 0], acc[mi][NG * 2 + p]);
+      }
+    }
+  }
+#pragma unroll
+  for (int p = 0; p < 2; ++p) {
+#pragma unroll
+    for (int mi = MI_START; mi < MI_END; ++mi) {
+      acc[mi][NG * 2 + p] = mmac_i8(a_reg[mi].half[1], bd[p * 2 + 1], acc[mi][NG * 2 + p]);
+    }
+  }
+}
+
+template <int N_WAVES, int M_TILES, int CUR, bool FIRST>
+__device__ __forceinline__ void prefill_k_step(
+    int s, int stages, uint32_t next_b_soff,
+    uint32_t lds_base, int wave, int row, int cg,
+    uint32_t av0, uint32_t av1, N32Word ar,
+    uint32_t b_lane, N32Word br, uint32_t mask_hi,
+    PrefillReg16 (&a_reg)[M_TILES],
+    N32Word (&packed)[2][2],
+    I32x4 (&acc)[M_TILES][4]) {
+  constexpr int NXT = CUR ^ 1;
+  constexpr int HALF_M = (M_TILES + 1) / 2;
+  I32x2 bd[4];
+
+  prefill_read_a_lds<M_TILES, CUR>(a_reg, lds_base, row, cg);
+  N32Word* r = packed[CUR];
+  asm volatile("s_waitcnt vmcnt(0)\n" : "+v"(r[0]), "+v"(r[1]) :: "memory");
+  __builtin_amdgcn_sched_barrier(0);
+
+  if (s + 1 < stages) {
+    const uint32_t soff_a = uint32_t((s + 1) * 64);
+    const uint32_t buf_base = lds_base + uint32_t(((s + 1) & 1) * 8192);
+    if constexpr (N_WAVES == 8) {
+      if (wave < M_TILES) {
+        const uint32_t m0 = buf_base + uint32_t(wave * 1024);
+        asm volatile("s_mov_b32 m0, %1\n\tbuffer_load_dwordx4 %0, %2, %3 offen lds\n"
+                     : : "v"(av0), "s"(m0), "s"(ar), "s"(soff_a) : "memory");
+      }
+    } else {
+      if (wave < M_TILES) {
+        const uint32_t m0 = buf_base + uint32_t(wave * 1024);
+        asm volatile("s_mov_b32 m0, %1\n\tbuffer_load_dwordx4 %0, %2, %3 offen lds\n"
+                     : : "v"(av0), "s"(m0), "s"(ar), "s"(soff_a) : "memory");
+      }
+      if constexpr (M_TILES > 4) {
+        if (wave + 4 < M_TILES) {
+          const uint32_t m0 = buf_base + uint32_t((wave + 4) * 1024);
+          asm volatile("s_mov_b32 m0, %1\n\tbuffer_load_dwordx4 %0, %2, %3 offen lds\n"
+                       : : "v"(av1), "s"(m0), "s"(ar), "s"(soff_a) : "memory");
+        }
+      }
+    }
+    __builtin_amdgcn_sched_barrier(0);
+    prefill_load_b_pair(packed[NXT], b_lane, br, next_b_soff);
+  }
+
+  prefill_decode_b(packed[CUR][0], mask_hi, bd);
+  asm volatile("s_waitcnt lgkmcnt(%0)\n" : : "n"(M_TILES - HALF_M) : "memory");
+  __builtin_amdgcn_sched_barrier(0);
+  prefill_mma_half<M_TILES, 0, 0, FIRST>(a_reg, bd, acc);
+  asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+  __builtin_amdgcn_sched_barrier(0);
+  prefill_mma_half<M_TILES, 0, 1, FIRST>(a_reg, bd, acc);
+
+  prefill_decode_b(packed[CUR][1], mask_hi, bd);
+  prefill_mma_half<M_TILES, 1, 0, FIRST>(a_reg, bd, acc);
+  prefill_mma_half<M_TILES, 1, 1, FIRST>(a_reg, bd, acc);
+
+  if (s + 1 < stages) {
+    asm volatile("s_waitcnt vmcnt(2)\n" ::: "memory");
+    prefill_sync_cta();
+  }
+}
+
+template <typename Out, int N_WAVES, int M_TILES, uint32_t B_FLAGS>
+__device__ __forceinline__ void compute_bm128_n32(
+    const int8_t* __restrict__ a_ptr,
+    const N32Word* __restrict__ b_ptr,
+    const float* __restrict__ sa_ptr,
+    const float* __restrict__ sb_ptr,
+    Out* __restrict__ c_ptr,
+    int expert,
+    int m_start,
+    int m_valid,
+    int bx,
+    int n,
+    int k,
+    uint8_t* smem) {
+  constexpr int BN = N_WAVES * 64;
+  const int tid = threadIdx.x;
+  const int lane = tid & 63;
+  const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
+  const int row = lane & 15;
+  const int cg = lane >> 4;
+  const uint32_t lds_base = uint32_t(reinterpret_cast<uintptr_t>(smem));
+
+  N32Word ar = prefill_rsrc_a(a_ptr + int64_t(m_start) * k, k, uint32_t(m_valid) * uint32_t(k));
+  uint32_t av0 = 0, av1 = 0;
+  if constexpr (N_WAVES == 8) {
+    const int r0 = tid >> 2;
+    const int cr0 = r0 < m_valid ? r0 : (m_valid - 1);
+    av0 = uint32_t(cr0) * uint32_t(k) + uint32_t(((tid & 3) ^ ((r0 >> 1) & 3)) * 16);
+  } else {
+    const int r0 = tid >> 2;
+    const int r1 = r0 + 64;
+    const int cr0 = r0 < m_valid ? r0 : (m_valid - 1);
+    const int cr1 = r1 < m_valid ? r1 : (m_valid - 1);
+    av0 = uint32_t(cr0) * uint32_t(k) + uint32_t(((tid & 3) ^ ((r0 >> 1) & 3)) * 16);
+    av1 = uint32_t(cr1) * uint32_t(k) + uint32_t(((tid & 3) ^ ((r1 >> 1) & 3)) * 16);
+  }
+
+  const int n32 = n >> 5;
+  const int stages = k >> 6;
+  const N32Word* be = b_ptr + int64_t(expert) * stages * n32 * 64;
+  N32Word br = prefill_rsrc_b<B_FLAGS>(be);
+  const uint32_t b_lane = uint32_t(lane * 16);
+  const uint32_t mask_hi = uint32_t(__builtin_amdgcn_readfirstlane(0xf0f0f0f0u));
+
+  const int n_tile_base = bx * (N_WAVES * 2) + wave * 2;
+  const uint32_t b_n_base_bytes = uint32_t(__builtin_amdgcn_readfirstlane(
+      uint32_t(((n_tile_base >> 4) * 64 + (n_tile_base & 15)) * 1024)));
+  const uint32_t b_k4_stride_bytes = uint32_t(__builtin_amdgcn_readfirstlane(uint32_t((n32 << 2) * 1024)));
+
+  I32x4 acc[M_TILES][4];
+  N32Word packed[2][2];
+  PrefillReg16 a_reg[M_TILES];
+
+  // Stage 0 preload
+  if constexpr (N_WAVES == 8) {
+    if (wave < M_TILES) {
+      const uint32_t m0 = lds_base + uint32_t(wave * 1024);
+      asm volatile("s_mov_b32 m0, %1\n\tbuffer_load_dwordx4 %0, %2, 0 offen lds\n"
+                   : : "v"(av0), "s"(m0), "s"(ar) : "memory");
+    }
+  } else {
+    if (wave < M_TILES) {
+      const uint32_t m0 = lds_base + uint32_t(wave * 1024);
+      asm volatile("s_mov_b32 m0, %1\n\tbuffer_load_dwordx4 %0, %2, 0 offen lds\n"
+                   : : "v"(av0), "s"(m0), "s"(ar) : "memory");
+    }
+    if constexpr (M_TILES > 4) {
+      if (wave + 4 < M_TILES) {
+        const uint32_t m0 = lds_base + uint32_t((wave + 4) * 1024);
+        asm volatile("s_mov_b32 m0, %1\n\tbuffer_load_dwordx4 %0, %2, 0 offen lds\n"
+                     : : "v"(av1), "s"(m0), "s"(ar) : "memory");
+      }
+    }
+  }
+  __builtin_amdgcn_sched_barrier(0);
+  prefill_load_b_pair(packed[0], b_lane, br, b_n_base_bytes);
+  asm volatile("s_waitcnt vmcnt(0)\n" ::: "memory");
+  prefill_sync_cta();
+
+  // K % 256 == 0 guarantees stages >= 4 and stages % 4 == 0
+  uint32_t k4_base = b_n_base_bytes;
+  prefill_k_step<N_WAVES, M_TILES, 0, true>(
+      0, stages, k4_base + 16384u, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, mask_hi, a_reg, packed, acc);
+  prefill_k_step<N_WAVES, M_TILES, 1, false>(
+      1, stages, k4_base + 32768u, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, mask_hi, a_reg, packed, acc);
+  prefill_k_step<N_WAVES, M_TILES, 0, false>(
+      2, stages, k4_base + 49152u, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, mask_hi, a_reg, packed, acc);
+  k4_base += b_k4_stride_bytes;
+  prefill_k_step<N_WAVES, M_TILES, 1, false>(
+      3, stages, k4_base, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, mask_hi, a_reg, packed, acc);
+
+#pragma unroll 1
+  for (int s = 4; s < stages; s += 4) {
+    prefill_k_step<N_WAVES, M_TILES, 0, false>(
+        s + 0, stages, k4_base + 16384u, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, mask_hi, a_reg, packed, acc);
+    prefill_k_step<N_WAVES, M_TILES, 1, false>(
+        s + 1, stages, k4_base + 32768u, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, mask_hi, a_reg, packed, acc);
+    prefill_k_step<N_WAVES, M_TILES, 0, false>(
+        s + 2, stages, k4_base + 49152u, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, mask_hi, a_reg, packed, acc);
+    k4_base += b_k4_stride_bytes;
+    prefill_k_step<N_WAVES, M_TILES, 1, false>(
+        s + 3, stages, k4_base, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, mask_hi, a_reg, packed, acc);
+  }
+
+  const int col_base = bx * BN + wave * 64;
+  if (col_base >= n) return;
+  const float* sb_e = sb_ptr + int64_t(expert) * n + col_base;
+  float bs[2][8];
+#pragma unroll
+  for (int nh = 0; nh < 2; ++nh) {
+    const int c = nh * 32 + cg * 8;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) bs[nh][i] = sb_e[c + i];
+  }
+
+  const uint64_t c_span = uint64_t(m_valid) * uint64_t(n) * sizeof(Out);
+  const bool use_buf = (c_span <= 0xffffffffull) && ((reinterpret_cast<uintptr_t>(c_ptr) & 15) == 0);
+  N32Word cr = prefill_rsrc_c(c_ptr + int64_t(m_start) * n, uint32_t(c_span));
+
+#pragma unroll
+  for (int mi = 0; mi < M_TILES; ++mi) {
+    const int r_local = mi * 16 + row;
+    if (r_local < m_valid) {
+      const float as = sa_ptr[int64_t(m_start) + r_local] * 0.0625f;
+#pragma unroll
+      for (int nh = 0; nh < 2; ++nh) {
+        const int c = col_base + nh * 32 + cg * 8;
+        union OutVec { U16x8 v16; uint32_t u32[4]; } out_v;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+          float v0 = float(acc[mi][nh * 2 + 0][r]) * as * bs[nh][2 * r + 0];
+          float v1 = float(acc[mi][nh * 2 + 1][r]) * as * bs[nh][2 * r + 1];
+          out_v.u32[r] = pack_out_pair_n32<Out>(v0, v1);
+        }
+        if (use_buf) {
+          const uint32_t c_off = (uint32_t(r_local) * uint32_t(n) + uint32_t(c)) * uint32_t(sizeof(Out));
+          asm volatile("buffer_store_dwordx4 %0, %1, %2, 0 offen slc\n"
+                       : : "v"(out_v.v16), "v"(c_off), "s"(cr) : "memory");
+        } else {
+          Out* dst = c_ptr + (int64_t(m_start) + r_local) * n + c;
+          const Out* elems = reinterpret_cast<const Out*>(&out_v);
+#pragma unroll
+          for (int i = 0; i < 8; ++i) dst[i] = elems[i];
+        }
+      }
+    }
+  }
+}
+
+template <typename Out, typename Count, int N_WAVES, bool ML_INNER, uint32_t B_FLAGS, bool MASKED>
+__global__ __launch_bounds__(N_WAVES * 64, N_WAVES == 8 ? 2 : 4)
+void kernel_bm128_n32(
+    const int8_t* __restrict__ a, const N32Word* __restrict__ b,
+    const float* __restrict__ sa, const float* __restrict__ sb,
+    Out* __restrict__ c, const Count* __restrict__ layout,
+    int rows_or_cap, int experts, int n, int k) {
+  extern __shared__ uint8_t smem[];
+  constexpr int BN = N_WAVES * 64;
+  const int n_blocks = (n + BN - 1) / BN;
+  int expert, m_start, m_valid, bx;
+  if constexpr (MASKED) {
+    lookup_masked_n32<Count, ML_INNER>(layout, rows_or_cap, experts, n_blocks, int(blockIdx.x), expert, m_start, m_valid, bx);
+  } else {
+    lookup_csr_n32<Count, ML_INNER>(layout, rows_or_cap, experts, n_blocks, int(blockIdx.x), expert, m_start, m_valid, bx);
+  }
+  if (expert < 0) return;
+
+  if (m_valid > 64) {
+    compute_bm128_n32<Out, N_WAVES, 8, B_FLAGS>(a, b, sa, sb, c, expert, m_start, m_valid, bx, n, k, smem);
+  } else if (m_valid > 32) {
+    compute_bm128_n32<Out, N_WAVES, 4, B_FLAGS>(a, b, sa, sb, c, expert, m_start, m_valid, bx, n, k, smem);
+  } else if (m_valid > 16) {
+    compute_bm128_n32<Out, N_WAVES, 2, B_FLAGS>(a, b, sa, sb, c, expert, m_start, m_valid, bx, n, k, smem);
+  } else {
+    compute_bm128_n32<Out, N_WAVES, 1, B_FLAGS>(a, b, sa, sb, c, expert, m_start, m_valid, bx, n, k, smem);
+  }
+}
+
 template <class Out, class Count, bool int4 = false>
 int dispatch_n32(const int8_t* input, const N32Word* weight, const float* sa, const float* sw, Out* output,
                  const void* layout, const int* sorted, const int* ids, const int* padded, int rows, int experts,
@@ -362,9 +877,41 @@ int dispatch_n32(const int8_t* input, const N32Word* weight, const float* sa, co
                  hipStream_t stream) {
   auto counts = static_cast<const Count*>(layout);
   if (mode == 1) {
+    const int capacity = rows / experts;
+    if constexpr (!int4) {
+      if (capacity >= 128 || experts > 64 || (k % 1024 != 0)) {
+        const int max_m_tiles = experts * ((capacity + 127) / 128);
+        if (max_m_tiles <= 0) return hipSuccess;
+        if (k > 4096) {
+          const int n_blocks = (n + 511) >> 9;
+          kernel_bm128_n32<Out, Count, 8, true, 0x00800000u, true>
+              <<<dim3(n_blocks * max_m_tiles), dim3(512), 16384, stream>>>(
+                  input, weight, sa, sw, output, counts, capacity, experts, n, k);
+        } else {
+          const int n_blocks = (n + 255) >> 8;
+          kernel_bm128_n32<Out, Count, 4, false, 0x0u, true>
+              <<<dim3(n_blocks * max_m_tiles), dim3(256), 16384, stream>>>(
+                  input, weight, sa, sw, output, counts, capacity, experts, n, k);
+        }
+        return hipGetLastError();
+      }
+    }
     auto kernel = masked_w4a8_n32<Out, Count, int4>;
-    kernel<<<4 * (n / 32), 256, 2048, stream>>>(input, weight, sa, sw, output, counts, rows / experts, experts, n,
-                                                k);
+    kernel<<<4 * (n / 32), 256, 2048, stream>>>(input, weight, sa, sw, output, counts, capacity, experts, n, k);
+  } else if (mode == 2 && !int4) {
+    const int max_m_tiles = (rows >> 7) + experts;
+    if (rows <= 0 || max_m_tiles <= 0) return hipSuccess;
+    if (k > 4096) {
+      const int n_blocks = (n + 511) >> 9;
+      kernel_bm128_n32<Out, Count, 8, true, 0x00800000u, false>
+          <<<dim3(n_blocks * max_m_tiles), dim3(512), 16384, stream>>>(
+              input, weight, sa, sw, output, counts, rows, experts, n, k);
+    } else {
+      const int n_blocks = (n + 255) >> 8;
+      kernel_bm128_n32<Out, Count, 4, false, 0x0u, false>
+          <<<dim3(n_blocks * max_m_tiles), dim3(256), 16384, stream>>>(
+              input, weight, sa, sw, output, counts, rows, experts, n, k);
+    }
   } else {
     auto kernel = mode == 3 ? n32_routed<Out, Count, true, int4> : n32_routed<Out, Count, false, int4>;
     kernel<<<dim3((n + 127) / 128, blocks, mode == 3 ? 1 : experts), 256, 0, stream>>>(
