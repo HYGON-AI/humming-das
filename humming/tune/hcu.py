@@ -18,6 +18,22 @@ class HCUHeuristics(DeviceHeuristics):
         return 1 <= experts <= 64 and (n, k) in cls.masked_w4a8_shapes
 
     @staticmethod
+    def supports_mxfp8_panel(layer_config) -> bool:
+        has_fp8_operands = (
+            layer_config.a_dtype == dtypes.float8e4m3
+            and layer_config.b_dtype == dtypes.float8e4m3
+        )
+        has_mx_scales = (
+            layer_config.as_dtype == dtypes.float8e8m0
+            and layer_config.bs_dtype == dtypes.float8e8m0
+            and layer_config.input_scale_group_size == 32
+            and layer_config.weight_scale_group_size == 32
+            and layer_config.weight_scale_type == WeightScaleType.GROUP
+            and (layer_config.weight_scale_group_size_n or 1) == 1
+        )
+        return has_fp8_operands and has_mx_scales and not layer_config.has_zero_point
+
+    @staticmethod
     def use_integer_mmac(layer_config):
         a, b = layer_config.a_dtype, layer_config.b_dtype
         k = layer_config.shape_k - layer_config.pad_shape_k
@@ -83,7 +99,8 @@ class HCUHeuristics(DeviceHeuristics):
         native_fp8 = cls.use_fp8_mmac(
             layer_config.a_dtype, layer_config.b_dtype, layer_config.has_zero_point, use_f16_accum
         )
-        tile_k = 32 if cls.use_integer_mmac(layer_config) or native_fp8 else 16
+        is_mxfp8 = not use_f16_accum and cls.supports_mxfp8_panel(layer_config)
+        tile_k = 32 if cls.use_integer_mmac(layer_config) or native_fp8 or is_mxfp8 else 16
         block_n = 16 if 0 < shape_m <= cls.small_m_limit(layer_config) else 64
         return {
             "block_shape": (16, block_n, tile_k),

@@ -144,3 +144,6 @@ For compatible per-channel W4A8 shapes, the HCU transform converts the packed
 sign-magnitude words to offset-binary once before wave64 packing. Both
 canonical encodings then run the same native INT8 MMAC kernel.
 
+## MXFP8 GEMM
+
+Both `gfx936` and `gfx938` support OCP MXFP8 (`float8e4m3` activations and weights, `group_size=32`, 1-byte `float8e8m0` scales on both operands, `bfloat16` or `float16` outputs) across dense, grouped-masked, grouped-contiguous, and indexed routing, as well as `ModelOpt` `mxfp8` checkpoints. Architecture-specific instructions (`V_MMAC_F32_16X16X32_FP8_FP8` and `V_CVT_PK_FP8_F32` on `gfx938`, bitwise `FP8 -> FP16` unpack with `V_MMAC_F32_16X16X16_F16` on `gfx936`) are selected inside unified HIP kernels via `#if defined(__gfx938__)` / `#elif defined(__gfx936__)`.

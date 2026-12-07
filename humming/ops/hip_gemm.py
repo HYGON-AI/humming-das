@@ -54,7 +54,9 @@ def _fp8_panel_layout(c):
     policy = hcu_heuristics_map.get(c.hip_arch or "")
     if policy is None:
         return None
-    if not policy.use_fp8_mmac(c.a_dtype, c.b_dtype, c.has_zero_point):
+    supports_native_fp8 = policy.use_fp8_mmac(c.a_dtype, c.b_dtype, c.has_zero_point)
+    supports_mxfp8 = policy.supports_mxfp8_panel(c)
+    if not (supports_native_fp8 or supports_mxfp8):
         return None
     n, k = c.shape_n - c.pad_shape_n, c.shape_k - c.pad_shape_k
     if n <= 0 or k <= 0 or n % 16 or k % 32 or c.input_scale_group_size % 32 or c.weight_scale_group_size % 32:
@@ -207,6 +209,19 @@ def prepare_weights(config, tensors):
             nt, kt, _, _, words_per_lane = fp8_shape[-5:]
             words = prepared["weight"].view(-1, nt, 16, kt, 4, words_per_lane)
             prepared["weight"] = words.permute(0, 1, 3, 4, 2, 5).contiguous().view(fp8_shape)
+            from humming.tune.hcu import hcu_heuristics_map
+
+            policy = hcu_heuristics_map.get(config.hip_arch or "")
+            if (
+                policy is not None
+                and policy.supports_mxfp8_panel(config)
+                and config.supports_raw_e8m0_weight_scale
+                and "weight_scale" in prepared
+                and prepared["weight_scale"].dtype == torch.uint8
+            ):
+                prefix = (config.num_experts,) if config.num_experts else ()
+                ws = prepared["weight_scale"].view(-1, nt, 4, 4, kt)
+                prepared["weight_scale"] = ws.permute(0, 1, 4, 3, 2).contiguous().view(*prefix, nt, kt, 4, 4)
     return prepared
 
 
@@ -491,6 +506,71 @@ def _mixed_out(
             int(half_accum), column_tiles, int(compact_scale),
         )
         return
+    half_accum = bool(compute.get("use_f16_accum"))
+    if (
+        fp8_panel
+        and not half_accum
+        and policy.supports_mxfp8_panel(c)
+        and weight_scale is not None
+        and weight_scale.dtype == torch.uint8
+    ):
+        cus = device_cu_count(inputs.device)
+        packed_ws = int(weight_scale.ndim == len(prefix) + 4)
+        launch(
+            "mxfp8",
+            "humming_mxfp8_gemm",
+            "p" * 12 + "i" * 18,
+            inputs.device,
+            inputs,
+            weight,
+            weight_scale,
+            weight_scale_2,
+            bias,
+            input_scale,
+            input_scale_2,
+            outputs,
+            expert_layout,
+            *routing,
+            mode,
+            rows,
+            n,
+            k,
+            experts,
+            top_k,
+            route_block,
+            sorted_capacity,
+            n if c.is_channel_weight_scale_2 else 1,
+            as_rows,
+            as2_rows,
+            int(m_major),
+            int(valid_shape_m),
+            int(cus),
+            int(blocks),
+            int(outputs.dtype == torch.float16),
+            int(wide),
+            packed_ws,
+        )
+        return
+    if weight_scale is not None and weight_scale.ndim == len(prefix) + 4:
+        weight_scale = (
+            weight_scale.view(-1, n // 16, groups, 4, 4)
+            .permute(0, 1, 4, 3, 2)
+            .reshape(*prefix, n, groups)
+            .contiguous()
+        )
+        tensors = (
+            inputs,
+            weight,
+            weight_scale,
+            zero_point,
+            weight_scale_2,
+            bias,
+            input_scale,
+            input_scale_2,
+            outputs,
+            expert_layout,
+            *routing,
+        )
     integer_mmac = policy.use_integer_mmac(c)
     registered_layout_matches = fp8_panel == tuning.get("hip_fp8_panel", False)
     registered_encoding = tuning.get("hip_scale_encoding", 1 if c.use_int_weight_scale else 2 if c.use_fused_e8m0_scale else 0)

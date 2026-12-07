@@ -187,10 +187,15 @@ def humming_forward(
         token_scales = input_scale_2 if config.input_quant_mode.has_secondary_scale else input_scale
         # Internal quantization buffers may skip padding. Caller-owned scales
         # retain the existing full-row writes.
-        mask_quant = (
-            masked and config.hip_arch == "gfx936" and config.a_dtype == dtypes.int4
-            and config.is_token_input_scale and expert_layout is not None and token_scales is None
+        can_mask_i4 = config.a_dtype == dtypes.int4 and config.is_token_input_scale and token_scales is None
+        can_mask_mxfp8 = (
+            config.a_dtype == dtypes.float8e4m3
+            and config.as_dtype == dtypes.float8e8m0
+            and config.input_scale_group_size == 32
+            and config.is_group_input_scale
+            and group_scales is None
         )
+        mask_quant = bool(masked and config.hip_arch and expert_layout is not None and (can_mask_i4 or can_mask_mxfp8))
         inputs, group_scales, token_scales = may_process_input(
             config,
             inputs=inputs,
@@ -206,7 +211,7 @@ def humming_forward(
         input_scale_2 = token_scales if config.input_quant_mode.has_secondary_scale else None
 
     return ops.humming_gemm(
-        layer_config=config.to_str(),
+        layer_config=getattr(config, "_config_str", None) or config.to_str(),
         compute_config=compute_config,
         tuning_config=tuning_config,
         inputs=inputs,

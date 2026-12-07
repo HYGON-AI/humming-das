@@ -166,8 +166,12 @@ def _prepare_process_input_op(
 
     assert inputs.is_cuda
     if torch.version.hip:
+        if configs is None:
+            configs = torch.empty(0, dtype=torch.int64, device="cpu")
+            if not is_fake:
+                _process_input_cache[cache_key] = (config, layout, configs)
         return (
-            torch.empty(0, dtype=torch.int64, device="cpu"),
+            configs,
             allocated_outputs,
             allocated_group_scales,
             allocated_token_scales,
@@ -216,23 +220,45 @@ def _launch_hip_input(
         return
     from humming.ops.hip_input import launch_process_input
 
+    scatter_width = int(scatter_idx.size(1)) if layout == ProcessInputLayoutType.Scatter and scatter_idx is not None else 1
     group_scale_key = group_scale_dtype
     if group_scale_key is None and group_scales is not None and group_scales.dtype != torch.int32:
         group_scale_key = group_scales.dtype
-    config, _ = _make_process_input_problem_config(
-        inputs,
-        quant_mode=quant_mode,
-        quant_dtype=quant_dtype,
-        quant_group_size=quant_group_size,
-        group_scale_key=group_scale_key,
-        activation_type=activation_type,
-        activation_impl=activation_impl,
-        hadamard_block_size=hadamard_block_size,
-        layout=layout,
-        scatter_width=scatter_idx.size(1) if scatter_idx is not None else 1,
-        zero_invalid=zero_invalid,
-        use_m_major_input_scale=use_m_major_input_scale,
+    cache_key = (
+        inputs.get_device(),
+        inputs.dtype,
+        int(inputs.size(1)),
+        quant_mode,
+        quant_dtype,
+        quant_group_size,
+        group_scale_key,
+        activation_type,
+        activation_impl,
+        hadamard_block_size,
+        layout,
+        scatter_width,
+        zero_invalid,
+        use_m_major_input_scale,
+        False,
     )
+    cached = _process_input_cache.get(cache_key)
+    if cached is not None:
+        config = cached[0]
+    else:
+        config, _ = _make_process_input_problem_config(
+            inputs,
+            quant_mode=quant_mode,
+            quant_dtype=quant_dtype,
+            quant_group_size=quant_group_size,
+            group_scale_key=group_scale_key,
+            activation_type=activation_type,
+            activation_impl=activation_impl,
+            hadamard_block_size=hadamard_block_size,
+            layout=layout,
+            scatter_width=scatter_width,
+            zero_invalid=zero_invalid,
+            use_m_major_input_scale=use_m_major_input_scale,
+        )
     launch_process_input(
         config, inputs, outputs, group_scales, token_scales, expert_tokens, scatter_idx, num_valid_tokens
     )

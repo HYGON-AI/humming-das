@@ -195,6 +195,17 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
                 compile_library("panel_gemm", self.hip_arch)
                 if len(panel_shape) == 7:
                     compile_library("w4a8_n32", self.hip_arch)
+            if (
+                fp8_panel
+                and not self.use_f16_accum
+                and hcu_heuristics_map[self.hip_arch].supports_mxfp8_panel(layer)
+            ):
+                from humming.jit.hip import describe_gemm
+
+                mxfp8_lib = compile_library("mxfp8", self.hip_arch)
+                self.kernel_filename = describe_gemm(mxfp8_lib, meta)
+                self.register_kernel()
+                return
             self.kernel_filename = compile_mixed(
                 self.a_dtype,
                 self.b_dtype,
