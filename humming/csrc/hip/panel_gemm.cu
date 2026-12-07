@@ -1,7 +1,7 @@
 #include <humming/mma/hip/gemm.cuh>
 #include <type_traits>
 
-namespace humming::hip::gfx936 {
+namespace humming::hip {
 using Words = unsigned __attribute__((ext_vector_type(4)));
 
 // Float32 2^23 and binary16 2^10 both have a unit in the last place of one.
@@ -37,11 +37,7 @@ __device__ __forceinline__ F32x4 load_scales(const Scale* ptr) {
 template <int bits>
 __device__ __forceinline__ I32x4 integer_mmac(I32x2 a, I32x2 b, I32x4 acc) {
   if constexpr (bits == 8) return mmac_i8(a, b, acc);
-#if defined(__gfx936__)
-  return __builtin_amdgcn_mmac_i32_16x16x64i4(__builtin_bit_cast(long, a), __builtin_bit_cast(long, b), acc);
-#else
-  __builtin_unreachable();
-#endif
+  return mmac_i4(a, b, acc);
 }
 
 template <int bits, class Out, bool half_accum, bool group32, class Scale>
@@ -237,11 +233,11 @@ __device__ __forceinline__ void masked_column_tiles(const void* input, const uns
   return;
 }
 template <int bits, class Out, class Count, int waves, bool half_accum, int width, class Scale>
-__global__ __launch_bounds__(waves * 64) void bmz_integer_gemm(
+__global__ __launch_bounds__(waves * 64) void panel_gemm_kernel(
     const void* input, const unsigned* weights, const Scale* scales, const float* sx, Out* out,
     const Count* layout, const int* sorted, const int* ids, const int* padded, int mode, int rows,
     int experts, int n, int k, int group_k, int top_k, int block_rows, int sorted_capacity) {
-#if defined(__gfx936__)
+#if defined(__gfx936__) || defined(__gfx938__)
   const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x / 64);
   const int columns = (n / 16 + waves * width - 1) / (waves * width);
   if (mode == 1 && experts <= 64) {
@@ -303,10 +299,10 @@ __global__ __launch_bounds__(waves * 64) void bmz_integer_gemm(
 template <class Out, class Count, bool half_accum, int waves, int width, class Scale>
 auto select_kernel(int bits) {
   if constexpr (!half_accum && std::is_same_v<Scale, float>) {
-    if (bits == 4) return bmz_integer_gemm<4, Out, Count, waves, false, width, Scale>;
-    if (bits == 8) return bmz_integer_gemm<8, Out, Count, waves, false, width, Scale>;
+    if (bits == 4) return panel_gemm_kernel<4, Out, Count, waves, false, width, Scale>;
+    if (bits == 8) return panel_gemm_kernel<8, Out, Count, waves, false, width, Scale>;
   }
-  return bmz_integer_gemm<16, Out, Count, waves, half_accum, width, Scale>;
+  return panel_gemm_kernel<16, Out, Count, waves, half_accum, width, Scale>;
 }
 template <class Out, class Count, bool half_accum = false, class Scale = float>
 int dispatch(const void* a, const unsigned* w, const void* sw, const float* sx, Out* out, const void* layout,
@@ -337,14 +333,14 @@ int dispatch(const void* a, const unsigned* w, const void* sw, const float* sx, 
                                           experts, n, k, group_k, top_k, block_rows, sorted_capacity);
   return hipGetLastError();
 }
-}  // namespace humming::hip::gfx936
-extern "C" int humming_bmz_integer(const void* a, const unsigned* w, const void* sw, const float* sx,
+}  // namespace humming::hip
+extern "C" int humming_panel_gemm(const void* a, const unsigned* w, const void* sw, const float* sx,
                                    void* out, const void* layout, const int* sorted, const int* ids,
                                    const int* padded, int mode, int rows, int experts, int n, int k,
                                    int group_k, int top_k, int block_rows, int sorted_capacity, int blocks,
                                    int bits, int waves, int grid, int fp16, int wide, int half_accum,
                                    int width, int compact, hipStream_t stream) {
-  using namespace humming::hip::gfx936;
+  using namespace humming::hip;
   if (fp16) {
     auto f = wide ? dispatch<half, int64_t> : dispatch<half, int32_t>;
     if (half_accum) f = wide ? dispatch<half, int64_t, true> : dispatch<half, int32_t, true>;
@@ -363,7 +359,7 @@ extern "C" int humming_bmz_integer(const void* a, const unsigned* w, const void*
            k, group_k, top_k, block_rows, sorted_capacity, blocks, bits, waves, grid, width, stream);
 }
 
-namespace humming::hip::gfx936 {
+namespace humming::hip {
 // Each wave owns one live token. Retain its BF16/FP16 fragments through the
 // wave reduction so quantization reads the input once and writes packed nibbles.
 template <int K, class Input, class Count>
@@ -410,10 +406,10 @@ int launch_token_i4(const void* x, uint8_t* q, float* sx, const void* counts, in
                                                                 static_cast<const Count*>(counts), capacity);
   return hipGetLastError();
 }
-}  // namespace humming::hip::gfx936
-extern "C" int humming_bmz_token_i4(const void* x, uint8_t* q, float* sx, const void* counts, int capacity,
+}  // namespace humming::hip
+extern "C" int humming_masked_token_i4(const void* x, uint8_t* q, float* sx, const void* counts, int capacity,
                                     int experts, int k, int fp16, int wide, hipStream_t stream) {
-  using namespace humming::hip::gfx936;
+  using namespace humming::hip;
   auto f = wide ? launch_token_i4<hip_bfloat16, int64_t> : launch_token_i4<hip_bfloat16, int32_t>;
   if (fp16) f = wide ? launch_token_i4<half, int64_t> : launch_token_i4<half, int32_t>;
   return f(x, q, sx, counts, capacity, experts, k, stream);

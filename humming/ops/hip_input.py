@@ -71,7 +71,7 @@ def launch_process_input(
         and rows <= 2**31 - 1 and device_arch(inputs.device) == "gfx936"
     ):
         launch(
-            "bmz_integer", "humming_bmz_token_i4", "ppppiiiii", inputs.device,
+            "panel_gemm", "humming_masked_token_i4", "ppppiiiii", inputs.device,
             inputs, outputs, token_scales, expert_tokens, rows // expert_tokens.numel(),
             expert_tokens.numel(), size, int(inputs.dtype == torch.float16), int(expert_tokens.dtype == torch.int64),
         )

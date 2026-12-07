@@ -122,10 +122,10 @@ HIP_VISIBLE_DEVICES=0 python -m pytest -q tests/kernels/test_weight.py tests/ker
 
 ## Workload selection for low-bit mixed GEMM
 
-The BMZ (gfx936) device policy selects one wave per 16 output columns for
+The gfx936 device policy selects one wave per 16 output columns for
 small INT8 × group-scaled 4-bit workloads whose default 64-column grid would
 underfill the compute units. Larger inputs keep four waves per workgroup.
-Both specializations consume the same packed weights. NMZ (gfx938) defaults
+Both specializations consume the same packed weights. gfx938 defaults
 to the 64-column policy until measured on hardware. A tuning override can
 select 16, 32 or 64 columns. The row bounds in a tuning interval are exclusive
 on the left and inclusive on the right.
@@ -143,3 +143,4 @@ conversion, INT4 codes that all lie in [-7, 7] can be canonicalized as E0M3.
 For compatible per-channel W4A8 shapes, the HCU transform converts the packed
 sign-magnitude words to offset-binary once before wave64 packing. Both
 canonical encodings then run the same native INT8 MMAC kernel.
+

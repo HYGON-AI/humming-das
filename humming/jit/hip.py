@@ -20,16 +20,28 @@ from humming.utils.jit import get_humming_cache_dir
 PACKAGE = Path(__file__).resolve().parents[1]
 TARGETS = ("gfx936", "gfx938")
 build_target: ContextVar[str | None] = ContextVar("humming_hip_build_target", default=None)
-COMPILER_FLAGS = ("-O3", "-std=c++17", "-fPIC", "-shared")
+COMPILER_FLAGS = ("-O3", "-std=c++17", "-fPIC", "-shared", "-Wno-return-type")
+
+
+@functools.lru_cache(maxsize=16)
+def _device_info(index: int) -> tuple[str, int]:
+    props = torch.cuda.get_device_properties(index)
+    arch = props.gcnArchName.partition(":")[0]
+    if arch not in TARGETS:
+        raise NotImplementedError(f"unsupported Humming HIP target: {arch}")
+    return arch, props.multi_processor_count
 
 
 def device_arch(device: torch.device) -> str:
     if device.type != "cuda" or torch.version.hip is None:
         raise ValueError("expected a HIP tensor")
-    arch = torch.cuda.get_device_properties(device).gcnArchName.partition(":")[0]
-    if arch not in TARGETS:
-        raise NotImplementedError(f"unsupported Humming HIP target: {arch}")
-    return arch
+    idx = torch.cuda.current_device() if device.index is None else device.index
+    return _device_info(idx)[0]
+
+
+def device_cu_count(device: torch.device) -> int:
+    idx = torch.cuda.current_device() if device.index is None else device.index
+    return _device_info(idx)[1]
 
 
 @functools.cache
@@ -88,12 +100,17 @@ def _function(unit: str, name: str, arch: str, signature: str):
 
 
 def launch(unit, name, signature, device, *arguments):
-    with torch.cuda.device(device):
-        function = _function(unit, name, device_arch(device), signature)
-        args = [a.data_ptr() if isinstance(a, torch.Tensor) else a for a in arguments]
-        status = function(*args, torch.cuda.current_stream(device).cuda_stream)
-        if status:
-            raise RuntimeError(f"{name} failed with HIP error {status}")
+    cur = torch.cuda.current_device()
+    idx = cur if device.index is None else device.index
+    function = _function(unit, name, _device_info(idx)[0], signature)
+    args = [0 if a is None else (a.data_ptr() if isinstance(a, torch.Tensor) else a) for a in arguments]
+    if idx == cur:
+        status = function(*args, torch.cuda.current_stream(idx).cuda_stream)
+    else:
+        with torch.cuda.device(idx):
+            status = function(*args, torch.cuda.current_stream(idx).cuda_stream)
+    if status:
+        raise RuntimeError(f"{name} failed with HIP error {status}")
 
 
 @functools.cache
@@ -229,9 +246,15 @@ def register(path, kind):
 
 def registered_config(configs, rows):
     if isinstance(configs, torch.Tensor):
-        if configs.is_cuda or configs.dtype != torch.int64 or configs.ndim != 1:
-            raise ValueError("expected a CPU INT64 kernel configuration vector")
-        configs = configs.tolist()
+        cached = getattr(configs, "_humming_tuple", None)
+        if cached is not None:
+            configs = cached
+        else:
+            if configs.is_cuda or configs.dtype != torch.int64 or configs.ndim != 1:
+                raise ValueError("expected a CPU INT64 kernel configuration vector")
+            cached = tuple(configs.tolist())
+            configs._humming_tuple = cached
+            configs = cached
     if len(configs) in (1, 2):
         index = configs[0]
     else:

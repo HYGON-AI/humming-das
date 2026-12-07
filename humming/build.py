@@ -132,15 +132,17 @@ def build_hip(output_dir: str | Path | None, targets: tuple[str, ...]) -> Path:
     for arch in targets or TARGETS:
         token = build_target.set(arch)
         try:
-            artifacts = [compile_library(unit, arch) for unit in ("w4a8", "tops")]
-            if arch == "gfx936":
-                artifacts.append(compile_library("w4a8_n32", arch))
-                artifacts.append(compile_library("bmz_integer", arch))
+            artifacts = [
+                compile_library(unit, arch)
+                for unit in ("w4a8", "w4a8_n32", "panel_gemm", "tops")
+            ]
             kernels = [
                 DequantKernel(),
                 ProcessMxfp4W4A8Kernel(),
                 PackWeightKernel(num_bits=4),
                 UnpackWeightKernel(num_bits=4),
+                PackWeightKernel(num_bits=8),
+                UnpackWeightKernel(num_bits=8),
                 RepackWeightKernel(weight_bits=4, activation_bits=8, is_weight_packed=True),
                 ConvertWeightKernel(source_dtype=dtypes.uint4, target_dtype=dtypes.float4e0m3),
                 QuantWeightKernel(
@@ -149,6 +151,13 @@ def build_hip(output_dir: str | Path | None, targets: tuple[str, ...]) -> Path:
                     group_size=32,
                     has_scale=True,
                     use_e8m0_scale=False,
+                ),
+                QuantWeightKernel(
+                    source_dtype=dtypes.bfloat16,
+                    target_dtype=dtypes.float8e4m3,
+                    group_size=32,
+                    has_scale=True,
+                    use_e8m0_scale=True,
                 ),
             ]
             for dtype in ("int8", "float8e4m3", "float8e5m2", "float4e2m1", "float4e0m3", "float8e3m4"):
@@ -201,7 +210,7 @@ def build_hip(output_dir: str | Path | None, targets: tuple[str, ...]) -> Path:
                             threads_per_task=256, values_per_thread=8,
                         )
                     )
-            # The small-M BMZ policy and explicit NMZ tile overrides share the same ABI.
+            # Small-M heuristics and explicit tile overrides share the same ABI across HCU targets.
             for weight in (dtypes.uint4, dtypes.float4e2m1):
                 artifacts.append(
                     compile_mixed(
@@ -225,6 +234,7 @@ def build_hip(output_dir: str | Path | None, targets: tuple[str, ...]) -> Path:
                 (dtypes.int8, dtypes.uint4, dtypes.float32, dtypes.bfloat16, True, False, 1),
                 (dtypes.int8, dtypes.float4e2m1, dtypes.float32, dtypes.bfloat16, True, False, 2),
                 (dtypes.float8e4m3, dtypes.float4e2m1, dtypes.float8e8m0, dtypes.bfloat16, False, False, 2),
+                (dtypes.float8e4m3, dtypes.float8e4m3, dtypes.float8e8m0, dtypes.bfloat16, False, False, 3),
                 (dtypes.float16, dtypes.uint4, dtypes.float32, dtypes.float16, False, True, 0),
             ]:
                 artifacts.append(

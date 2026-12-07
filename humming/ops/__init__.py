@@ -40,7 +40,10 @@ __all__ = [
     "tops_bench",
 ]
 
-if torch.version.hip:
-    from humming.ops.hip_w4a8 import hip_w4a8_gemm as hip_w4a8_gemm
 
-    __all__.append("hip_w4a8_gemm")
+def __getattr__(name: str):
+    if name == "hip_w4a8_gemm" and torch.version.hip:
+        from humming.ops.hip_w4a8 import hip_w4a8_gemm
+
+        return hip_w4a8_gemm
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -88,12 +88,12 @@ __global__ void w4a8(const int8_t *__restrict__ a, const U32x4 *__restrict__ b,
 template <typename Out, typename Count>
 hipError_t launch_masked_split_k(const int8_t *a, const U32x4 *b, const float *sa, const float *sb, Out *c,
     const void *counts, int capacity, int experts, int n, int k, hipStream_t stream, bool use_gate_lds) {
-  auto kernel = gfx936::masked_split_k<4096, 8, Out, Count>;
-  if (k == 2048) kernel = gfx936::masked_split_k<2048, 0, Out, Count>;
+  auto kernel = masked_split_k<4096, 8, Out, Count>;
+  if (k == 2048) kernel = masked_split_k<2048, 0, Out, Count>;
   else if (k != 4096) return hipErrorInvalidValue;
-  else if (use_gate_lds) kernel = gfx936::gate_lds<Out, Count>;
-  const int waves = k == 4096 ? gfx936::kSplitWaves<4096> : gfx936::kSplitWaves<2048>;
-  const int blocks = std::min(gfx936::kMaskedWorkgroups, experts * (n / 64));
+  else if (use_gate_lds) kernel = gate_lds<Out, Count>;
+  const int waves = k == 4096 ? kSplitWaves<4096> : kSplitWaves<2048>;
+  const int blocks = std::min(kMaskedWorkgroups, experts * (n / 64));
   hipLaunchKernelGGL(kernel, dim3(blocks), dim3(64 * waves), 0, stream, a, b, sa, sb, c, static_cast<const Count *>(counts), capacity, experts, n);
   return hipGetLastError();
 }

@@ -8,8 +8,8 @@ from humming.ops.hip_gemm import prepare_weights
 
 pytestmark = pytest.mark.skipif(
     not torch.version.hip or not torch.cuda.is_available()
-    or torch.cuda.get_device_properties(0).gcnArchName.partition(":")[0] != "gfx936",
-    reason="requires gfx936",
+    or torch.cuda.get_device_properties(0).gcnArchName.partition(":")[0] not in ("gfx936", "gfx938"),
+    reason="requires HCU gfx936 or gfx938",
 )
 
 
@@ -26,7 +26,7 @@ pytestmark = pytest.mark.skipif(
     ],
 )
 @pytest.mark.parametrize("route", ["dense", "grouped_contiguous", "grouped_masked", "indexed"])
-def test_bmz_integer_weight_routes(bits, dtype, group, half_accum, compact, route):
+def test_panel_weight_routes(bits, dtype, group, half_accum, compact, route):
     torch.manual_seed(139)
     n, k = (128 if route == "grouped_masked" else 80), (384 if group == 96 else 256)
     e, capacity = 3, 21

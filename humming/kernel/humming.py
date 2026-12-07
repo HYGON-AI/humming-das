@@ -165,14 +165,14 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
     def init_kernel(self) -> None:
         if self.hip_arch:
             from humming.jit.hip import compile_library
-            from humming.ops.hip_gemm import ROUTING, _bmz_integer_layout, _nmz_fp8_layout, compile_mixed, weight_scale_encoding
+            from humming.ops.hip_gemm import ROUTING, _fp8_panel_layout, _integer_panel_layout, compile_mixed, weight_scale_encoding
             from humming.tune.hcu import hcu_heuristics_map
 
             layer = LayerConfig(**self.to_dict(LayerConfig))
             compute = ComputeConfig(**self.to_dict(ComputeConfig))
             mode = ROUTING.index((compute.gemm_type or GemmType.DENSE).value)
             block_n = hcu_heuristics_map[self.hip_arch].mixed_block_n(self.block_shape)
-            fp8_panel = _nmz_fp8_layout(layer) is not None
+            fp8_panel = _fp8_panel_layout(layer) is not None
             scale_encoding = weight_scale_encoding(layer)
             meta = json.dumps(
                 {
@@ -190,9 +190,9 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
                     ),
                 }
             )
-            panel_shape = _bmz_integer_layout(layer)
+            panel_shape = _integer_panel_layout(layer)
             if panel_shape is not None:
-                compile_library("bmz_integer", self.hip_arch)
+                compile_library("panel_gemm", self.hip_arch)
                 if len(panel_shape) == 7:
                     compile_library("w4a8_n32", self.hip_arch)
             self.kernel_filename = compile_mixed(

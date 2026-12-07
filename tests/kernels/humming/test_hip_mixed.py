@@ -319,7 +319,7 @@ def test_hcu_checkpoint_to_ragged_grouped_moe(checkpoint, lower, n):
 
 @pytest.mark.parametrize("weight_dtype", ["float8e4m3", "uint4", "float4e2m1"])
 @pytest.mark.parametrize("experts", [0, 3])
-def test_nmz_fp8_weight_layout(weight_dtype, experts):
+def test_fp8_panel_weight_layout(weight_dtype, experts):
     from humming.config import LayerConfig
     from humming.ops.hip_gemm import prepare_weights
 
@@ -351,7 +351,7 @@ def test_nmz_fp8_weight_layout(weight_dtype, experts):
 
 
 @pytest.mark.parametrize("group_size,n", [(48, 64), (32, 65)])
-def test_nmz_fp8_canonical_tail(group_size, n):
+def test_fp8_panel_canonical_tail(group_size, n):
     from humming.config import LayerConfig
     from humming.ops.hip_gemm import prepare_weights
 
@@ -363,11 +363,11 @@ def test_nmz_fp8_canonical_tail(group_size, n):
     assert prepare_weights(c, {"weight": words})["weight"].data_ptr() == words.data_ptr()
 
 
-def test_nmz_mxfp4_preserves_distant_group_exponents():
+def test_mxfp4_preserves_distant_group_exponents():
     from humming.jit.hip import device_arch
 
     if device_arch(torch.device("cuda", 0)) != "gfx938":
-        pytest.skip("requires native NMZ FP8")
+        pytest.skip("requires native gfx938 FP8")
     n, k = 32, 64
     layer = HummingLayer(
         n, k, {"dtype": "float4e2m1", "scale_dtype": "float8e8m0", "group_size": 32},
@@ -384,12 +384,12 @@ def test_nmz_mxfp4_preserves_distant_group_exponents():
 
 
 @pytest.mark.parametrize("mode", ["dynamic_token", "dynamic_group"])
-def test_nmz_masked_swiglu_fp8(mode):
+def test_masked_swiglu_fp8(mode):
     from humming.jit.hip import device_arch
     from humming.testing.process_input import assert_process_input_close, process_input_ref
 
     if device_arch(torch.device("cuda", 0)) != "gfx938":
-        pytest.skip("requires native NMZ FP8")
+        pytest.skip("requires native gfx938 FP8")
     torch.manual_seed(37)
     x = torch.randn(6, 4096, dtype=torch.bfloat16, device="cuda")
     counts = torch.tensor([2, 0, 1], dtype=torch.int32, device="cuda")

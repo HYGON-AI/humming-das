@@ -5,7 +5,7 @@
 #include <humming/mma/hip/mmac.cuh>
 #include <type_traits>
 
-namespace humming::hip::gfx936 {
+namespace humming::hip {
 using N32Word = unsigned __attribute__((ext_vector_type(4)));
 
 // A panel spans four K64 fragments and sixteen N32 tiles. Neighboring
@@ -59,7 +59,7 @@ __device__ __forceinline__ void n32_dot(N32Word a, N32Word b, I32x4 (&sum)[2]) {
       weights[p][j] = {int(v & 0xf0f0f0f0u), int((v << 4) & 0xf0f0f0f0u)};
     }
   }
-  __builtin_hcu_sched_barrier(0);
+  sched_barrier();
 #pragma unroll
   for (int p = 0; p < 2; ++p) {
 #pragma unroll
@@ -72,14 +72,12 @@ __device__ __forceinline__ void n32_dot(N32Word a, N32Word b, I32x4 (&sum)[2]) {
 }
 // Native INT4 consumes one K64 fragment per lane, with no nibble expansion.
 __device__ __forceinline__ void n32_dot(I32x2 a, N32Word b, I32x4 (&sum)[2]) {
-#if defined(__gfx936__)
 #pragma unroll
   for (int p = 0; p < 2; p++) {
     I32x2 v = {int(b[2 * p]), int(b[2 * p + 1])};
     sum[p] =
-        __builtin_amdgcn_mmac_i32_16x16x64i4(__builtin_bit_cast(long, a), __builtin_bit_cast(long, v), sum[p]);
+        mmac_i4(a, v, sum[p]);
   }
-#endif
   return;
 }
 template <typename Out, typename Count, bool int4>
@@ -90,7 +88,7 @@ __global__ __launch_bounds__(256, 1) void masked_w4a8_n32(
   constexpr int Tiles = 2;
   using AFragment = std::conditional_t<int4, I32x2, N32Word>;
   const int stride = int4 ? k / 2 : k;
-#if defined(__gfx936__)
+#if defined(__gfx936__) || defined(__gfx938__)
   constexpr int columns = 128 * Tiles;
   const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x / 64), lane = threadIdx.x % 64, r = lane % 16,
             g = lane / 16;
@@ -376,9 +374,9 @@ int dispatch_n32(const int8_t* input, const N32Word* weight, const float* sa, co
   return hipGetLastError();
 }
 
-}  // namespace humming::hip::gfx936
+}  // namespace humming::hip
 
-using namespace humming::hip::gfx936;
+using namespace humming::hip;
 extern "C" int humming_pack_n32(const unsigned* src, N32Word* dst, int e, int n, int k, hipStream_t s) {
   pack_n32<false><<<dim3(n / 32, k / 64, e), 64, 0, s>>>(src, dst, n, k);
   return hipGetLastError();

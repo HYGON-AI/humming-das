@@ -3,6 +3,7 @@
 import math
 
 from humming import dtypes
+from humming.config import WeightScaleType
 from humming.device import current_device
 from humming.tune.base import DeviceHeuristics
 
@@ -26,7 +27,6 @@ class HCUHeuristics(DeviceHeuristics):
         if group_k > (2**31 - 1) // 16384:
             return False
         if a.is_integer_type and b in (dtypes.float4e2m1, dtypes.float4e0m3):
-            # Twice E2M1, or E0M3 directly, is an exact signed INT8 operand.
             return not layer_config.has_zero_point
         return (
             a.is_integer_type
@@ -51,6 +51,28 @@ class HCUHeuristics(DeviceHeuristics):
     def mixed_block_n(block_shape):
         width = block_shape[1]
         return width if width in (16, 32) else 64
+
+    @staticmethod
+    def integer_panel_config(mode, n, experts, activation_bits, group_k, rows_hint, fp16, half_accum, compact_scale, cus):
+        """Return waves per block, persistent blocks and 16-column tiles per wave."""
+        if mode != 1 or experts > 64 or n % 32 or half_accum or (activation_bits == 16 and group_k != 32):
+            return 4, 4 * cus, 1
+        if 0 < rows_hint <= 2:
+            return 4, 4 * cus, 1
+        if activation_bits in (4, 8):
+            if 0 < rows_hint <= 8:
+                return 2, 8 * cus, 2
+            return 4, 2 * cus, 2
+        if n % 64 == 0 and rows_hint >= 8 * experts:
+            return 4, 4 * cus, 4
+        if compact_scale and not fp16:
+            if 0 < rows_hint <= 8:
+                return 2, 16 * cus, 1
+            if n % 64 == 0:
+                return 4, 8 * cus, 4
+        if fp16:
+            return 4, 16 * cus, 2
+        return 2, (8 if 0 < rows_hint <= 8 else 16) * cus, 2
 
     @classmethod
     def small_m_limit(cls, layer_config):
@@ -84,32 +106,8 @@ class HCUHeuristics(DeviceHeuristics):
 class Gfx936Heuristics(HCUHeuristics):
     masked_w4a8_shapes = frozenset({(4096, 4096), (4096, 2048)})
 
-    @staticmethod
-    def integer_panel_config(mode, n, experts, activation_bits, group_k, rows_hint, fp16, half_accum, compact_scale, cus):
-        """Return waves per block, persistent blocks and 16-column tiles per wave."""
-        if mode != 1 or experts > 64 or n % 32 or half_accum or (activation_bits == 16 and group_k != 32):
-            return 4, 4 * cus, 1
-        if 0 < rows_hint <= 2:
-            return 4, 4 * cus, 1
-        if activation_bits in (4, 8):
-            if 0 < rows_hint <= 8:
-                return 2, 8 * cus, 2
-            return 4, 2 * cus, 2
-        if n % 64 == 0 and rows_hint >= 8 * experts:
-            return 4, 4 * cus, 4
-        if compact_scale and not fp16:
-            if 0 < rows_hint <= 8:
-                return 2, 16 * cus, 1
-            if n % 64 == 0:
-                return 4, 8 * cus, 4
-        if fp16:
-            return 4, 16 * cus, 2
-        return 2, (8 if 0 < rows_hint <= 8 else 16) * cus, 2
-
     @classmethod
     def small_m_limit(cls, layer_config):
-        # One 16-row tile per expert: narrow CTAs expose more independent
-        # column work when the default grid would leave compute units idle.
         if layer_config.a_dtype != dtypes.int8 or layer_config.b_dtype.num_bits != 4:
             return 0
         if not layer_config.is_group_weight_scale or layer_config.has_zero_point:
@@ -128,7 +126,6 @@ class Gfx938Heuristics(HCUHeuristics):
             return 0
         n = layer_config.shape_n - layer_config.pad_shape_n
         experts = layer_config.num_experts or 1
-        # At most one M tile per active expert. Avoid a narrow tile when N already fills the device.
         return 16 * experts if (n + 63) // 64 < current_device.sm_count else 0
 
 

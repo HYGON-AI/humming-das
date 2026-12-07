@@ -2,7 +2,7 @@
 
 #include <humming/mma/hip/mmac.cuh>
 
-namespace humming::hip::gfx936 {
+namespace humming::hip {
 using U32x4 = unsigned __attribute__((ext_vector_type(4)));
 
 // Raw, byte-addressed, 128-bit buffer load on the HCU backend.
@@ -137,4 +137,4 @@ __global__ __launch_bounds__(64 * kSplitWaves<K>) void masked_split_k(const int8
     }
   }
 }
-} // namespace humming::hip::gfx936
+} // namespace humming::hip
