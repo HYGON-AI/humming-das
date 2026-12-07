@@ -23,6 +23,20 @@ __device__ __forceinline__ uint8_t load_e8m0_input_scale_code(
   return scale_bytes[row * row_stride + group];
 }
 
+// Read two adjacent activation E8M0 scale bytes (kg0 even, kg0 + 1) in a single aligned 16-bit load.
+// In both m-major and row-major int32-padded layouts, (2*p, 2*p + 1) sit at an even 2B-aligned offset.
+__device__ __forceinline__ uint16_t load_e8m0_input_scale_pair(
+    const uint8_t* scale_bytes, int64_t row, int rows, int kg0_even, int groups, bool m_major) {
+  if (!scale_bytes) return 0x7f7fu;
+  if (m_major) {
+    const int64_t stride = (int64_t(rows) + 3) / 4 * 4;
+    return *reinterpret_cast<const uint16_t*>(
+        scale_bytes + (int64_t(kg0_even / 4) * stride + row) * 4 + (kg0_even & 2));
+  }
+  const int64_t row_stride = (int64_t(groups) + 3) / 4 * 4;
+  return *reinterpret_cast<const uint16_t*>(scale_bytes + row * row_stride + kg0_even);
+}
+
 // Read 4 packed column E8M0 scale bytes for (nt_idx, kg, g) -> cols nt_idx*16 + g + 4*{0,1,2,3}.
 __device__ __forceinline__ uint32_t load_weight_scale_pack4(
     const uint8_t* ws_expert, int nt_idx, int kg, int kt, int g, bool packed_ws) {
@@ -48,6 +62,20 @@ __device__ __forceinline__ float decode_mxfp8_scale(uint32_t code) {
 #endif
 }
 
+static constexpr uint8_t kNeutralScaleCode =
+#if defined(__gfx938__)
+    127u;
+#else
+    119u;
+#endif
+
+static constexpr uint32_t kNeutralScalePack4 =
+#if defined(__gfx938__)
+    0x7f7f7f7fu;
+#else
+    0x77777777u;
+#endif
+
 // Write output element with explicit FP32 rounding barrier before FP16 narrowing on DTK.
 template <class Out>
 __device__ __forceinline__ void store_output_elem(Out* ptr, float val) {
@@ -55,6 +83,29 @@ __device__ __forceinline__ void store_output_elem(Out* ptr, float val) {
     asm("" : "+v"(val));
   }
   *ptr = static_cast<Out>(val);
+  return;
+}
+
+// Write 4 strided MMAC lane outputs (col0 + {0, 4, 8, 12}), using hardware V_CVT_PK_BF16_F32 on gfx938.
+template <class Out>
+__device__ __forceinline__ void store_output_quad(Out* row_ptr, int col0, float v0, float v1, float v2, float v3) {
+#if defined(__gfx938__)
+  if constexpr (std::is_same_v<Out, hip_bfloat16>) {
+    const uint32_t u01 = __builtin_bit_cast(uint32_t, __builtin_hcu_cvt_pk_bf16_f32(0, v0, 0, v1, false));
+    const uint32_t u23 = __builtin_bit_cast(uint32_t, __builtin_hcu_cvt_pk_bf16_f32(0, v2, 0, v3, false));
+    auto* row_u16 = reinterpret_cast<uint16_t*>(row_ptr);
+    row_u16[col0 + 0]  = static_cast<uint16_t>(u01);
+    row_u16[col0 + 4]  = static_cast<uint16_t>(u01 >> 16);
+    row_u16[col0 + 8]  = static_cast<uint16_t>(u23);
+    row_u16[col0 + 12] = static_cast<uint16_t>(u23 >> 16);
+    return;
+  }
+#endif
+  store_output_elem(row_ptr + col0 + 0,  v0);
+  store_output_elem(row_ptr + col0 + 4,  v1);
+  store_output_elem(row_ptr + col0 + 8,  v2);
+  store_output_elem(row_ptr + col0 + 12, v3);
+  return;
 }
 
 __device__ __forceinline__ int64_t read_layout_elem(const void* layout, int index, bool wide) {
@@ -185,11 +236,13 @@ __global__ __launch_bounds__(256) void quantize_mxfp8_group32_kernel(
       *reinterpret_cast<uint32_t*>(scale_out + int64_t(row) * row_stride + grp) = word;
     }
   }
+  return;
 }
 
 // ============================================================================
 // 2. Schedule A: Small-M / Sparse-MoE Intra-CTA 4/8-Wave Split-K MXFP8 GEMM
-//    2-stage software-pipelined VMEM prefetch + coalesced 32-bit weight scales.
+//    gfx938: Contiguous-pair 128-bit dwordx4 rolling VMEM pipeline + packed F32x2 FMA.
+//    gfx936: 2-stage software-pipelined VMEM prefetch + bitwise FP8->FP16 unpack.
 // ============================================================================
 template <class Out, int kMode, int kTileN, int kSplits = 4>
 __global__ __launch_bounds__(kSplits * 64) void mxfp8_splitk_gemm_kernel(
@@ -227,33 +280,6 @@ __global__ __launch_bounds__(kSplits * 64) void mxfp8_splitk_gemm_kernel(
 
   __shared__ F32x4 lds_partials[kSplits - 1][kTileN][64];
 
-  auto accumulate_step = [&](F32x4 (&acc)[kTileN], I32x2 a_frag, uint8_t sa_code, bool valid,
-                             const I32x2 (&b_frag)[kTileN], const uint32_t (&sb4)[kTileN], int n_tile_base) {
-    const float sa = valid ? decode_mxfp8_scale(sa_code) : 0.0f;
-#if !defined(__gfx938__)
-    const F16x4 a0 = unpack_fp8x4_f16<false>(static_cast<uint32_t>(a_frag[0]));
-    const F16x4 a1 = unpack_fp8x4_f16<false>(static_cast<uint32_t>(a_frag[1]));
-#endif
-#pragma unroll
-    for (int v = 0; v < kTileN; ++v) {
-      if (n_tile_base + v < nt) {
-        F32x4 partial{};
-#if defined(__gfx938__)
-        partial = mmac_fp8<false, false>(a_frag, b_frag[v], partial);
-#else
-        const F16x4 b0 = unpack_fp8x4_f16<false>(static_cast<uint32_t>(b_frag[v][0]));
-        const F16x4 b1 = unpack_fp8x4_f16<false>(static_cast<uint32_t>(b_frag[v][1]));
-        partial = mmac_f16<false>(a0, b0, partial);
-        partial = mmac_f16<false>(a1, b1, partial);
-#endif
-        acc[v][0] += (partial[0] * sa) * decode_mxfp8_scale(sb4[v] & 0xffu);
-        acc[v][1] += (partial[1] * sa) * decode_mxfp8_scale((sb4[v] >> 8) & 0xffu);
-        acc[v][2] += (partial[2] * sa) * decode_mxfp8_scale((sb4[v] >> 16) & 0xffu);
-        acc[v][3] += (partial[3] * sa) * decode_mxfp8_scale(sb4[v] >> 24);
-      }
-    }
-  };
-
   auto run_tile = [&](int expert, int64_t first, int live_tile, int n_tile_base) {
     int64_t out_row = first + r;
     bool valid = r < live_tile;
@@ -268,13 +294,198 @@ __global__ __launch_bounds__(kSplits * 64) void mxfp8_splitk_gemm_kernel(
       in_row = first;
     }
 
-    F32x4 acc[kTileN] = {};
     const uint8_t* a_row = input + in_row * k + g * 8;
     const I32x2* w_expert = weight_panel + int64_t(expert) * nt * kt * 64;
     const uint8_t* ws_expert = weight_scale + int64_t(expert) * n * kt;
     const int64_t as_row = (as_rows == 1) ? 0 : in_row;
 
-    // 2-stage software-pipelined VMEM prefetch: issue kg0 & kg1 loads together before MMAC.
+#if defined(__gfx938__)
+    F32x2 acc_lo[kTileN] = {};
+    F32x2 acc_hi[kTileN] = {};
+
+    auto accum_single_938 = [&](I32x2 a_frag, uint8_t sa_code,
+                                const I32x2 (&b_frag)[kTileN], const uint32_t (&sb4)[kTileN]) {
+      const float sa = valid ? decode_e8m0(sa_code) : 0.0f;
+      const F32x2 sa2 = {sa, sa};
+#pragma unroll
+      for (int v = 0; v < kTileN; ++v) {
+        if (n_tile_base + v < nt) {
+          const F32x4 partial = mmac_fp8<false, false>(a_frag, b_frag[v], F32x4{});
+          const F32x2 sb_lo = {decode_e8m0(sb4[v] & 0xffu), decode_e8m0((sb4[v] >> 8) & 0xffu)};
+          const F32x2 sb_hi = {decode_e8m0((sb4[v] >> 16) & 0xffu), decode_e8m0(sb4[v] >> 24)};
+          acc_lo[v] = (F32x2{partial[0], partial[1]} * sa2) * sb_lo + acc_lo[v];
+          acc_hi[v] = (F32x2{partial[2], partial[3]} * sa2) * sb_hi + acc_hi[v];
+        }
+      }
+    };
+
+    if (packed_ws) {
+      const int num_pairs = kt / 2;
+      const int src0 = lane >> 1;
+      const int src1 = 32 + (lane >> 1);
+      const bool odd = (lane & 1) != 0;
+      const uint32_t* ws_u32 = reinterpret_cast<const uint32_t*>(ws_expert);
+
+      auto issue_pair = [&](int pair_idx, I32x2& af0, I32x2& af1, uint16_t& sa01,
+                            U32x4 (&bu4)[kTileN], uint32_t (&ws8)[kTileN]) {
+        const int kg0 = pair_idx * 2;
+        af0 = I32x2{};
+        af1 = I32x2{};
+        int sa_lane = 0x7f7f;
+        if (valid) {
+          __builtin_memcpy(&af0, a_row + kg0 * 32, sizeof(af0));
+          __builtin_memcpy(&af1, a_row + (kg0 + 1) * 32, sizeof(af1));
+          if (lane < 16) {
+            sa_lane = int(load_e8m0_input_scale_pair(input_scale, as_row, rows, kg0, kt, m_major));
+          }
+        }
+        sa01 = static_cast<uint16_t>(__shfl(sa_lane, r, 64));
+#pragma unroll
+        for (int v = 0; v < kTileN; ++v) {
+          const int nt_idx = n_tile_base + v;
+          if (nt_idx < nt) {
+            const int64_t panel_off = (int64_t(nt_idx) * kt + kg0);
+            bu4[v] = reinterpret_cast<const U32x4*>(w_expert + panel_off * 64)[lane];
+            ws8[v] = (lane < 8) ? ws_u32[panel_off * 4 + lane] : 0x7f7f7f7fu;
+          }
+        }
+      };
+
+      auto unpack_and_accum = [&](I32x2 af0, I32x2 af1, uint16_t sa01,
+                                  const U32x4 (&bu4)[kTileN], const uint32_t (&ws8)[kTileN]) {
+        const float sa0 = valid ? decode_e8m0(sa01 & 0xffu) : 0.0f;
+        const float sa1 = valid ? decode_e8m0(sa01 >> 8) : 0.0f;
+        const F32x2 sa0_2 = {sa0, sa0};
+        const F32x2 sa1_2 = {sa1, sa1};
+#pragma unroll
+        for (int v = 0; v < kTileN; ++v) {
+          if (n_tile_base + v < nt) {
+            const int u_x = int(bu4[v][0]), u_y = int(bu4[v][1]);
+            const int u_z = int(bu4[v][2]), u_w = int(bu4[v][3]);
+            const int b0_x = __shfl(u_x, src0, 64), b0_z = __shfl(u_z, src0, 64);
+            const int b0_y = __shfl(u_y, src0, 64), b0_w = __shfl(u_w, src0, 64);
+            const int b1_x = __shfl(u_x, src1, 64), b1_z = __shfl(u_z, src1, 64);
+            const int b1_y = __shfl(u_y, src1, 64), b1_w = __shfl(u_w, src1, 64);
+            const int b0_0 = odd ? b0_z : b0_x;
+            const int b0_1 = odd ? b0_w : b0_y;
+            const int b1_0 = odd ? b1_z : b1_x;
+            const int b1_1 = odd ? b1_w : b1_y;
+
+            const uint32_t sb4_0 = __shfl(ws8[v], g, 64);
+            const uint32_t sb4_1 = __shfl(ws8[v], 4 + g, 64);
+
+            const F32x4 p0 = mmac_fp8<false, false>(af0, I32x2{b0_0, b0_1}, F32x4{});
+            const F32x2 sb0_lo = {decode_e8m0(sb4_0 & 0xffu), decode_e8m0((sb4_0 >> 8) & 0xffu)};
+            const F32x2 sb0_hi = {decode_e8m0((sb4_0 >> 16) & 0xffu), decode_e8m0(sb4_0 >> 24)};
+            acc_lo[v] = (F32x2{p0[0], p0[1]} * sa0_2) * sb0_lo + acc_lo[v];
+            acc_hi[v] = (F32x2{p0[2], p0[3]} * sa0_2) * sb0_hi + acc_hi[v];
+
+            const F32x4 p1 = mmac_fp8<false, false>(af1, I32x2{b1_0, b1_1}, F32x4{});
+            const F32x2 sb1_lo = {decode_e8m0(sb4_1 & 0xffu), decode_e8m0((sb4_1 >> 8) & 0xffu)};
+            const F32x2 sb1_hi = {decode_e8m0((sb4_1 >> 16) & 0xffu), decode_e8m0(sb4_1 >> 24)};
+            acc_lo[v] = (F32x2{p1[0], p1[1]} * sa1_2) * sb1_lo + acc_lo[v];
+            acc_hi[v] = (F32x2{p1[2], p1[3]} * sa1_2) * sb1_hi + acc_hi[v];
+          }
+        }
+      };
+
+      int p = wave;
+      if (p < num_pairs) {
+        I32x2 af0, af1;
+        uint16_t sa01;
+        U32x4 bu4[kTileN];
+        uint32_t ws8[kTileN];
+        issue_pair(p, af0, af1, sa01, bu4, ws8);
+        p += kSplits;
+        for (; p < num_pairs; p += kSplits) {
+          I32x2 naf0, naf1;
+          uint16_t nsa01;
+          U32x4 nbu4[kTileN];
+          uint32_t nws8[kTileN];
+          issue_pair(p, naf0, naf1, nsa01, nbu4, nws8);
+          sched_barrier();
+          unpack_and_accum(af0, af1, sa01, bu4, ws8);
+          af0 = naf0;
+          af1 = naf1;
+          sa01 = nsa01;
+#pragma unroll
+          for (int v = 0; v < kTileN; ++v) {
+            bu4[v] = nbu4[v];
+            ws8[v] = nws8[v];
+          }
+        }
+        unpack_and_accum(af0, af1, sa01, bu4, ws8);
+      }
+      if ((kt & 1) && wave == (num_pairs % kSplits)) {
+        const int kg_last = kt - 1;
+        I32x2 af0{};
+        uint8_t sa0 = 127u;
+        if (valid) {
+          __builtin_memcpy(&af0, a_row + kg_last * 32, sizeof(af0));
+          sa0 = load_e8m0_input_scale_code(input_scale, as_row, rows, kg_last, kt, m_major);
+        }
+        I32x2 bf0[kTileN];
+        uint32_t s0[kTileN];
+#pragma unroll
+        for (int v = 0; v < kTileN; ++v) {
+          const int nt_idx = n_tile_base + v;
+          if (nt_idx < nt) {
+            bf0[v] = w_expert[(int64_t(nt_idx) * kt + kg_last) * 64 + lane];
+            s0[v] = ws_u32[(int64_t(nt_idx) * kt + kg_last) * 4 + g];
+          }
+        }
+        accum_single_938(af0, sa0, bf0, s0);
+      }
+    } else {
+      for (int kg = wave; kg < kt; kg += kSplits) {
+        I32x2 af0{};
+        uint8_t sa0 = 127u;
+        if (valid) {
+          __builtin_memcpy(&af0, a_row + kg * 32, sizeof(af0));
+          sa0 = load_e8m0_input_scale_code(input_scale, as_row, rows, kg, kt, m_major);
+        }
+        I32x2 bf0[kTileN];
+        uint32_t s0[kTileN];
+#pragma unroll
+        for (int v = 0; v < kTileN; ++v) {
+          const int nt_idx = n_tile_base + v;
+          if (nt_idx < nt) {
+            bf0[v] = w_expert[(int64_t(nt_idx) * kt + kg) * 64 + lane];
+            s0[v] = load_weight_scale_pack4(ws_expert, nt_idx, kg, kt, g, false);
+          }
+        }
+        accum_single_938(af0, sa0, bf0, s0);
+      }
+    }
+
+    F32x4 acc[kTileN];
+#pragma unroll
+    for (int v = 0; v < kTileN; ++v) {
+      acc[v] = F32x4{acc_lo[v][0], acc_lo[v][1], acc_hi[v][0], acc_hi[v][1]};
+    }
+#else
+    F32x4 acc[kTileN] = {};
+
+    auto accumulate_step = [&](I32x2 a_frag, uint8_t sa_code,
+                               const I32x2 (&b_frag)[kTileN], const uint32_t (&sb4)[kTileN]) {
+      const float sa = valid ? decode_mxfp8_scale(sa_code) : 0.0f;
+      const F16x4 a0 = unpack_fp8x4_f16<false>(static_cast<uint32_t>(a_frag[0]));
+      const F16x4 a1 = unpack_fp8x4_f16<false>(static_cast<uint32_t>(a_frag[1]));
+#pragma unroll
+      for (int v = 0; v < kTileN; ++v) {
+        if (n_tile_base + v < nt) {
+          const F16x4 b0 = unpack_fp8x4_f16<false>(static_cast<uint32_t>(b_frag[v][0]));
+          const F16x4 b1 = unpack_fp8x4_f16<false>(static_cast<uint32_t>(b_frag[v][1]));
+          F32x4 partial = mmac_f16<false>(a0, b0, F32x4{});
+          partial = mmac_f16<false>(a1, b1, partial);
+          acc[v][0] += (partial[0] * sa) * decode_mxfp8_scale(sb4[v] & 0xffu);
+          acc[v][1] += (partial[1] * sa) * decode_mxfp8_scale((sb4[v] >> 8) & 0xffu);
+          acc[v][2] += (partial[2] * sa) * decode_mxfp8_scale((sb4[v] >> 16) & 0xffu);
+          acc[v][3] += (partial[3] * sa) * decode_mxfp8_scale(sb4[v] >> 24);
+        }
+      }
+    };
+
     int kg = wave;
     for (; kg + kSplits < kt; kg += 2 * kSplits) {
       const int kg1 = kg + kSplits;
@@ -300,8 +511,8 @@ __global__ __launch_bounds__(kSplits * 64) void mxfp8_splitk_gemm_kernel(
         }
       }
       sched_barrier();
-      accumulate_step(acc, a_frag0, sa0, valid, b_frag0, sb4_0, n_tile_base);
-      accumulate_step(acc, a_frag1, sa1, valid, b_frag1, sb4_1, n_tile_base);
+      accumulate_step(a_frag0, sa0, b_frag0, sb4_0);
+      accumulate_step(a_frag1, sa1, b_frag1, sb4_1);
     }
 
     if (kg < kt) {
@@ -321,8 +532,9 @@ __global__ __launch_bounds__(kSplits * 64) void mxfp8_splitk_gemm_kernel(
           sb4_0[v] = load_weight_scale_pack4(ws_expert, nt_idx, kg, kt, g, packed_ws);
         }
       }
-      accumulate_step(acc, a_frag0, sa0, valid, b_frag0, sb4_0, n_tile_base);
+      accumulate_step(a_frag0, sa0, b_frag0, sb4_0);
     }
+#endif
 
     if (wave > 0) {
 #pragma unroll
@@ -352,15 +564,18 @@ __global__ __launch_bounds__(kSplits * 64) void mxfp8_splitk_gemm_kernel(
           if constexpr (kSplits == 8) {
             sum += lds_partials[3][v][lane];
           }
+          const int col0 = nt_idx * 16 + g;
+          float vals[4];
 #pragma unroll
           for (int t = 0; t < 4; ++t) {
-            const int col = nt_idx * 16 + g + 4 * t;
+            const int col = col0 + 4 * t;
             float val = sum[t];
             if (input_scale_2) val *= s_in2;
             if (weight_scale_2) val *= weight_scale_2[int64_t(expert) * ws2_width + (ws2_width == 1 ? 0 : col)];
             if (bias) val += bias[int64_t(expert) * n + col];
-            store_output_elem(output + out_row * n + col, val);
+            vals[t] = val;
           }
+          store_output_quad(output + out_row * n, col0, vals[0], vals[1], vals[2], vals[3]);
         }
       }
     }
@@ -423,12 +638,13 @@ __global__ __launch_bounds__(kSplits * 64) void mxfp8_splitk_gemm_kernel(
     run_tile(expert, first + m, int(live - m), n_tile_base);
     if (m + (kMode == 3 ? 16 : int64_t(gridDim.y) * 16) < live) __syncthreads();
   }
+  return;
 }
 
 // ============================================================================
 // 3. Schedule B: 100% Zero-Spill LDS + 2x2 Wave Register-Tiled MXFP8 GEMM
-//    Tiles: (32x64, <=139 VGPRs, 6.4KB LDS) & (64x128, <=231 VGPRs, 12.9KB LDS)
-//    Full compile-time unroll keeps all accumulators strictly in VGPRs (0 B spill).
+//    Coalesced 128-bit U32x4 A & B global prefetch + pre-decoded FP32 scales in LDS
+//    + packed dual-FP32 FMA (v_pk_mul_f32 / v_pk_fma_f32) on gfx938.
 // ============================================================================
 template <
     class Out,
@@ -471,8 +687,8 @@ __global__ __launch_bounds__(256) void mxfp8_tiled_gemm_kernel(
 
   __shared__ I32x2 a_lds[kGroupsK][kBlockTilesM][64];
   __shared__ I32x2 b_lds[kGroupsK][kBlockTilesN][64];
-  __shared__ uint8_t as_lds[kGroupsK][kBlockM];
-  __shared__ uint32_t bs_lds[kGroupsK][kBlockTilesN][4];
+  __shared__ float as_lds[kGroupsK][kBlockM];
+  __shared__ F32x4 bs_lds[kGroupsK][kBlockTilesN][4];
   __shared__ int in_row_lds[kBlockM];
 
   const int tid = threadIdx.x;
@@ -529,14 +745,17 @@ __global__ __launch_bounds__(256) void mxfp8_tiled_gemm_kernel(
 
   const int64_t m_start = (kMode == 3) ? 0 : int64_t(cta_m_idx) * kBlockM;
   const int64_t m_stride = (kMode == 3) ? kBlockM : int64_t(gridDim.y) * kBlockM;
+  const int64_t as_row_stride = ((int64_t(kt) + 3) / 4) * 4;
 
-  constexpr int kTotalAFrags = kGroupsK * kBlockTilesM * 64;
-  constexpr int kTotalBFrags = kGroupsK * kBlockTilesN * 64;
+  // Coalesced 128-bit (16-byte = U32x4) chunk dimensions for A and B:
+  constexpr int kAChunksPerRow = kGroupsK * 2;
+  constexpr int kTotalAChunks = kBlockM * kAChunksPerRow;
+  constexpr int kTotalBChunks = kGroupsK * kBlockTilesN * 32;
   constexpr int kTotalAScales = kGroupsK * kBlockM;
   constexpr int kTotalBScaleWords = kGroupsK * kBlockTilesN * 4;
 
-  constexpr int kAIters = (kTotalAFrags + kThreads - 1) / kThreads;
-  constexpr int kBIters = (kTotalBFrags + kThreads - 1) / kThreads;
+  constexpr int kAIters = (kTotalAChunks + kThreads - 1) / kThreads;
+  constexpr int kBIters = (kTotalBChunks + kThreads - 1) / kThreads;
   constexpr int kASIters = (kTotalAScales + kThreads - 1) / kThreads;
   constexpr int kBSIters = (kTotalBScaleWords + kThreads - 1) / kThreads;
 
@@ -560,74 +779,124 @@ __global__ __launch_bounds__(256) void mxfp8_tiled_gemm_kernel(
     }
     __syncthreads();
 
-    I32x2 pre_a[kAIters];
-    I32x2 pre_b[kBIters];
+    const bool fast_interior =
+        (kMode != 3) && (live_in_cta == kBlockM) && (n_tile_cta + kBlockTilesN <= nt) &&
+        (kt % kGroupsK == 0) && packed_ws && input_scale && !m_major && (as_rows != 1);
+
+    U32x4 pre_a[kAIters];
+    U32x4 pre_b[kBIters];
     uint8_t pre_as[kASIters];
     uint32_t pre_bs[kBSIters];
 
     auto prefetch_global = [&](int kg_base) {
+      if (fast_interior) {
+        const int row0 = int(first + m_base);
 #pragma unroll
-      for (int it = 0; it < kAIters; ++it) {
-        const int idx = tid + it * kThreads;
-        I32x2 val{};
-        if (idx < kTotalAFrags) {
-          const int a_lane = idx & 63;
-          const int tmp = idx >> 6;
-          const int mt = tmp % kBlockTilesM;
-          const int kg = kg_base + (tmp / kBlockTilesM);
-          const int in_r = in_row_lds[mt * 16 + (a_lane & 15)];
-          if (in_r >= 0 && kg < kt) {
-            __builtin_memcpy(&val, input + int64_t(in_r) * k + kg * 32 + (a_lane >> 4) * 8, sizeof(val));
+        for (int it = 0; it < kAIters; ++it) {
+          const int idx = tid + it * kThreads;
+          U32x4 val{};
+          if (kAIters * kThreads == kTotalAChunks || idx < kTotalAChunks) {
+            const int m_local = idx / kAChunksPerRow;
+            const int c_in_row = idx % kAChunksPerRow;
+            __builtin_memcpy(&val, input + int64_t(row0 + m_local) * k + kg_base * 32 + c_in_row * 16, sizeof(val));
           }
+          pre_a[it] = val;
         }
-        pre_a[it] = val;
-      }
-
 #pragma unroll
-      for (int it = 0; it < kBIters; ++it) {
-        const int idx = tid + it * kThreads;
-        I32x2 val{};
-        if (idx < kTotalBFrags) {
-          const int b_lane = idx & 63;
-          const int tmp = idx >> 6;
-          const int nt_global = n_tile_cta + (tmp % kBlockTilesN);
-          const int kg = kg_base + (tmp / kBlockTilesN);
-          if (nt_global < nt && kg < kt) {
-            val = w_expert[(int64_t(nt_global) * kt + kg) * 64 + b_lane];
+        for (int it = 0; it < kBIters; ++it) {
+          const int idx = tid + it * kThreads;
+          U32x4 val{};
+          if (kBIters * kThreads == kTotalBChunks || idx < kTotalBChunks) {
+            const int pair_lane = idx & 31;
+            const int tmp = idx >> 5;
+            const int kg_sub = tmp % kGroupsK;
+            const int nt_global = n_tile_cta + (tmp / kGroupsK);
+            val = reinterpret_cast<const U32x4*>(w_expert)[(int64_t(nt_global) * kt + kg_base + kg_sub) * 32 + pair_lane];
           }
+          pre_b[it] = val;
         }
-        pre_b[it] = val;
-      }
-
 #pragma unroll
-      for (int it = 0; it < kASIters; ++it) {
-        const int idx = tid + it * kThreads;
-        uint8_t code = 119u;
-        if (idx < kTotalAScales) {
-          const int in_r = in_row_lds[idx % kBlockM];
-          const int kg = kg_base + (idx / kBlockM);
-          if (in_r >= 0 && kg < kt) {
-            const int64_t as_r = (as_rows == 1) ? 0 : in_r;
-            code = load_e8m0_input_scale_code(input_scale, as_r, rows, kg, kt, m_major);
+        for (int it = 0; it < kASIters; ++it) {
+          const int idx = tid + it * kThreads;
+          uint8_t code = kNeutralScaleCode;
+          if (kASIters * kThreads == kTotalAScales || idx < kTotalAScales) {
+            code = input_scale[int64_t(row0 + idx / kGroupsK) * as_row_stride + kg_base + (idx % kGroupsK)];
           }
+          pre_as[it] = code;
         }
-        pre_as[it] = code;
-      }
-
 #pragma unroll
-      for (int it = 0; it < kBSIters; ++it) {
-        const int idx = tid + it * kThreads;
-        uint32_t packed = 0x77777777u;
-        if (idx < kTotalBScaleWords) {
-          const int g_sub = idx & 3;
-          const int tmp = idx >> 2;
-          const int nt_global = n_tile_cta + (tmp % kBlockTilesN);
-          const int kg = kg_base + (tmp / kBlockTilesN);
-          if (nt_global < nt && kg < kt) {
-            packed = load_weight_scale_pack4(ws_expert, nt_global, kg, kt, g_sub, packed_ws);
+        for (int it = 0; it < kBSIters; ++it) {
+          const int idx = tid + it * kThreads;
+          uint32_t packed = kNeutralScalePack4;
+          if (idx < kTotalBScaleWords) {
+            const int g_sub = idx & 3;
+            const int tmp = idx >> 2;
+            packed = reinterpret_cast<const uint32_t*>(ws_expert)[
+                (int64_t(n_tile_cta + tmp / kGroupsK) * kt + kg_base + (tmp % kGroupsK)) * 4 + g_sub];
           }
+          pre_bs[it] = packed;
         }
-        pre_bs[it] = packed;
+      } else {
+#pragma unroll
+        for (int it = 0; it < kAIters; ++it) {
+          const int idx = tid + it * kThreads;
+          U32x4 val{};
+          if (idx < kTotalAChunks) {
+            const int m_local = idx / kAChunksPerRow;
+            const int c_in_row = idx % kAChunksPerRow;
+            const int in_r = in_row_lds[m_local];
+            const int kg = kg_base + (c_in_row >> 1);
+            if (in_r >= 0 && kg < kt) {
+              __builtin_memcpy(&val, input + int64_t(in_r) * k + kg_base * 32 + c_in_row * 16, sizeof(val));
+            }
+          }
+          pre_a[it] = val;
+        }
+#pragma unroll
+        for (int it = 0; it < kBIters; ++it) {
+          const int idx = tid + it * kThreads;
+          U32x4 val{};
+          if (idx < kTotalBChunks) {
+            const int pair_lane = idx & 31;
+            const int tmp = idx >> 5;
+            const int kg_sub = tmp % kGroupsK;
+            const int nt_global = n_tile_cta + (tmp / kGroupsK);
+            const int kg = kg_base + kg_sub;
+            if (nt_global < nt && kg < kt) {
+              val = reinterpret_cast<const U32x4*>(w_expert)[(int64_t(nt_global) * kt + kg) * 32 + pair_lane];
+            }
+          }
+          pre_b[it] = val;
+        }
+#pragma unroll
+        for (int it = 0; it < kASIters; ++it) {
+          const int idx = tid + it * kThreads;
+          uint8_t code = kNeutralScaleCode;
+          if (idx < kTotalAScales) {
+            const int in_r = in_row_lds[idx / kGroupsK];
+            const int kg = kg_base + (idx % kGroupsK);
+            if (in_r >= 0 && kg < kt) {
+              const int64_t as_r = (as_rows == 1) ? 0 : in_r;
+              code = load_e8m0_input_scale_code(input_scale, as_r, rows, kg, kt, m_major);
+            }
+          }
+          pre_as[it] = code;
+        }
+#pragma unroll
+        for (int it = 0; it < kBSIters; ++it) {
+          const int idx = tid + it * kThreads;
+          uint32_t packed = kNeutralScalePack4;
+          if (idx < kTotalBScaleWords) {
+            const int g_sub = idx & 3;
+            const int tmp = idx >> 2;
+            const int nt_global = n_tile_cta + (tmp / kGroupsK);
+            const int kg = kg_base + (tmp % kGroupsK);
+            if (nt_global < nt && kg < kt) {
+              packed = load_weight_scale_pack4(ws_expert, nt_global, kg, kt, g_sub, packed_ws);
+            }
+          }
+          pre_bs[it] = packed;
+        }
       }
     };
 
@@ -635,37 +904,58 @@ __global__ __launch_bounds__(256) void mxfp8_tiled_gemm_kernel(
 #pragma unroll
       for (int it = 0; it < kAIters; ++it) {
         const int idx = tid + it * kThreads;
-        if (idx < kTotalAFrags) {
-          const int tmp = idx >> 6;
-          a_lds[tmp / kBlockTilesM][tmp % kBlockTilesM][idx & 63] = pre_a[it];
+        if (kAIters * kThreads == kTotalAChunks || idx < kTotalAChunks) {
+          const int m_local = idx / kAChunksPerRow;
+          const int c_in_row = idx % kAChunksPerRow;
+          const int kg_sub = c_in_row >> 1;
+          const int h = c_in_row & 1;
+          const int mt = m_local >> 4;
+          const int r_loc = m_local & 15;
+          a_lds[kg_sub][mt][(2 * h + 0) * 16 + r_loc] = I32x2{int(pre_a[it][0]), int(pre_a[it][1])};
+          a_lds[kg_sub][mt][(2 * h + 1) * 16 + r_loc] = I32x2{int(pre_a[it][2]), int(pre_a[it][3])};
         }
       }
 #pragma unroll
       for (int it = 0; it < kBIters; ++it) {
         const int idx = tid + it * kThreads;
-        if (idx < kTotalBFrags) {
-          const int tmp = idx >> 6;
-          b_lds[tmp / kBlockTilesN][tmp % kBlockTilesN][idx & 63] = pre_b[it];
+        if (kBIters * kThreads == kTotalBChunks || idx < kTotalBChunks) {
+          const int pair_lane = idx & 31;
+          const int tmp = idx >> 5;
+          const int kg_sub = tmp % kGroupsK;
+          const int nt_local = tmp / kGroupsK;
+          b_lds[kg_sub][nt_local][2 * pair_lane + 0] = I32x2{int(pre_b[it][0]), int(pre_b[it][1])};
+          b_lds[kg_sub][nt_local][2 * pair_lane + 1] = I32x2{int(pre_b[it][2]), int(pre_b[it][3])};
         }
       }
 #pragma unroll
       for (int it = 0; it < kASIters; ++it) {
         const int idx = tid + it * kThreads;
-        if (idx < kTotalAScales) {
-          as_lds[idx / kBlockM][idx % kBlockM] = pre_as[it];
+        if (kASIters * kThreads == kTotalAScales || idx < kTotalAScales) {
+          as_lds[idx % kGroupsK][idx / kGroupsK] = decode_mxfp8_scale(pre_as[it]);
         }
       }
 #pragma unroll
       for (int it = 0; it < kBSIters; ++it) {
         const int idx = tid + it * kThreads;
         if (idx < kTotalBScaleWords) {
+          const int g_sub = idx & 3;
           const int tmp = idx >> 2;
-          bs_lds[tmp / kBlockTilesN][tmp % kBlockTilesN][idx & 3] = pre_bs[it];
+          const uint32_t w = pre_bs[it];
+          bs_lds[tmp % kGroupsK][tmp / kGroupsK][g_sub] = F32x4{
+              decode_mxfp8_scale(w & 0xffu),
+              decode_mxfp8_scale((w >> 8) & 0xffu),
+              decode_mxfp8_scale((w >> 16) & 0xffu),
+              decode_mxfp8_scale(w >> 24)};
         }
       }
     };
 
+#if defined(__gfx938__)
+    F32x2 acc_lo[kTilesM][kTilesN] = {};
+    F32x2 acc_hi[kTilesM][kTilesN] = {};
+#else
     F32x4 sum[kTilesM][kTilesN] = {};
+#endif
     const int num_stages = (kt + kGroupsK - 1) / kGroupsK;
 
     prefetch_global(0);
@@ -680,43 +970,41 @@ __global__ __launch_bounds__(256) void mxfp8_tiled_gemm_kernel(
 
 #pragma unroll
       for (int kg_sub = 0; kg_sub < kGroupsK; ++kg_sub) {
-        if (st * kGroupsK + kg_sub < kt) {
-          float sa_arr[kTilesM];
-#pragma unroll
-          for (int mi = 0; mi < kTilesM; ++mi) {
-            const int mt = wave_m * kTilesM + mi;
-            sa_arr[mi] = decode_mxfp8_scale(as_lds[kg_sub][mt * 16 + r]);
-          }
-
+        if (kt % kGroupsK == 0 || st * kGroupsK + kg_sub < kt) {
 #if defined(__gfx938__)
+          F32x2 sa2[kTilesM];
           I32x2 a_reg[kTilesM];
 #pragma unroll
           for (int mi = 0; mi < kTilesM; ++mi) {
-            a_reg[mi] = a_lds[kg_sub][wave_m * kTilesM + mi][lane];
+            const int mt = wave_m * kTilesM + mi;
+            const float sa = as_lds[kg_sub][mt * 16 + r];
+            sa2[mi] = F32x2{sa, sa};
+            a_reg[mi] = a_lds[kg_sub][mt][lane];
           }
 #pragma unroll
           for (int ni = 0; ni < kTilesN; ++ni) {
             const int nt_local = wave_n * kTilesN + ni;
             const I32x2 b_reg = b_lds[kg_sub][nt_local][lane];
-            const uint32_t sb4 = bs_lds[kg_sub][nt_local][g];
-            const float sb0 = decode_mxfp8_scale(sb4 & 0xffu);
-            const float sb1 = decode_mxfp8_scale((sb4 >> 8) & 0xffu);
-            const float sb2 = decode_mxfp8_scale((sb4 >> 16) & 0xffu);
-            const float sb3 = decode_mxfp8_scale(sb4 >> 24);
+            const F32x4 sb = bs_lds[kg_sub][nt_local][g];
+            const F32x2 sb_lo = {sb[0], sb[1]};
+            const F32x2 sb_hi = {sb[2], sb[3]};
 #pragma unroll
             for (int mi = 0; mi < kTilesM; ++mi) {
-              F32x4 partial = mmac_fp8<false, false>(a_reg[mi], b_reg, F32x4{});
-              sum[mi][ni][0] += (partial[0] * sa_arr[mi]) * sb0;
-              sum[mi][ni][1] += (partial[1] * sa_arr[mi]) * sb1;
-              sum[mi][ni][2] += (partial[2] * sa_arr[mi]) * sb2;
-              sum[mi][ni][3] += (partial[3] * sa_arr[mi]) * sb3;
+              const F32x4 partial = mmac_fp8<false, false>(a_reg[mi], b_reg, F32x4{});
+              const F32x2 p_lo = F32x2{partial[0], partial[1]} * sa2[mi];
+              const F32x2 p_hi = F32x2{partial[2], partial[3]} * sa2[mi];
+              acc_lo[mi][ni] = p_lo * sb_lo + acc_lo[mi][ni];
+              acc_hi[mi][ni] = p_hi * sb_hi + acc_hi[mi][ni];
             }
           }
 #else
+          float sa_arr[kTilesM];
           F16x4 a0[kTilesM], a1[kTilesM];
 #pragma unroll
           for (int mi = 0; mi < kTilesM; ++mi) {
-            const I32x2 raw = a_lds[kg_sub][wave_m * kTilesM + mi][lane];
+            const int mt = wave_m * kTilesM + mi;
+            sa_arr[mi] = as_lds[kg_sub][mt * 16 + r];
+            const I32x2 raw = a_lds[kg_sub][mt][lane];
             a0[mi] = unpack_fp8x4_f16<false>(static_cast<uint32_t>(raw[0]));
             a1[mi] = unpack_fp8x4_f16<false>(static_cast<uint32_t>(raw[1]));
           }
@@ -726,19 +1014,15 @@ __global__ __launch_bounds__(256) void mxfp8_tiled_gemm_kernel(
             const I32x2 raw_b = b_lds[kg_sub][nt_local][lane];
             const F16x4 b0 = unpack_fp8x4_f16<false>(static_cast<uint32_t>(raw_b[0]));
             const F16x4 b1 = unpack_fp8x4_f16<false>(static_cast<uint32_t>(raw_b[1]));
-            const uint32_t sb4 = bs_lds[kg_sub][nt_local][g];
-            const float sb0 = decode_mxfp8_scale(sb4 & 0xffu);
-            const float sb1 = decode_mxfp8_scale((sb4 >> 8) & 0xffu);
-            const float sb2 = decode_mxfp8_scale((sb4 >> 16) & 0xffu);
-            const float sb3 = decode_mxfp8_scale(sb4 >> 24);
+            const F32x4 sb = bs_lds[kg_sub][nt_local][g];
 #pragma unroll
             for (int mi = 0; mi < kTilesM; ++mi) {
               F32x4 partial = mmac_f16<false>(a0[mi], b0, F32x4{});
               partial = mmac_f16<false>(a1[mi], b1, partial);
-              sum[mi][ni][0] += (partial[0] * sa_arr[mi]) * sb0;
-              sum[mi][ni][1] += (partial[1] * sa_arr[mi]) * sb1;
-              sum[mi][ni][2] += (partial[2] * sa_arr[mi]) * sb2;
-              sum[mi][ni][3] += (partial[3] * sa_arr[mi]) * sb3;
+              sum[mi][ni][0] += (partial[0] * sa_arr[mi]) * sb[0];
+              sum[mi][ni][1] += (partial[1] * sa_arr[mi]) * sb[1];
+              sum[mi][ni][2] += (partial[2] * sa_arr[mi]) * sb[2];
+              sum[mi][ni][3] += (partial[3] * sa_arr[mi]) * sb[3];
             }
           }
 #endif
@@ -771,15 +1055,24 @@ __global__ __launch_bounds__(256) void mxfp8_tiled_gemm_kernel(
           for (int ni = 0; ni < kTilesN; ++ni) {
             const int nt_global = n_tile_cta + wave_n * kTilesN + ni;
             if (nt_global < nt) {
+              const int col0 = nt_global * 16 + g;
+#if defined(__gfx938__)
+              float vals[4] = {
+                  acc_lo[mi][ni][0], acc_lo[mi][ni][1],
+                  acc_hi[mi][ni][0], acc_hi[mi][ni][1]};
+#else
+              float vals[4] = {
+                  sum[mi][ni][0], sum[mi][ni][1],
+                  sum[mi][ni][2], sum[mi][ni][3]};
+#endif
 #pragma unroll
               for (int t = 0; t < 4; ++t) {
-                const int col = nt_global * 16 + g + 4 * t;
-                float val = sum[mi][ni][t];
-                if (input_scale_2) val *= s_in2;
-                if (weight_scale_2) val *= weight_scale_2[int64_t(expert) * ws2_width + (ws2_width == 1 ? 0 : col)];
-                if (bias) val += bias[int64_t(expert) * n + col];
-                store_output_elem(output + out_row * n + col, val);
+                const int col = col0 + 4 * t;
+                if (input_scale_2) vals[t] *= s_in2;
+                if (weight_scale_2) vals[t] *= weight_scale_2[int64_t(expert) * ws2_width + (ws2_width == 1 ? 0 : col)];
+                if (bias) vals[t] += bias[int64_t(expert) * n + col];
               }
+              store_output_quad(output + out_row * n, col0, vals[0], vals[1], vals[2], vals[3]);
             }
           }
         }
@@ -787,6 +1080,7 @@ __global__ __launch_bounds__(256) void mxfp8_tiled_gemm_kernel(
     }
     if (m_base + m_stride < live) __syncthreads();
   }
+  return;
 }
 
 // ============================================================================
@@ -852,10 +1146,12 @@ int dispatch_mxfp8_mode(
         launch_splitk(std::integral_constant<int, 1>{}, S4{});
       }
     } else {
-      if (m_tiles16 == 1 && kt >= 16 && nt <= 4 * cus) {
+      if (m_tiles16 == 1 && eff_m <= 8 && kt >= 16 && nt <= 4 * cus) {
         launch_splitk(std::integral_constant<int, 1>{}, S8{});
       } else if ((nt % 2 == 0) && m_tiles16 * (nt / 2) >= 2 * cus) {
         launch_splitk(std::integral_constant<int, 2>{}, S4{});
+      } else if (m_tiles16 == 1 && kt >= 16 && nt <= 4 * cus) {
+        launch_splitk(std::integral_constant<int, 1>{}, S8{});
       } else {
         launch_splitk(std::integral_constant<int, 1>{}, S4{});
       }
@@ -893,10 +1189,14 @@ int dispatch_mxfp8_mode(
   const int per_expert_m = (kMode == 0) ? eff_m : max(1, eff_m / max(1, experts));
   const int mult_z = (kMode == 0) ? 1 : max(1, experts);
   const int ctas_64x128 = ((nt + 7) / 8) * ((per_expert_m + 63) / 64) * mult_z;
+  const int ctas_64x64  = ((nt + 3) / 4) * ((per_expert_m + 63) / 64) * mult_z;
 
   if (per_expert_m >= 64 && ctas_64x128 >= 2 * cus) {
     if (even_kt) launch_tiled(T2{}, T4{}, T2{});
     else launch_tiled(T2{}, T4{}, T1{});
+  } else if (per_expert_m >= 64 && ctas_64x64 >= 2 * cus) {
+    if (even_kt) launch_tiled(T2{}, T2{}, T2{});
+    else launch_tiled(T2{}, T2{}, T1{});
   } else {
     if (even_kt) launch_tiled(T1{}, T2{}, T2{});
     else launch_tiled(T1{}, T2{}, T1{});
@@ -1008,6 +1308,6 @@ extern "C" int humming_mxfp8_gemm(
 }
 
 extern "C" int humming_static_smem(int* bytes) {
-  if (bytes) *bytes = 12928;
+  if (bytes) *bytes = 14080;
   return 0;
 }

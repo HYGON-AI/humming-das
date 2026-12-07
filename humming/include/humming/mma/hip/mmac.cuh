@@ -9,15 +9,20 @@
 namespace humming::hip {
 using F16x4 = _Float16 __attribute__((ext_vector_type(4)));
 using B16x4 = short __attribute__((ext_vector_type(4)));
+using F32x2 = float __attribute__((ext_vector_type(2)));
 using F32x4 = float __attribute__((ext_vector_type(4)));
 using I32x2 = int __attribute__((ext_vector_type(2)));
 using I32x4 = int __attribute__((ext_vector_type(4)));
 using U32x4 = unsigned __attribute__((ext_vector_type(4)));
+#if defined(__gfx938__)
+using BF16x2 = __bf16 __attribute__((ext_vector_type(2)));
+#endif
 
 __device__ __forceinline__ void sched_barrier() {
 #if defined(__HIP_DEVICE_COMPILE__)
   __builtin_amdgcn_sched_barrier(0);
 #endif
+  return;
 }
 
 __device__ __forceinline__ I32x4 mmac_i8(I32x2 a, I32x2 b, I32x4 c) {
@@ -110,8 +115,13 @@ __device__ __forceinline__ F16x4 unpack_fp8x4_f16(uint32_t raw) {
 
 // OCP E8M0 represents 2^(code - 127), with code == 0 -> subnormal FP32 2^-127 and code == 255 -> NaN.
 __device__ __forceinline__ float decode_e8m0(uint32_t code) {
+#if defined(__gfx938__) && defined(__HIP_DEVICE_COMPILE__)
+  float val = __builtin_amdgcn_ldexpf(1.0f, static_cast<int>(code) - 127);
+  return code == 255u ? __builtin_nanf("") : val;
+#else
   uint32_t bits = code == 0u ? 0x00400000u : (code == 255u ? 0x7fc00000u : (code << 23));
   return __builtin_bit_cast(float, bits);
+#endif
 }
 
 // Decode E8M0 multiplied by 2^8 (256.0f), absorbing the 2^-8 E4M3->FP16 unpack exponent shift.
