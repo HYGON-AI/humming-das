@@ -1,0 +1,99 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Security prerequisite for public repos with self-hosted runners:
+# Settings -> Actions -> General -> Fork pull request workflows from outside collaborators:
+# select "Require approval for all external contributors".
+name: Humming CI
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    name: Detect code changes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      code_changed: ${{ steps.filter.outputs.code_changed }}
+    steps:
+      - name: Checkout CI scripts
+        if: ${{ github.event_name == 'pull_request' }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Classify changed files
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" != pull_request ]]; then
+            echo "code_changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          code_changed=$(
+            gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" --jq '.[].filename' \
+              | python3 .github/scripts/detect-changes.py
+          )
+          if [[ "$code_changed" == false ]]; then
+            echo "::notice::Docs-only PR detected; skipping build jobs."
+          fi
+          echo "code_changed=$code_changed" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: ${{ matrix.name }}
+    needs: changes
+    if: ${{ needs.changes.outputs.code_changed == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: DTK 26.04 / py3.10 / torch 2.11.0
+            dtk_version: '26.04'
+            dtk_ver: '2604'
+            py_version: '3.10'
+            numpy_version: '1.25.2'
+            torch_version: '2.11.0'
+    uses: ./.github/workflows/_build-test-wheel.yml
+    with:
+      dtk_version: ${{ matrix.dtk_version }}
+      dtk_ver: ${{ matrix.dtk_ver }}
+      py_version: ${{ matrix.py_version }}
+      numpy_version: ${{ matrix.numpy_version }}
+      torch_version: ${{ matrix.torch_version }}
+
+  ci-result:
+    name: ci-result
+    if: ${{ !cancelled() }}
+    needs: [changes, build]
+    runs-on: hygon-cpu
+    env:
+      CODE_CHANGED: ${{ needs.changes.outputs.code_changed }}
+      BUILD_RESULT: ${{ needs.build.result }}
+    steps:
+      - name: Summarize and require completed CI jobs
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$CODE_CHANGED" != true ]]; then
+            echo "Docs-only change detected — build skipped." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "Build matrix result: \`${BUILD_RESULT}\`" >> "$GITHUB_STEP_SUMMARY"
+          test "$BUILD_RESULT" = success
