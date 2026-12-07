@@ -38,19 +38,33 @@ def compile_library(unit: str, arch: str) -> Path:
     return _compile(unit, source.read_bytes(), arch)
 
 
+def _select_compiler(unit: str, arch: str) -> tuple[str, tuple[str, ...]]:
+    if arch == "gfx936" and unit in ("w4a8_n32", "w4a8"):
+        aicc = shutil.which("aicc")
+        if aicc is not None:
+            return aicc, ("-mllvm", "-support-768-vgprs=true")
+    compiler = shutil.which("hipcc")
+    if compiler is None:
+        raise RuntimeError("hipcc is required to build Humming for HCU")
+    return compiler, ()
+
+
 def _compile(unit: str, source: bytes, arch: str) -> Path:
     if arch not in TARGETS:
         raise ValueError(f"unknown HIP target {arch}")
+    extra_flags: tuple[str, ...] = ()
+    if arch == "gfx936" and unit in ("w4a8_n32", "w4a8") and shutil.which("aicc") is not None:
+        extra_flags = ("-mllvm", "-support-768-vgprs=true")
+    flags = (*COMPILER_FLAGS, *extra_flags)
     signature = hashlib.sha256(source)
     signature.update(_header_signature())
-    signature.update(repr(COMPILER_FLAGS).encode())
+    signature.update(repr(flags).encode())
     artifact = Path(arch) / signature.hexdigest() / f"{unit}.so"
     bundled = Path(os.environ.get("HUMMING_HIP_KERNEL_DIR", PACKAGE / "_native")) / artifact
     if bundled.is_file():
         return bundled
-    compiler = shutil.which("hipcc")
-    if compiler is None:
-        raise RuntimeError("hipcc is required to build Humming for HCU")
+    compiler, extra_flags = _select_compiler(unit, arch)
+    flags = (*COMPILER_FLAGS, *extra_flags)
     toolchain = hashlib.sha256(subprocess.check_output([compiler, "--version"])).hexdigest()
     directory = Path(get_humming_cache_dir()) / "hip" / toolchain / artifact.parent
     directory.mkdir(parents=True, exist_ok=True)
@@ -64,7 +78,7 @@ def _compile(unit: str, source: bytes, arch: str) -> Path:
                 subprocess.run(
                     [
                         compiler,
-                        *COMPILER_FLAGS,
+                        *flags,
                         f"--offload-arch={arch}",
                         "-I",
                         str(PACKAGE / "include"),

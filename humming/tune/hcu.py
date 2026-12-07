@@ -16,6 +16,10 @@ class HCUHeuristics(DeviceHeuristics):
     def supports_masked_w4a8_split_k(cls, experts: int, n: int, k: int) -> bool:
         return 1 <= experts <= 64 and (n, k) in cls.masked_w4a8_shapes
 
+    @classmethod
+    def supports_w4a8_n32(cls, experts: int, n: int, k: int) -> bool:
+        return experts >= 1 and n > 0 and n % 512 == 0 and k > 0 and k % 256 == 0
+
     @staticmethod
     def use_integer_mmac(layer_config):
         a, b = layer_config.a_dtype, layer_config.b_dtype

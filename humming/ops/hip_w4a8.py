@@ -97,9 +97,9 @@ def pack_mmac_w4a8(weight: torch.Tensor) -> torch.Tensor:
 
 def _pack_layer_w4a8(weight: torch.Tensor) -> torch.Tensor:
     arch = device_arch(weight.device)
-    if arch == "gfx936" and weight.ndim == 3:
+    if weight.ndim == 3:
         e, n, words = weight.shape
-        if hcu_heuristics_map[arch].supports_masked_w4a8_split_k(e, n, words * 8):
+        if hcu_heuristics_map[arch].supports_w4a8_n32(e, n, words * 8):
             # Shape tags the physical layout, so persisted legacy MMAC weights
             # retain their meaning and all routes can consume this single buffer.
             result = weight.new_empty((e, words // 32, n // 512, 4, 16, 64, 4))
@@ -261,13 +261,12 @@ def hip_w4a8_gemm(
         if blocks > 65535 or experts > 65535:
             raise ValueError("W4A8 grid exceeds HIP grid dimensions")
         if capacity and blocks:
-            alignment = 16 if weight_format == "mmac_n32" else 8
-            if inputs.data_ptr() % alignment:
+            if inputs.data_ptr() % 16:
                 inputs = inputs.clone()
             if weight.data_ptr() % 16:
                 weight = weight.clone()
             if weight_format == "mmac_n32":
-                if arch != "gfx936" or not grouped or not hcu_heuristics_map[arch].supports_masked_w4a8_split_k(experts, n, k):
+                if not grouped or not hcu_heuristics_map[arch].supports_w4a8_n32(experts, n, k):
                     raise ValueError("unsupported shape or architecture for HCU N32/K64")
                 if contiguous:
                     blocks = max(1, min(1024, triton.cdiv(rows, 16 * experts)))

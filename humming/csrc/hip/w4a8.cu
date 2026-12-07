@@ -98,9 +98,277 @@ hipError_t launch_masked_split_k(const int8_t *a, const U32x4 *b, const float *s
   return hipGetLastError();
 }
 
+
+__device__ __forceinline__ U32x4 w4a8_rsrc_a(const void* ptr, int stride, uint32_t size_bytes) {
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+  uint32_t hi = uint32_t(addr >> 32);
+  if (((stride ^ (stride - 1)) == 0) || ((stride & 128) == 0)) {
+    hi |= (1u << 30) | ((uint32_t(stride) & 0x3fffu) << 16);
+  }
+  return {
+      uint32_t(__builtin_amdgcn_readfirstlane(uint32_t(addr))),
+      uint32_t(__builtin_amdgcn_readfirstlane(hi)),
+      size_bytes,
+      0x00020000u};
+}
+
+template <typename Out>
+__device__ __forceinline__ Out w4a8_cvt_out(float v) {
+  if constexpr (std::is_same_v<Out, hip_bfloat16>) {
+    uint32_t u = __builtin_bit_cast(uint32_t, v);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    uint16_t b16 = uint16_t(u >> 16);
+    return __builtin_bit_cast(hip_bfloat16, b16);
+  } else {
+    return __float2half(v);
+  }
+}
+
+template <typename Count, bool MASKED>
+__device__ __forceinline__ void w4a8_lookup_tile(
+    const Count* __restrict__ layout,
+    int rows_or_cap,
+    int experts,
+    int n_blocks,
+    int cta_id,
+    int& expert,
+    int& m_start,
+    int& m_valid,
+    int& bx) {
+  const int lane = threadIdx.x & 63;
+  int cum_prev = 0;
+  int found_e = -1, found_start = 0, found_valid = 0, found_bx = 0;
+  for (int e_base = 0; e_base < experts; e_base += 64) {
+    const int e = e_base + lane;
+    int e_start = 0, live = 0, tiles = 0;
+    if (e < experts) {
+      if constexpr (MASKED) {
+        int64_t lv = max(int64_t{0}, min(int64_t(rows_or_cap), static_cast<int64_t>(layout[e])));
+        live = int(lv);
+        e_start = e * rows_or_cap;
+        tiles = (live + 127) >> 7;
+      } else {
+        int64_t s64 = max(int64_t{0}, min(int64_t(rows_or_cap), static_cast<int64_t>(layout[e])));
+        int64_t e64 = max(s64, min(int64_t(rows_or_cap), static_cast<int64_t>(layout[e + 1])));
+        e_start = int(s64);
+        live = int(e64 - s64);
+        tiles = (live + 127) >> 7;
+      }
+    }
+    const int ctas_e = tiles * n_blocks;
+    int prefix = ctas_e;
+#pragma unroll
+    for (int sh = 1; sh < 64; sh <<= 1) {
+      int up = __shfl_up(prefix, sh, 64);
+      if (lane >= sh) prefix += up;
+    }
+    const int e_cta_end = cum_prev + prefix;
+    const int e_cta_start = e_cta_end - ctas_e;
+    const bool hit = (e < experts) && (ctas_e > 0) && (cta_id >= e_cta_start) && (cta_id < e_cta_end);
+    const uint64_t mask = __ballot(hit);
+    if (mask != 0ULL) {
+      const int src_lane = __ffsll(static_cast<unsigned long long>(mask)) - 1;
+      const int hit_e = __shfl(e, src_lane, 64);
+      const int hit_start = __shfl(e_start, src_lane, 64);
+      const int hit_live = __shfl(live, src_lane, 64);
+      const int hit_local = cta_id - __shfl(e_cta_start, src_lane, 64);
+      const int hit_m_tile = hit_local / n_blocks;
+      const int hit_bx = hit_local - hit_m_tile * n_blocks;
+      found_e = hit_e;
+      found_start = hit_start + hit_m_tile * 128;
+      found_valid = min(128, hit_live - hit_m_tile * 128);
+      found_bx = hit_bx;
+      break;
+    }
+    cum_prev += __shfl(prefix, 63, 64);
+    if (cta_id < cum_prev) break;
+  }
+  expert = __builtin_amdgcn_readfirstlane(found_e);
+  m_start = __builtin_amdgcn_readfirstlane(found_start);
+  m_valid = __builtin_amdgcn_readfirstlane(found_valid);
+  bx = __builtin_amdgcn_readfirstlane(found_bx);
+}
+
+template <typename Out, int M_TILES>
+__device__ __forceinline__ void compute_bm128_k32(
+    const int8_t* __restrict__ a_ptr,
+    const U32x4* __restrict__ b_ptr,
+    const float* __restrict__ sa_ptr,
+    const float* __restrict__ sb_ptr,
+    Out* __restrict__ c_ptr,
+    int expert,
+    int m_start,
+    int m_valid,
+    int bx,
+    int n,
+    int k,
+    uint8_t* smem) {
+  const int tid = threadIdx.x;
+  const int lane = tid & 63;
+  const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
+  const int row = lane & 15;
+  const int cg = lane >> 4;
+  const uint32_t lds_base = uint32_t(reinterpret_cast<uintptr_t>(smem));
+
+  const int tile_count = n >> 6;
+  const int tile_n = bx * 4 + wave;
+  const bool wave_active = tile_n < tile_count;
+  const int stages = k >> 5;
+
+  U32x4 ar = w4a8_rsrc_a(a_ptr + int64_t(m_start) * k, k, uint32_t(m_valid) * uint32_t(k));
+  const int r0 = tid >> 1;
+  const int cr0 = r0 < m_valid ? r0 : (m_valid - 1);
+  const uint32_t av0 = uint32_t(cr0) * uint32_t(k) + uint32_t(((tid & 1) ^ ((r0 >> 1) & 1)) * 16);
+
+  const U32x4* bp = wave_active
+      ? (b_ptr + (int64_t(expert) * tile_count + tile_n) * stages * 64 + lane)
+      : b_ptr;
+
+  I32x4 acc[M_TILES][4];
+#pragma unroll
+  for (int mi = 0; mi < M_TILES; ++mi) {
+#pragma unroll
+    for (int t = 0; t < 4; ++t) acc[mi][t] = I32x4{0, 0, 0, 0};
+  }
+
+  U32x4 b_buf[2];
+  I32x2 a_reg[M_TILES];
+  const uint32_t rd_off_base = uint32_t(row * 32 + (((cg >> 1) ^ ((row >> 1) & 1)) * 16) + ((cg & 1) * 8));
+
+  // Preload stage 0
+  {
+    const uint32_t m0 = lds_base + uint32_t(wave * 1024);
+    asm volatile("s_mov_b32 m0, %1\n\tbuffer_load_dwordx4 %0, %2, 0 offen lds\n"
+                 : : "v"(av0), "s"(m0), "s"(ar) : "memory");
+    b_buf[0] = wave_active ? bp[0] : U32x4{0, 0, 0, 0};
+    asm volatile("s_waitcnt vmcnt(0)\n\ts_barrier\n" ::: "memory");
+  }
+
+  for (int s = 0; s < stages; ++s) {
+    const int cur = s & 1;
+    const int nxt = cur ^ 1;
+    const uint32_t rd_off = lds_base + uint32_t(cur * 4096) + rd_off_base;
+#pragma unroll
+    for (int mi = 0; mi < M_TILES; ++mi) {
+      const uint32_t off = rd_off + uint32_t(mi * 512);
+      asm volatile("ds_read_b64 %0, %1\n" : "=v"(a_reg[mi]) : "v"(off) : "memory");
+    }
+    if (s + 1 < stages) {
+      const uint32_t m0 = lds_base + uint32_t(nxt * 4096 + wave * 1024);
+      const uint32_t soff = uint32_t((s + 1) * 32);
+      asm volatile("s_mov_b32 m0, %1\n\tbuffer_load_dwordx4 %0, %2, %3 offen lds\n"
+                   : : "v"(av0), "s"(m0), "s"(ar), "s"(soff) : "memory");
+      b_buf[nxt] = wave_active ? bp[(s + 1) * 64] : U32x4{0, 0, 0, 0};
+    }
+    asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+    if (wave_active) {
+      const U32x4 p = b_buf[cur];
+#pragma unroll
+      for (int t = 0; t < 4; ++t) {
+        const I32x2 bv = {static_cast<int>(p[t] & 0xf0f0f0f0u), static_cast<int>((p[t] << 4) & 0xf0f0f0f0u)};
+#pragma unroll
+        for (int mi = 0; mi < M_TILES; ++mi) {
+          acc[mi][t] = mmac_i8(a_reg[mi], bv, acc[mi][t]);
+        }
+      }
+    }
+    if (s + 1 < stages) {
+      asm volatile("s_waitcnt vmcnt(0)\n\ts_barrier\n" ::: "memory");
+    }
+  }
+
+  if (!wave_active) return;
+  const float* sb_e = sb_ptr + int64_t(expert) * n + tile_n * 64;
+  float bs[4][4];
+#pragma unroll
+  for (int t = 0; t < 4; ++t) {
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+      bs[t][r] = sb_e[t * 16 + cg + 4 * r];
+    }
+  }
+
+#pragma unroll
+  for (int mi = 0; mi < M_TILES; ++mi) {
+    const int r_local = mi * 16 + row;
+    if (r_local < m_valid) {
+      const int64_t out_row = int64_t(m_start) + r_local;
+      const float as = sa_ptr[out_row] * 0.0625f;
+      Out* dst_row = c_ptr + out_row * n + tile_n * 64;
+#pragma unroll
+      for (int t = 0; t < 4; ++t) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+          float value = static_cast<float>(acc[mi][t][r]) * as * bs[t][r];
+          dst_row[t * 16 + cg + 4 * r] = w4a8_cvt_out<Out>(value);
+        }
+      }
+    }
+  }
+}
+
+template <Routing mode, typename Out, typename Count>
+__global__ __launch_bounds__(256, 4)
+void w4a8_tiled_k32(
+    const int8_t* __restrict__ a, const U32x4* __restrict__ b,
+    const float* __restrict__ sa, const float* __restrict__ sb,
+    Out* __restrict__ c, const Count* __restrict__ layout,
+    int rows_or_cap, int experts, int n, int k) {
+  extern __shared__ uint8_t smem[];
+  const int n_blocks = (n + 255) >> 8;
+  int expert = 0, m_start = 0, m_valid = 0, bx = 0;
+  if constexpr (mode == Routing::Dense) {
+    const int cid = int(blockIdx.x);
+    const int m_tile = cid / n_blocks;
+    bx = cid - m_tile * n_blocks;
+    m_start = m_tile * 128;
+    m_valid = min(128, rows_or_cap - m_start);
+    if (m_valid <= 0) return;
+  } else if constexpr (mode == Routing::Masked) {
+    w4a8_lookup_tile<Count, true>(layout, rows_or_cap, experts, n_blocks, int(blockIdx.x), expert, m_start, m_valid, bx);
+    if (expert < 0) return;
+  } else {
+    w4a8_lookup_tile<Count, false>(layout, rows_or_cap, experts, n_blocks, int(blockIdx.x), expert, m_start, m_valid, bx);
+    if (expert < 0) return;
+  }
+
+  if (m_valid > 64) {
+    compute_bm128_k32<Out, 8>(a, b, sa, sb, c, expert, m_start, m_valid, bx, n, k, smem);
+  } else if (m_valid > 32) {
+    compute_bm128_k32<Out, 4>(a, b, sa, sb, c, expert, m_start, m_valid, bx, n, k, smem);
+  } else if (m_valid > 16) {
+    compute_bm128_k32<Out, 2>(a, b, sa, sb, c, expert, m_start, m_valid, bx, n, k, smem);
+  } else {
+    compute_bm128_k32<Out, 1>(a, b, sa, sb, c, expert, m_start, m_valid, bx, n, k, smem);
+  }
+}
+
 template <typename Out, typename Count>
 hipError_t launch(const int8_t *a, const U32x4 *b, const float *sa, const float *sb, Out *c,
     Routes routes, Routing mode, int blocks, int n, int k, hipStream_t stream) {
+  const int n_blocks = (n + 255) >> 8;
+  const auto *layout = static_cast<const Count *>(routes.layout);
+  if (mode == Routing::Dense && routes.input_rows >= 32) {
+    const int m_tiles = (routes.input_rows + 127) >> 7;
+    hipLaunchKernelGGL((w4a8_tiled_k32<Routing::Dense, Out, Count>), dim3(n_blocks * m_tiles), dim3(256), 8192,
+        stream, a, b, sa, sb, c, layout, routes.input_rows, 1, n, k);
+    return hipGetLastError();
+  }
+  if (mode == Routing::Contiguous && routes.input_rows >= 32) {
+    const int max_m_tiles = (routes.input_rows >> 7) + routes.expert_count;
+    hipLaunchKernelGGL((w4a8_tiled_k32<Routing::Contiguous, Out, Count>), dim3(n_blocks * max_m_tiles), dim3(256),
+        8192, stream, a, b, sa, sb, c, layout, routes.input_rows, routes.expert_count, n, k);
+    return hipGetLastError();
+  }
+  if (mode == Routing::Masked) {
+    const int capacity = routes.input_rows / routes.expert_count;
+    if (capacity >= 64) {
+      const int max_m_tiles = routes.expert_count * ((capacity + 127) >> 7);
+      hipLaunchKernelGGL((w4a8_tiled_k32<Routing::Masked, Out, Count>), dim3(n_blocks * max_m_tiles), dim3(256),
+          8192, stream, a, b, sa, sb, c, layout, capacity, routes.expert_count, n, k);
+      return hipGetLastError();
+    }
+  }
   const dim3 grid((n + 255) / 256, blocks, mode == Routing::Indexed ? 1 : routes.expert_count);
   auto kernel = w4a8<Routing::Dense, Out, Count>;
   switch (mode) {
