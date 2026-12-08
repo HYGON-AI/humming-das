@@ -107,7 +107,7 @@ def _compile(unit: str, source: bytes, arch: str) -> Path:
 @functools.cache
 def _function(unit: str, name: str, arch: str, signature: str):
     function = getattr(ctypes.CDLL(str(compile_library(unit, arch))), name)
-    types = {"p": ctypes.c_void_p, "i": ctypes.c_int, "q": ctypes.c_int64}
+    types = {"p": ctypes.c_void_p, "i": ctypes.c_int, "q": ctypes.c_int64, "f": ctypes.c_float}
     function.argtypes = [types[t] for t in signature] + [ctypes.c_void_p]
     function.restype = ctypes.c_int
     return function
