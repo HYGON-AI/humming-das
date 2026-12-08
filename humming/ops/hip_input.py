@@ -3,6 +3,7 @@
 import ctypes
 import functools
 import math
+import re
 
 import torch
 
@@ -12,6 +13,47 @@ from humming.config import ProcessInputQuantizationPhase as Phase
 from humming.jit.hip import LaunchConfig, TARGETS, device_arch, launch, launch_template
 from humming.kernel.process_input import ProcessInputKernel, ProcessInputScaleKernel
 from humming.utils.math import ceil_div, round_up
+
+
+
+_NUM_RE = r"([0-9]+(?:\.[0-9]*)?|\.[0-9]+)f?"
+_PLAIN_SILU_MUL_RE = re.compile(
+    r"^\(*a/\(1(?:\.0*)?f?\+expf\(-a\)\)\)*\*b\)*$"
+)
+_CLAMP_SILU_MUL_RE = re.compile(
+    rf"^\(*fminf\(a,{_NUM_RE}\)/\(1(?:\.0*)?f?\+expf\(-fminf\(a,{_NUM_RE}\)\)\)\)*"
+    rf"\*(?:fmaxf\(fminf\(b,{_NUM_RE}\),-{_NUM_RE}\)|fminf\(fmaxf\(b,-{_NUM_RE}\),{_NUM_RE}\))\)*$"
+)
+
+
+@functools.lru_cache(maxsize=128)
+def _parse_fast_silu_mul(activation_impl: str | None) -> tuple[bool, bool, float]:
+    if not activation_impl:
+        return False, False, 0.0
+    expr = "".join(activation_impl.split())
+    while expr.startswith("(") and expr.endswith(")"):
+        depth = 0
+        balanced = True
+        for i, ch in enumerate(expr[:-1]):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    balanced = False
+                    break
+        if balanced:
+            expr = expr[1:-1]
+        else:
+            break
+    if _PLAIN_SILU_MUL_RE.match(expr):
+        return True, False, 0.0
+    m = _CLAMP_SILU_MUL_RE.match(expr)
+    if m:
+        vals = [float(g) for g in m.groups() if g is not None]
+        if len(vals) == 4 and all(v == vals[0] for v in vals) and vals[0] > 0.0:
+            return True, True, vals[0]
+    return False, False, 0.0
 
 
 @functools.lru_cache(maxsize=512)
@@ -146,6 +188,50 @@ def launch_process_input(
             int(masked),
             int(problem.use_m_major_input_scale),
             int(problem.zero_invalid),
+        )
+        return
+
+
+    is_fast_silu, has_clamp, clamp_limit = (
+        _parse_fast_silu_mul(problem.activation_impl)
+        if problem.activation_type.value == "binary_split"
+        else (False, False, 0.0)
+    )
+    can_use_fast_silu_i8 = (
+        is_supported_target
+        and is_fast_silu
+        and problem.hadamard_block_size <= 1
+        and not scatter
+        and mode.value == "dynamic_token"
+        and problem.quant_dtype == dtypes.int8
+        and size > 0
+        and inputs.dtype in (torch.float16, torch.bfloat16)
+        and (not masked or expert_tokens.numel() <= 65535)
+    )
+    if can_use_fast_silu_i8:
+        counts = expert_tokens if masked else num_valid_tokens
+        experts = expert_tokens.numel() if masked else 1
+        capacity = rows // experts if masked else rows
+        wide_counts = int(counts is not None and counts.dtype == torch.int64)
+        launch(
+            "silu_quant",
+            "humming_silu_mul_token_i8",
+            "ppppqiiifiiiii",
+            inputs.device,
+            inputs,
+            outputs,
+            token_scales,
+            counts,
+            rows,
+            experts,
+            capacity,
+            size,
+            clamp_limit,
+            int(inputs.dtype == torch.float16),
+            int(masked),
+            int(has_clamp),
+            int(problem.zero_invalid),
+            wide_counts,
         )
         return
 
