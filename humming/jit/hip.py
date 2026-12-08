@@ -20,16 +20,28 @@ from humming.utils.jit import get_humming_cache_dir
 PACKAGE = Path(__file__).resolve().parents[1]
 TARGETS = ("gfx936", "gfx938")
 build_target: ContextVar[str | None] = ContextVar("humming_hip_build_target", default=None)
-COMPILER_FLAGS = ("-O3", "-std=c++17", "-fPIC", "-shared")
+COMPILER_FLAGS = ("-O3", "-std=c++17", "-fPIC", "-shared", "-Wno-return-type")
+
+
+@functools.lru_cache(maxsize=16)
+def _device_info(index: int) -> tuple[str, int]:
+    props = torch.cuda.get_device_properties(index)
+    arch = props.gcnArchName.partition(":")[0]
+    if arch not in TARGETS:
+        raise NotImplementedError(f"unsupported Humming HIP target: {arch}")
+    return arch, props.multi_processor_count
 
 
 def device_arch(device: torch.device) -> str:
     if device.type != "cuda" or torch.version.hip is None:
         raise ValueError("expected a HIP tensor")
-    arch = torch.cuda.get_device_properties(device).gcnArchName.partition(":")[0]
-    if arch not in TARGETS:
-        raise NotImplementedError(f"unsupported Humming HIP target: {arch}")
-    return arch
+    idx = torch.cuda.current_device() if device.index is None else device.index
+    return _device_info(idx)[0]
+
+
+def device_cu_count(device: torch.device) -> int:
+    idx = torch.cuda.current_device() if device.index is None else device.index
+    return _device_info(idx)[1]
 
 
 @functools.cache
@@ -38,19 +50,33 @@ def compile_library(unit: str, arch: str) -> Path:
     return _compile(unit, source.read_bytes(), arch)
 
 
+def _select_compiler(unit: str, arch: str) -> tuple[str, tuple[str, ...]]:
+    if arch == "gfx936" and unit in ("w4a8_n32", "w4a8"):
+        aicc = shutil.which("aicc")
+        if aicc is not None:
+            return aicc, ("-mllvm", "-support-768-vgprs=true")
+    compiler = shutil.which("hipcc")
+    if compiler is None:
+        raise RuntimeError("hipcc is required to build Humming for HCU")
+    return compiler, ()
+
+
 def _compile(unit: str, source: bytes, arch: str) -> Path:
     if arch not in TARGETS:
         raise ValueError(f"unknown HIP target {arch}")
+    extra_flags: tuple[str, ...] = ()
+    if arch == "gfx936" and unit in ("w4a8_n32", "w4a8") and shutil.which("aicc") is not None:
+        extra_flags = ("-mllvm", "-support-768-vgprs=true")
+    flags = (*COMPILER_FLAGS, *extra_flags)
     signature = hashlib.sha256(source)
     signature.update(_header_signature())
-    signature.update(repr(COMPILER_FLAGS).encode())
+    signature.update(repr(flags).encode())
     artifact = Path(arch) / signature.hexdigest() / f"{unit}.so"
     bundled = Path(os.environ.get("HUMMING_HIP_KERNEL_DIR", PACKAGE / "_native")) / artifact
     if bundled.is_file():
         return bundled
-    compiler = shutil.which("hipcc")
-    if compiler is None:
-        raise RuntimeError("hipcc is required to build Humming for HCU")
+    compiler, extra_flags = _select_compiler(unit, arch)
+    flags = (*COMPILER_FLAGS, *extra_flags)
     toolchain = hashlib.sha256(subprocess.check_output([compiler, "--version"])).hexdigest()
     directory = Path(get_humming_cache_dir()) / "hip" / toolchain / artifact.parent
     directory.mkdir(parents=True, exist_ok=True)
@@ -64,7 +90,7 @@ def _compile(unit: str, source: bytes, arch: str) -> Path:
                 subprocess.run(
                     [
                         compiler,
-                        *COMPILER_FLAGS,
+                        *flags,
                         f"--offload-arch={arch}",
                         "-I",
                         str(PACKAGE / "include"),
@@ -88,12 +114,17 @@ def _function(unit: str, name: str, arch: str, signature: str):
 
 
 def launch(unit, name, signature, device, *arguments):
-    with torch.cuda.device(device):
-        function = _function(unit, name, device_arch(device), signature)
-        args = [a.data_ptr() if isinstance(a, torch.Tensor) else a for a in arguments]
-        status = function(*args, torch.cuda.current_stream(device).cuda_stream)
-        if status:
-            raise RuntimeError(f"{name} failed with HIP error {status}")
+    cur = torch.cuda.current_device()
+    idx = cur if device.index is None else device.index
+    function = _function(unit, name, _device_info(idx)[0], signature)
+    args = [0 if a is None else (a.data_ptr() if isinstance(a, torch.Tensor) else a) for a in arguments]
+    if idx == cur:
+        status = function(*args, torch.cuda.current_stream(idx).cuda_stream)
+    else:
+        with torch.cuda.device(idx):
+            status = function(*args, torch.cuda.current_stream(idx).cuda_stream)
+    if status:
+        raise RuntimeError(f"{name} failed with HIP error {status}")
 
 
 @functools.cache
@@ -229,9 +260,15 @@ def register(path, kind):
 
 def registered_config(configs, rows):
     if isinstance(configs, torch.Tensor):
-        if configs.is_cuda or configs.dtype != torch.int64 or configs.ndim != 1:
-            raise ValueError("expected a CPU INT64 kernel configuration vector")
-        configs = configs.tolist()
+        cached = getattr(configs, "_humming_tuple", None)
+        if cached is not None:
+            configs = cached
+        else:
+            if configs.is_cuda or configs.dtype != torch.int64 or configs.ndim != 1:
+                raise ValueError("expected a CPU INT64 kernel configuration vector")
+            cached = tuple(configs.tolist())
+            configs._humming_tuple = cached
+            configs = cached
     if len(configs) in (1, 2):
         index = configs[0]
     else:

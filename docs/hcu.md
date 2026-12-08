@@ -122,10 +122,10 @@ HIP_VISIBLE_DEVICES=0 python -m pytest -q tests/kernels/test_weight.py tests/ker
 
 ## Workload selection for low-bit mixed GEMM
 
-The BMZ (gfx936) device policy selects one wave per 16 output columns for
+The gfx936 device policy selects one wave per 16 output columns for
 small INT8 × group-scaled 4-bit workloads whose default 64-column grid would
 underfill the compute units. Larger inputs keep four waves per workgroup.
-Both specializations consume the same packed weights. NMZ (gfx938) defaults
+Both specializations consume the same packed weights. gfx938 defaults
 to the 64-column policy until measured on hardware. A tuning override can
 select 16, 32 or 64 columns. The row bounds in a tuning interval are exclusive
 on the left and inclusive on the right.
@@ -143,3 +143,7 @@ conversion, INT4 codes that all lie in [-7, 7] can be canonicalized as E0M3.
 For compatible per-channel W4A8 shapes, the HCU transform converts the packed
 sign-magnitude words to offset-binary once before wave64 packing. Both
 canonical encodings then run the same native INT8 MMAC kernel.
+
+## MXFP8 GEMM
+
+Both `gfx936` and `gfx938` support OCP MXFP8 (`float8e4m3` activations and weights, `group_size=32`, 1-byte `float8e8m0` scales on both operands, `bfloat16` or `float16` outputs) across dense, grouped-masked, grouped-contiguous, and indexed routing, as well as `ModelOpt` `mxfp8` checkpoints. Architecture-specific instructions (`V_MMAC_F32_16X16X32_FP8_FP8` and `V_CVT_PK_FP8_F32` on `gfx938`, bitwise `FP8 -> FP16` unpack with `V_MMAC_F32_16X16X16_F16` on `gfx936`) are selected inside unified HIP kernels via `#if defined(__gfx938__)` / `#elif defined(__gfx936__)`.

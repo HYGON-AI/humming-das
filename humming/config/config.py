@@ -290,13 +290,19 @@ class LayerConfig(BaseHummingConfig):
         return False
 
     @property
-    def supports_nmz_mxfp4_scale_bytes(self):
-        return (
-            self.hip_arch == "gfx938" and self.a_dtype in (dtypes.float8e4m3, dtypes.float8e5m2)
-            and self.b_dtype == dtypes.float4e2m1 and self.bs_dtype == dtypes.float8e8m0
-            and self.weight_scale_group_size == 32 and self.weight_scale_type == WeightScaleType.GROUP
+    def supports_raw_e8m0_weight_scale(self):
+        if not self.hip_arch:
+            return False
+        has_fp8_activation = self.a_dtype in (dtypes.float8e4m3, dtypes.float8e5m2)
+        is_mxfp8_weight = self.b_dtype in (dtypes.float8e4m3, dtypes.float8e5m2)
+        is_native_mxfp4_weight = self.hip_arch == "gfx938" and self.b_dtype == dtypes.float4e2m1
+        has_mx_group_scale = (
+            self.bs_dtype == dtypes.float8e8m0
+            and self.weight_scale_group_size == 32
+            and self.weight_scale_type == WeightScaleType.GROUP
             and not self.has_zero_point
         )
+        return has_fp8_activation and (is_mxfp8_weight or is_native_mxfp4_weight) and has_mx_group_scale
 
     def __post_init__(self):
         if self.hip_arch is None and self.sm_version is None and torch.version.hip:
@@ -372,14 +378,21 @@ class LayerConfig(BaseHummingConfig):
             if self.hip_arch not in TARGETS:
                 raise ValueError(f"unsupported HIP target {self.hip_arch}")
             if self.as_dtype is None and self.has_input_scale:
-                self.as_dtype = (
-                    dtypes.float8e4m3
-                    if self.input_quant_mode == InputQuantizationMode.DynamicGroupToken
-                    else dtypes.float32
+                is_mxfp8_group_input = (
+                    self.is_group_input_scale
+                    and self.input_scale_group_size == 32
+                    and self.bs_dtype == dtypes.float8e8m0
+                    and self.b_dtype in (dtypes.float8e4m3, dtypes.float8e5m2)
                 )
+                if self.input_quant_mode == InputQuantizationMode.DynamicGroupToken:
+                    self.as_dtype = dtypes.float8e4m3
+                elif is_mxfp8_group_input:
+                    self.as_dtype = dtypes.float8e8m0
+                else:
+                    self.as_dtype = dtypes.float32
             if self.use_fused_e8m0_scale is None:
                 self.use_fused_e8m0_scale = (
-                    not self.supports_nmz_mxfp4_scale_bytes
+                    not self.supports_raw_e8m0_weight_scale
                     and self.a_dtype in (dtypes.int8, dtypes.float8e4m3)
                     and self.b_dtype == dtypes.float4e2m1
                     and self.bs_dtype == dtypes.float8e8m0

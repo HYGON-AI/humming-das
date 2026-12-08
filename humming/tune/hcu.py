@@ -3,6 +3,7 @@
 import math
 
 from humming import dtypes
+from humming.config import WeightScaleType
 from humming.device import current_device
 from humming.tune.base import DeviceHeuristics
 
@@ -16,6 +17,26 @@ class HCUHeuristics(DeviceHeuristics):
     def supports_masked_w4a8_split_k(cls, experts: int, n: int, k: int) -> bool:
         return 1 <= experts <= 64 and (n, k) in cls.masked_w4a8_shapes
 
+    @classmethod
+    def supports_w4a8_n32(cls, experts: int, n: int, k: int) -> bool:
+        return experts >= 1 and n > 0 and n % 512 == 0 and k > 0 and k % 256 == 0
+
+    @staticmethod
+    def supports_mxfp8_panel(layer_config) -> bool:
+        has_fp8_operands = (
+            layer_config.a_dtype == dtypes.float8e4m3
+            and layer_config.b_dtype == dtypes.float8e4m3
+        )
+        has_mx_scales = (
+            layer_config.as_dtype == dtypes.float8e8m0
+            and layer_config.bs_dtype == dtypes.float8e8m0
+            and layer_config.input_scale_group_size == 32
+            and layer_config.weight_scale_group_size == 32
+            and layer_config.weight_scale_type == WeightScaleType.GROUP
+            and (layer_config.weight_scale_group_size_n or 1) == 1
+        )
+        return has_fp8_operands and has_mx_scales and not layer_config.has_zero_point
+
     @staticmethod
     def use_integer_mmac(layer_config):
         a, b = layer_config.a_dtype, layer_config.b_dtype
@@ -26,7 +47,6 @@ class HCUHeuristics(DeviceHeuristics):
         if group_k > (2**31 - 1) // 16384:
             return False
         if a.is_integer_type and b in (dtypes.float4e2m1, dtypes.float4e0m3):
-            # Twice E2M1, or E0M3 directly, is an exact signed INT8 operand.
             return not layer_config.has_zero_point
         return (
             a.is_integer_type
@@ -52,38 +72,6 @@ class HCUHeuristics(DeviceHeuristics):
         width = block_shape[1]
         return width if width in (16, 32) else 64
 
-    @classmethod
-    def small_m_limit(cls, layer_config):
-        return 0
-
-    @classmethod
-    def get_config(cls, layer_config, shape_m, use_f16_accum=False, **options):
-        native_fp8 = cls.use_fp8_mmac(
-            layer_config.a_dtype, layer_config.b_dtype, layer_config.has_zero_point, use_f16_accum
-        )
-        tile_k = 32 if cls.use_integer_mmac(layer_config) or native_fp8 else 16
-        block_n = 16 if 0 < shape_m <= cls.small_m_limit(layer_config) else 64
-        return {
-            "block_shape": (16, block_n, tile_k),
-            "warp_shape": (16, 16, tile_k),
-            "mma_type": "mmac",
-            "use_f16_accum": use_f16_accum,
-            "use_stream_k": False,
-        }
-
-    @classmethod
-    def get_configs(cls, layer_config, **options):
-        boundary = cls.small_m_limit(layer_config)
-        configs = []
-        if boundary:
-            configs.append((0, boundary, cls.get_config(layer_config, boundary, **options)))
-        configs.append((boundary, 1 << 30, cls.get_config(layer_config, boundary + 1, **options)))
-        return configs
-
-
-class Gfx936Heuristics(HCUHeuristics):
-    masked_w4a8_shapes = frozenset({(4096, 4096), (4096, 2048)})
-
     @staticmethod
     def integer_panel_config(mode, n, experts, activation_bits, group_k, rows_hint, fp16, half_accum, compact_scale, cus):
         """Return waves per block, persistent blocks and 16-column tiles per wave."""
@@ -108,8 +96,39 @@ class Gfx936Heuristics(HCUHeuristics):
 
     @classmethod
     def small_m_limit(cls, layer_config):
-        # One 16-row tile per expert: narrow CTAs expose more independent
-        # column work when the default grid would leave compute units idle.
+        return 0
+
+    @classmethod
+    def get_config(cls, layer_config, shape_m, use_f16_accum=False, **options):
+        native_fp8 = cls.use_fp8_mmac(
+            layer_config.a_dtype, layer_config.b_dtype, layer_config.has_zero_point, use_f16_accum
+        )
+        is_mxfp8 = not use_f16_accum and cls.supports_mxfp8_panel(layer_config)
+        tile_k = 32 if cls.use_integer_mmac(layer_config) or native_fp8 or is_mxfp8 else 16
+        block_n = 16 if 0 < shape_m <= cls.small_m_limit(layer_config) else 64
+        return {
+            "block_shape": (16, block_n, tile_k),
+            "warp_shape": (16, 16, tile_k),
+            "mma_type": "mmac",
+            "use_f16_accum": use_f16_accum,
+            "use_stream_k": False,
+        }
+
+    @classmethod
+    def get_configs(cls, layer_config, **options):
+        boundary = cls.small_m_limit(layer_config)
+        configs = []
+        if boundary:
+            configs.append((0, boundary, cls.get_config(layer_config, boundary, **options)))
+        configs.append((boundary, 1 << 30, cls.get_config(layer_config, boundary + 1, **options)))
+        return configs
+
+
+class Gfx936Heuristics(HCUHeuristics):
+    masked_w4a8_shapes = frozenset({(4096, 4096), (4096, 2048)})
+
+    @classmethod
+    def small_m_limit(cls, layer_config):
         if layer_config.a_dtype != dtypes.int8 or layer_config.b_dtype.num_bits != 4:
             return 0
         if not layer_config.is_group_weight_scale or layer_config.has_zero_point:
@@ -128,7 +147,6 @@ class Gfx938Heuristics(HCUHeuristics):
             return 0
         n = layer_config.shape_n - layer_config.pad_shape_n
         experts = layer_config.num_experts or 1
-        # At most one M tile per active expert. Avoid a narrow tile when N already fills the device.
         return 16 * experts if (n + 63) // 64 < current_device.sm_count else 0
 
 

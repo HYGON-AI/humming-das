@@ -6,21 +6,7 @@
 #include <humming/mma/hip/mmac.cuh>
 
 namespace humming::hip {
-using F16x4 = _Float16 __attribute__((ext_vector_type(4)));
-using B16x4 = short __attribute__((ext_vector_type(4)));
-
-template <bool bf16>
-__device__ __forceinline__ F32x4 mmac_f16(F16x4 a, F16x4 b, F32x4 c) {
-#if defined(__gfx936__)
-  if constexpr (bf16) return __builtin_amdgcn_mmac_f32_16x16x16bf16(__builtin_bit_cast(B16x4, a), __builtin_bit_cast(B16x4, b), c);
-  return __builtin_amdgcn_mmac_f32_16x16x16f16(a, b, c);
-#elif defined(__gfx938__)
-  if constexpr (bf16) return __builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts(__builtin_bit_cast(B16x4, a), __builtin_bit_cast(B16x4, b), c, false, false);
-  return __builtin_hcu_mmac_f32_16x16x16_f16_lit_lts(a, b, c, false, false);
-#else
-  __builtin_unreachable();
-#endif
-}
+// Vector aliases and mmac_f16 are defined in mmac.cuh.
 
 template <typename T>
 __device__ __forceinline__ float decode(unsigned code) {

@@ -11,7 +11,7 @@ from torch._subclasses.fake_tensor import FakeTensor
 
 from humming import dtypes
 from humming.config import LayerConfig
-from humming.jit.hip import LaunchConfig, compile_template, device_arch, launch_template, template_function
+from humming.jit.hip import LaunchConfig, compile_template, device_arch, device_cu_count, launch, launch_template, template_function
 from humming.ops.utils import _should_use_torch_op, register_op
 from humming.utils.math import ceil_div
 from humming.utils.weight import decode_e5m3_scale
@@ -47,10 +47,16 @@ def use_w4a8_layout(c):
     )
 
 
-def _nmz_fp8_layout(c):
-    from humming.tune.hcu import Gfx938Heuristics
+@functools.lru_cache(maxsize=512)
+def _fp8_panel_layout(c):
+    from humming.tune.hcu import hcu_heuristics_map
 
-    if c.hip_arch != "gfx938" or not Gfx938Heuristics.use_fp8_mmac(c.a_dtype, c.b_dtype, c.has_zero_point):
+    policy = hcu_heuristics_map.get(c.hip_arch or "")
+    if policy is None:
+        return None
+    supports_native_fp8 = policy.use_fp8_mmac(c.a_dtype, c.b_dtype, c.has_zero_point)
+    supports_mxfp8 = policy.supports_mxfp8_panel(c)
+    if not (supports_native_fp8 or supports_mxfp8):
         return None
     n, k = c.shape_n - c.pad_shape_n, c.shape_k - c.pad_shape_k
     if n <= 0 or k <= 0 or n % 16 or k % 32 or c.input_scale_group_size % 32 or c.weight_scale_group_size % 32:
@@ -59,11 +65,12 @@ def _nmz_fp8_layout(c):
     return (*prefix, n // 16, k // 32, 4, 16, c.b_dtype.num_bits // 4)
 
 
-def _bmz_integer_layout(c):
+@functools.lru_cache(maxsize=512)
+def _integer_panel_layout(c):
     """Return the shape of a wave-ordered weight, or None for the canonical layout."""
     n, k = c.shape_n - c.pad_shape_n, c.shape_k - c.pad_shape_k
     if (
-        c.hip_arch != "gfx936"
+        c.hip_arch not in ("gfx936", "gfx938")
         or n <= 0 or k <= 0 or n % 16
         or c.has_bias or c.has_zero_point or c.has_input_scale_2
         or c.is_tensor_weight_scale_2 or c.is_channel_weight_scale_2
@@ -98,15 +105,13 @@ def _bmz_integer_layout(c):
     return None
 
 
-def _pack_bmz_integer(c, prepared, shape):
+def _pack_integer_panel(c, prepared, shape):
     # Within a wave the lane is the K group times 16 plus the output column.
     # W8A8 and W4A4 both retain two matrix operands per 16-byte lane load.
     w = prepared["weight"]
     n, words = w.shape[-2:]
     leading = w.shape[:-2]
     if c.a_dtype == dtypes.int4 and len(shape) == 7:
-        from humming.jit.hip import launch
-
         result = w.new_empty(shape)
         launch("w4a8_n32", "humming_pack_i4_n32", "ppiii", w.device, w, result, c.num_experts, n, words * 8)
         prepared["weight"] = result
@@ -136,7 +141,7 @@ def weight_scale_encoding(config):
         return 1
     if config.use_fused_e8m0_scale:
         return 2
-    return 3 if config.supports_nmz_mxfp4_scale_bytes else 0
+    return 3 if config.supports_raw_e8m0_weight_scale else 0
 
 
 def prepare_weights(config, tensors):
@@ -164,7 +169,7 @@ def prepare_weights(config, tensors):
             config, scale, tensors.get("weight_scale_2")
         )
         tensors["weight_scale"] = scale.view(torch.int16)
-    shape = _bmz_integer_layout(config)
+    shape = _integer_panel_layout(config)
     prepared = {"weight": tensors["weight"].contiguous()}
     for name in ("weight_scale", "weight_scale_2", "zero_point", "bias"):
         tensor = tensors.get(name)
@@ -181,7 +186,7 @@ def prepare_weights(config, tensors):
         )
         if name == "weight_scale" and (keep_scale_dtype or config.use_int_weight_scale or config.use_fused_e8m0_scale):
             prepared[name] = tensor.contiguous()
-        elif name == "weight_scale" and config.supports_nmz_mxfp4_scale_bytes:
+        elif name == "weight_scale" and config.supports_raw_e8m0_weight_scale:
             if tensor.dtype != torch.uint8:
                 tensor = tensor.to(torch.float8_e8m0fnu)
             prepared[name] = tensor.view(torch.uint8).contiguous()
@@ -197,13 +202,26 @@ def prepare_weights(config, tensors):
             weight = ops.convert_weight(weight, "float4e0m3", "uint4")
         prepared["weight"] = _pack_layer_w4a8(weight)
     elif shape is not None:
-        _pack_bmz_integer(config, prepared, shape)
+        _pack_integer_panel(config, prepared, shape)
     else:
-        fp8_shape = _nmz_fp8_layout(config)
+        fp8_shape = _fp8_panel_layout(config)
         if fp8_shape is not None:
             nt, kt, _, _, words_per_lane = fp8_shape[-5:]
             words = prepared["weight"].view(-1, nt, 16, kt, 4, words_per_lane)
             prepared["weight"] = words.permute(0, 1, 3, 4, 2, 5).contiguous().view(fp8_shape)
+            from humming.tune.hcu import hcu_heuristics_map
+
+            policy = hcu_heuristics_map.get(config.hip_arch or "")
+            if (
+                policy is not None
+                and policy.supports_mxfp8_panel(config)
+                and config.supports_raw_e8m0_weight_scale
+                and "weight_scale" in prepared
+                and prepared["weight_scale"].dtype == torch.uint8
+            ):
+                prefix = (config.num_experts,) if config.num_experts else ()
+                ws = prepared["weight_scale"].view(-1, nt, 4, 4, kt)
+                prepared["weight_scale"] = ws.permute(0, 1, 4, 3, 2).contiguous().view(*prefix, nt, kt, 4, 4)
     return prepared
 
 
@@ -221,8 +239,9 @@ def compile_mixed(
     from humming.tune.hcu import hcu_heuristics_map
 
     native_fp8 = hcu_heuristics_map[arch].use_fp8_mmac(a, b, has_zero_point, half_accum)
-    if fp8_panel and not hcu_heuristics_map[arch].use_fp8_mmac(a, b, has_zero_point):
-        raise ValueError("FP8 panel requires a supported gfx938 operand pair")
+    is_fp8_pair = a in (dtypes.float8e4m3, dtypes.float8e5m2) and b in (dtypes.float8e4m3, dtypes.float8e5m2)
+    if fp8_panel and not (hcu_heuristics_map[arch].use_fp8_mmac(a, b, has_zero_point) or (is_fp8_pair and not has_zero_point)):
+        raise ValueError("FP8 panel requires supported FP8 operands without zero points")
     if block_n not in (16, 32, 64):
         raise ValueError(f"unsupported HCU output tile width {block_n}")
     output = {dtypes.bfloat16: "hip_bfloat16", dtypes.float16: "half"}[out]
@@ -253,6 +272,11 @@ def _config(text):
     values = json.loads(text)
     values.pop("sublayer_name", None)
     return LayerConfig(**values)
+
+
+@functools.lru_cache(maxsize=512)
+def _parse_json(text: str | None):
+    return json.loads(text) if text else {}
 
 
 def _check_count(tensor, count, dtype, name):
@@ -289,7 +313,7 @@ def _mixed_out(
     arch = device_arch(inputs.device)
     if c.hip_arch != arch:
         raise ValueError(f"weight configuration targets {c.hip_arch}, activations are on {arch}")
-    compute = json.loads(compute_config or "{}")
+    compute = _parse_json(compute_config)
     mode = ROUTING.index(compute.get("gemm_type") or "dense")
     m_major = bool(compute.get("use_m_major_input_scale", False))
     n, k = c.shape_n - c.pad_shape_n, c.shape_k - c.pad_shape_k
@@ -301,8 +325,8 @@ def _mixed_out(
     packed_shape = (*prefix, n, k * w.num_bits // 32)
     if weight.ndim == 7 and c.num_experts and use_w4a8_layout(c):
         packed_shape = (experts, k // 256, n // 512, 4, 16, 64, 4)
-    panel = weight.ndim > len(prefix) + 2 and tuple(weight.shape) == _bmz_integer_layout(c)
-    fp8_panel = weight.ndim > len(prefix) + 2 and tuple(weight.shape) == _nmz_fp8_layout(c)
+    panel = weight.ndim > len(prefix) + 2 and tuple(weight.shape) == _integer_panel_layout(c)
+    fp8_panel = weight.ndim > len(prefix) + 2 and tuple(weight.shape) == _fp8_panel_layout(c)
     if panel or fp8_panel:
         packed_shape = tuple(weight.shape)
     if weight.shape != packed_shape or weight.dtype != torch.int32:
@@ -332,7 +356,7 @@ def _mixed_out(
         ):
             raise ValueError("invalid expert counts or offsets")
         wide = expert_layout.dtype == torch.int64
-    tuning = json.loads(tuning_config or "{}")
+    tuning = _parse_json(tuning_config)
     if isinstance(tuning, list):
         m = max(1, valid_shape_m or rows)
         tuning = next(cfg for lo, hi, cfg in tuning if lo < m and (hi <= 0 or m <= hi))
@@ -456,8 +480,6 @@ def _mixed_out(
         total = valid_shape_m if mode == 1 else rows
         blocks = policy.grouped_row_blocks(total, experts)
     if panel:
-        from humming.jit.hip import launch
-
         if a == dtypes.int4 and weight.ndim == 7:
             # The N32 path vector-loads the packed activation and weight.
             if inputs.data_ptr() % 8:
@@ -474,16 +496,81 @@ def _mixed_out(
         half_accum = bool(compute.get("use_f16_accum"))
         waves, grid_size, column_tiles = policy.integer_panel_config(
             mode, n, experts, a.num_bits, wg, valid_shape_m, outputs.dtype == torch.float16,
-            half_accum, compact_scale, torch.cuda.get_device_properties(inputs.device).multi_processor_count,
+            half_accum, compact_scale, device_cu_count(inputs.device),
         )
         launch(
-            "bmz_integer", "humming_bmz_integer", "p" * 9 + "i" * 18, inputs.device,
+            "panel_gemm", "humming_panel_gemm", "p" * 9 + "i" * 18, inputs.device,
             inputs, weight, weight_scale, input_scale, outputs, expert_layout, *routing,
             mode, rows, experts, n, k, wg, top_k, route_block, sorted_capacity, blocks,
             a.num_bits, waves, grid_size, int(outputs.dtype == torch.float16), int(wide),
             int(half_accum), column_tiles, int(compact_scale),
         )
         return
+    half_accum = bool(compute.get("use_f16_accum"))
+    if (
+        fp8_panel
+        and not half_accum
+        and policy.supports_mxfp8_panel(c)
+        and weight_scale is not None
+        and weight_scale.dtype == torch.uint8
+    ):
+        cus = device_cu_count(inputs.device)
+        packed_ws = int(weight_scale.ndim == len(prefix) + 4)
+        launch(
+            "mxfp8",
+            "humming_mxfp8_gemm",
+            "p" * 12 + "i" * 18,
+            inputs.device,
+            inputs,
+            weight,
+            weight_scale,
+            weight_scale_2,
+            bias,
+            input_scale,
+            input_scale_2,
+            outputs,
+            expert_layout,
+            *routing,
+            mode,
+            rows,
+            n,
+            k,
+            experts,
+            top_k,
+            route_block,
+            sorted_capacity,
+            n if c.is_channel_weight_scale_2 else 1,
+            as_rows,
+            as2_rows,
+            int(m_major),
+            int(valid_shape_m),
+            int(cus),
+            int(blocks),
+            int(outputs.dtype == torch.float16),
+            int(wide),
+            packed_ws,
+        )
+        return
+    if weight_scale is not None and weight_scale.ndim == len(prefix) + 4:
+        weight_scale = (
+            weight_scale.view(-1, n // 16, groups, 4, 4)
+            .permute(0, 1, 4, 3, 2)
+            .reshape(*prefix, n, groups)
+            .contiguous()
+        )
+        tensors = (
+            inputs,
+            weight,
+            weight_scale,
+            zero_point,
+            weight_scale_2,
+            bias,
+            input_scale,
+            input_scale_2,
+            outputs,
+            expert_layout,
+            *routing,
+        )
     integer_mmac = policy.use_integer_mmac(c)
     registered_layout_matches = fp8_panel == tuning.get("hip_fp8_panel", False)
     registered_encoding = tuning.get("hip_scale_encoding", 1 if c.use_int_weight_scale else 2 if c.use_fused_e8m0_scale else 0)

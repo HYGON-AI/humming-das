@@ -4,13 +4,13 @@
 #include <humming/kernel/hip/masked_w4a8.cuh>
 #include <type_traits>
 
-namespace humming::hip::gfx936 {
+namespace humming::hip {
 template <typename Out, typename Count>
 __global__ __launch_bounds__(512) void gate_lds(const int8_t *__restrict__ inputs,
     const U32x4 *__restrict__ weights, const float *__restrict__ token_scales,
     const float *__restrict__ channel_scales, Out *__restrict__ output, const Count *__restrict__ counts,
     int capacity, int experts, int n) {
-#if defined(__gfx936__)
+#if defined(__gfx936__) || defined(__gfx938__)
   constexpr int k = 4096, steps = k / 32, waves = 8, tile_rows = 8, batch = 4;
   constexpr int threads = 64 * waves, n_tiles = 4096 / 64;
   // The block shares each live INT8 row across four adjacent 16-column MMAC fragments.
@@ -143,4 +143,4 @@ __global__ __launch_bounds__(512) void gate_lds(const int8_t *__restrict__ input
 #endif
   return;
 }
-} // namespace humming::hip::gfx936
+} // namespace humming::hip
