@@ -403,3 +403,45 @@ def test_hip_w4a8_general_prefill_n32_and_k32(output_dtype, index_dtype):
         if t > s:
             ref[s:t] = ((a[s:t].float() @ w_f[e].T) * sa[s:t, None] * sb[e][None, :]).to(output_dtype)
     torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+def test_hip_w4a8_general_decode_masked_n32(output_dtype, index_dtype):
+    from humming.ops.hip_w4a8 import _pack_layer_w4a8, hip_w4a8_gemm
+
+    device = torch.device("cuda")
+    gen = torch.Generator(device=device).manual_seed(5678)
+
+    def unpack(w):
+        shifts = torch.arange(8, device=w.device, dtype=torch.int32) * 4
+        return (((w.unsqueeze(-1) >> shifts) & 0xF) - 8).reshape(*w.shape[:-1], -1).float()
+
+    for E, cap, N, K, cnt_pat in [
+        (8,  16,  512,  256, [0, 1, 5, 16, 0, 11, 16, 3]),
+        (8,  64,  1024, 512, [0, 1, 16, 17, 32, 33, 64, 45]),
+        (8,  128, 1024, 256, [0, 1, 17, 32, 33, 64, 96, 128]),
+        (96, 64,  512,  256, None),
+    ]:
+        w_raw = torch.randint(-2**31, 2**31 - 1, (E, N, K // 8), device=device, dtype=torch.int32, generator=gen)
+        w_pack = _pack_layer_w4a8(w_raw)
+        assert w_pack.ndim == 7
+        sb = torch.randn((E, N), device=device, dtype=torch.float32, generator=gen) * 0.05
+        a = torch.randint(-127, 128, (E, cap, K), device=device, dtype=torch.int8, generator=gen)
+        sa = torch.rand((E, cap), device=device, dtype=torch.float32, generator=gen) * 0.1 + 0.01
+        if cnt_pat is None:
+            cnts = [0 if i % 4 == 0 else ((i * 19 + 7) % (cap + 1)) for i in range(E)]
+        else:
+            cnts = cnt_pat
+        counts = torch.tensor(cnts, device=device, dtype=index_dtype)
+        out = torch.zeros((E, cap, N), device=device, dtype=output_dtype)
+        hip_w4a8_gemm(
+            a, w_pack, sa, sb, outputs=out, expert_layout=counts, gemm_type="grouped_masked",
+            output_dtype=output_dtype, weight_format="mmac",
+        )
+        w_f = unpack(w_raw)
+        ref = torch.zeros_like(out)
+        for e, c in enumerate(cnts):
+            if c > 0:
+                ref[e, :c] = ((a[e, :c].float() @ w_f[e].T) * sa[e, :c, None] * sb[e][None, :]).to(output_dtype)
+        torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-2)
