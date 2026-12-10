@@ -20,6 +20,12 @@ on:
       torch_version:
         required: true
         type: string
+      source_sha:
+        description: Approved PR head SHA, or empty to use the caller's commit
+        type: string
+      base_sha:
+        description: PR base SHA to merge into the approved head before building
+        type: string
 
 permissions:
   contents: read
@@ -60,8 +66,19 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          ref: ${{ inputs.source_sha }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Merge PR base
+        if: ${{ inputs.base_sha != '' }}
+        env:
+          BASE_SHA: ${{ inputs.base_sha }}
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          merge_date=$(git show -s --format=%cI HEAD)
+          GIT_AUTHOR_DATE="$merge_date" GIT_COMMITTER_DATE="$merge_date" \
+            git -c user.name='Humming CI' -c user.email='ci@localhost' merge --no-edit "$BASE_SHA"
       - name: Install compiler and dependencies
         run: bash .github/scripts/setup-env.sh
       - name: Build and repair HCU wheel
