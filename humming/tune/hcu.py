@@ -1,17 +1,614 @@
-"""HCU device heuristics for the HIP MMAC backend."""
+"""HCU device heuristics, W4A8 schedule policies, and tuning tables."""
 
+from __future__ import annotations
+
+import dataclasses
+from enum import IntEnum
+import functools
 import math
 
 from humming import dtypes
-from humming.config import WeightScaleType
+from humming.config import GemmType, LayerConfig, WeightScaleType
 from humming.device import current_device
 from humming.tune.base import DeviceHeuristics
+from humming.tune.candidate import (
+    CandidateAnalysis,
+    DeviceProfile,
+    ScheduleCandidate,
+    TuningDecision,
+    TuningProblem,
+)
+
+
+class W4A8ScheduleId(IntEnum):
+    """Runtime schedule identifiers decoded by ``humming_gemm_n32``."""
+
+    AUTO = 0
+    SLIDER_BM16_BK128 = 1
+    SLIDER_BM32_BK128 = 2
+    SLIDER_BM64_8KB = 3
+    SLIDER_ADAPT = 4
+    MASKED_SPLITK4_N32 = 5
+    DENSE_SPLITK4_N32 = 6
+    STATIC_BM128_NW4_GN0 = 10
+    STATIC_BM128_NW4_GN1 = 11
+    STATIC_BM128_NW4_GN2 = 12
+    STATIC_BM128_NW4_GN2_STREAM = 13
+    STATIC_BM128_NW8_GN1_STREAM = 14
+    STATIC_BM128_NW8_GN1 = 15
+    SLIDER_BM128_NW4_GN2 = 16
+    SLIDER_BM128_NW8_GN2 = 17
+    STATIC_BM128_NW4_GN4 = 19
+    STATIC_BM256_2X4_GN4 = 20
+    SLIDER_BM256_2X4_GN4 = 21
+    STATIC_BM256_2X4_GN0 = 22
+    INDEXED_SLIDER_NW4 = 30
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class W4A8ScheduleSpec:
+    """Hardware-calibrated execution schedule for HCU N32 W4A8 kernels."""
+
+    schedule_id: W4A8ScheduleId
+    name: str
+    block_m: int
+    block_n: int
+    block_k: int
+    n_waves: int = 4
+    group_n: int = 0
+    ctas_per_cu: int = 0
+    smem_bytes: int = 16384
+    is_persistent: bool = False
+    is_split_k: bool = False
+    use_stream_weights: bool = False
+
+
+W4A8_SCHEDULE_SPECS: dict[W4A8ScheduleId, W4A8ScheduleSpec] = {
+    W4A8ScheduleId.AUTO: W4A8ScheduleSpec(
+        schedule_id=W4A8ScheduleId.AUTO,
+        name="auto",
+        block_m=128,
+        block_n=256,
+        block_k=64,
+    ),
+    W4A8ScheduleId.SLIDER_BM16_BK128: W4A8ScheduleSpec(
+        schedule_id=W4A8ScheduleId.SLIDER_BM16_BK128,
+        name="slider_bm16_bk128",
+        block_m=16,
+        block_n=256,
+        block_k=128,
+        ctas_per_cu=2,
+        smem_bytes=2048,
+        is_persistent=True,
+        use_stream_weights=True,
+    ),
+    W4A8ScheduleId.SLIDER_BM32_BK128: W4A8ScheduleSpec(
+        schedule_id=W4A8ScheduleId.SLIDER_BM32_BK128,
+        name="slider_bm32_bk128",
+        block_m=32,
+        block_n=256,
+        block_k=128,
+        ctas_per_cu=2,
+        smem_bytes=4096,
+        is_persistent=True,
+        use_stream_weights=True,
+    ),
+    W4A8ScheduleId.SLIDER_BM64_8KB: W4A8ScheduleSpec(
+        schedule_id=W4A8ScheduleId.SLIDER_BM64_8KB,
+        name="slider_bm64_8kb",
+        block_m=64,
+        block_n=256,
+        block_k=64,
+        ctas_per_cu=2,
+        smem_bytes=8192,
+        is_persistent=True,
+        use_stream_weights=True,
+    ),
+    W4A8ScheduleId.SLIDER_ADAPT: W4A8ScheduleSpec(
+        schedule_id=W4A8ScheduleId.SLIDER_ADAPT,
+        name="slider_adapt",
+        block_m=64,
+        block_n=256,
+        block_k=64,
+        ctas_per_cu=3,
+        smem_bytes=16384,
+        is_persistent=True,
+    ),
+    W4A8ScheduleId.MASKED_SPLITK4_N32: W4A8ScheduleSpec(
+        schedule_id=W4A8ScheduleId.MASKED_SPLITK4_N32,
+        name="masked_splitk4_n32",
+        block_m=16,
+        block_n=32,
+        block_k=64,
+        ctas_per_cu=0,
+        smem_bytes=2048,
+        is_split_k=True,
+        use_stream_weights=True,
+    ),
+    W4A8ScheduleId.DENSE_SPLITK4_N32: W4A8ScheduleSpec(
+        schedule_id=W4A8ScheduleId.DENSE_SPLITK4_N32,
+        name="dense_splitk4_n32",
+        block_m=16,
+        block_n=32,
+        block_k=64,
+        ctas_per_cu=0,
+        smem_bytes=8192,
+        is_split_k=True,
+        use_stream_weights=True,
+    ),
+    W4A8ScheduleId.STATIC_BM128_NW4_GN0: W4A8ScheduleSpec(
+        schedule_id=W4A8ScheduleId.STATIC_BM128_NW4_GN0,
+        name="static_bm128_nw4_gn0",
+        block_m=128,
+        block_n=256,
+        block_k=64,
+        n_waves=4,
+        group_n=0,
+    ),
+    W4A8ScheduleId.STATIC_BM128_NW4_GN1: W4A8ScheduleSpec(
+        schedule_id=W4A8ScheduleId.STATIC_BM128_NW4_GN1,
+        name="static_bm128_nw4_gn1",
+        block_m=128,
+        block_n=256,
+        block_k=64,
+        n_waves=4,
+        group_n=1,
+    ),
+    W4A8ScheduleId.STATIC_BM128_NW4_GN2: W4A8ScheduleSpec(
+        schedule_id=W4A8ScheduleId.STATIC_BM128_NW4_GN2,
+        name="static_bm128_nw4_gn2",
+        block_m=128,
+        block_n=256,
+        block_k=64,
+        n_waves=4,
+        group_n=2,
+    ),
+    W4A8ScheduleId.STATIC_BM128_NW4_GN2_STREAM: W4A8ScheduleSpec(
+        schedule_id=W4A8ScheduleId.STATIC_BM128_NW4_GN2_STREAM,
+        name="static_bm128_nw4_gn2_stream",
+        block_m=128,
+        block_n=256,
+        block_k=64,
+        n_waves=4,
+        group_n=2,
+        use_stream_weights=True,
+    ),
+    W4A8ScheduleId.STATIC_BM128_NW8_GN1_STREAM: W4A8ScheduleSpec(
+        schedule_id=W4A8ScheduleId.STATIC_BM128_NW8_GN1_STREAM,
+        name="static_bm128_nw8_gn1_stream",
+        block_m=128,
+        block_n=512,
+        block_k=64,
+        n_waves=8,
+        group_n=1,
+        use_stream_weights=True,
+    ),
+    W4A8ScheduleId.STATIC_BM128_NW8_GN1: W4A8ScheduleSpec(
+        schedule_id=W4A8ScheduleId.STATIC_BM128_NW8_GN1,
+        name="static_bm128_nw8_gn1",
+        block_m=128,
+        block_n=512,
+        block_k=64,
+        n_waves=8,
+        group_n=2,
+    ),
+    W4A8ScheduleId.SLIDER_BM128_NW4_GN2: W4A8ScheduleSpec(
+        schedule_id=W4A8ScheduleId.SLIDER_BM128_NW4_GN2,
+        name="slider_bm128_nw4_gn2",
+        block_m=128,
+        block_n=256,
+        block_k=64,
+        n_waves=4,
+        group_n=2,
+        ctas_per_cu=3,
+        is_persistent=True,
+    ),
+    W4A8ScheduleId.SLIDER_BM128_NW8_GN2: W4A8ScheduleSpec(
+        schedule_id=W4A8ScheduleId.SLIDER_BM128_NW8_GN2,
+        name="slider_bm128_nw8_gn2",
+        block_m=128,
+        block_n=512,
+        block_k=64,
+        n_waves=8,
+        group_n=2,
+        ctas_per_cu=1,
+        is_persistent=True,
+    ),
+    W4A8ScheduleId.STATIC_BM128_NW4_GN4: W4A8ScheduleSpec(
+        schedule_id=W4A8ScheduleId.STATIC_BM128_NW4_GN4,
+        name="static_bm128_nw4_gn4",
+        block_m=128,
+        block_n=256,
+        block_k=64,
+        n_waves=4,
+        group_n=4,
+    ),
+    W4A8ScheduleId.STATIC_BM256_2X4_GN4: W4A8ScheduleSpec(
+        schedule_id=W4A8ScheduleId.STATIC_BM256_2X4_GN4,
+        name="static_bm256_2x4_gn4",
+        block_m=256,
+        block_n=256,
+        block_k=64,
+        n_waves=8,
+        group_n=4,
+        smem_bytes=32768,
+    ),
+    W4A8ScheduleId.SLIDER_BM256_2X4_GN4: W4A8ScheduleSpec(
+        schedule_id=W4A8ScheduleId.SLIDER_BM256_2X4_GN4,
+        name="slider_bm256_2x4_gn4",
+        block_m=256,
+        block_n=256,
+        block_k=64,
+        n_waves=8,
+        group_n=4,
+        ctas_per_cu=1,
+        smem_bytes=32768,
+        is_persistent=True,
+    ),
+    W4A8ScheduleId.STATIC_BM256_2X4_GN0: W4A8ScheduleSpec(
+        schedule_id=W4A8ScheduleId.STATIC_BM256_2X4_GN0,
+        name="static_bm256_2x4_gn0",
+        block_m=256,
+        block_n=256,
+        block_k=64,
+        n_waves=8,
+        group_n=0,
+        smem_bytes=32768,
+    ),
+    W4A8ScheduleId.INDEXED_SLIDER_NW4: W4A8ScheduleSpec(
+        schedule_id=W4A8ScheduleId.INDEXED_SLIDER_NW4,
+        name="indexed_slider_nw4",
+        block_m=64,
+        block_n=256,
+        block_k=64,
+        n_waves=4,
+        ctas_per_cu=3,
+        is_persistent=True,
+    ),
+}
+
+
+# Each entry is a tuple of (max_m_per_expert_inclusive, schedule_id, ctas_per_cu).
+# Empirically calibrated on gfx936 (80 CUs, 8 MB L2, 64 KB LDS).
+W4A8PolicyBuckets = tuple[tuple[int, W4A8ScheduleId, int], ...]
+_INF_M = 1 << 30
+
+GFX936_W4A8_CONTIGUOUS_TABLE: dict[tuple[int, int, int], W4A8PolicyBuckets] = {
+    (64, 4096, 4096): (
+        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 2),
+        (28, W4A8ScheduleId.SLIDER_BM32_BK128, 2),
+        (64, W4A8ScheduleId.SLIDER_BM64_8KB, 2),
+        (128, W4A8ScheduleId.SLIDER_BM128_NW4_GN2, 3),
+        (320, W4A8ScheduleId.STATIC_BM128_NW4_GN1, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (64, 4096, 2048): (
+        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 2),
+        (28, W4A8ScheduleId.SLIDER_BM32_BK128, 2),
+        (64, W4A8ScheduleId.SLIDER_BM64_8KB, 2),
+        (128, W4A8ScheduleId.SLIDER_BM128_NW4_GN2, 3),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN1, 0),
+    ),
+    (32, 4096, 4096): (
+        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 2),
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 2),
+        (64, W4A8ScheduleId.STATIC_BM128_NW8_GN1, 0),
+        (192, W4A8ScheduleId.STATIC_BM128_NW4_GN1, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (64, 7168, 2048): (
+        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 2),
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 2),
+        (64, W4A8ScheduleId.SLIDER_BM64_8KB, 2),
+        (160, W4A8ScheduleId.STATIC_BM128_NW4_GN2_STREAM, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN1, 0),
+    ),
+    (64, 2048, 7168): (
+        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 2),
+        (64, W4A8ScheduleId.SLIDER_BM32_BK128, 3),
+        (160, W4A8ScheduleId.SLIDER_BM128_NW4_GN2, 4),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW8_GN1, 0),
+    ),
+    (8, 14336, 4096): (
+        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 2),
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 2),
+        (64, W4A8ScheduleId.SLIDER_BM64_8KB, 2),
+        (160, W4A8ScheduleId.SLIDER_BM128_NW4_GN2, 3),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN4, 0),
+    ),
+    (8, 4096, 14336): (
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 2),
+        (64, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW8_GN1, 0),
+    ),
+}
+
+GFX936_W4A8_MASKED_TABLE: dict[tuple[int, int, int], W4A8PolicyBuckets] = {
+    (64, 4096, 4096): (
+        (16, W4A8ScheduleId.MASKED_SPLITK4_N32, 0),
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 2),
+        (128, W4A8ScheduleId.SLIDER_BM128_NW4_GN2, 3),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (64, 4096, 2048): (
+        (16, W4A8ScheduleId.MASKED_SPLITK4_N32, 0),
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 2),
+        (128, W4A8ScheduleId.SLIDER_BM128_NW4_GN2, 3),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (32, 4096, 4096): (
+        (8, W4A8ScheduleId.MASKED_SPLITK4_N32, 0),
+        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 2),
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 2),
+        (64, W4A8ScheduleId.STATIC_BM128_NW8_GN1, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+}
+
+GFX936_W4A8_DENSE_TABLE: dict[tuple[int, int], W4A8PolicyBuckets] = {
+    (4096, 4096): (
+        (128, W4A8ScheduleId.DENSE_SPLITK4_N32, 0),
+        (512, W4A8ScheduleId.STATIC_BM128_NW4_GN4, 0),
+        (1024, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+        (2048, W4A8ScheduleId.STATIC_BM256_2X4_GN0, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (4096, 2048): (
+        (128, W4A8ScheduleId.DENSE_SPLITK4_N32, 0),
+        (512, W4A8ScheduleId.STATIC_BM128_NW4_GN1, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (14336, 4096): (
+        (16, W4A8ScheduleId.DENSE_SPLITK4_N32, 0),
+        (128, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+        (1024, W4A8ScheduleId.STATIC_BM128_NW4_GN1, 0),
+        (2048, W4A8ScheduleId.STATIC_BM128_NW4_GN2, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN4, 0),
+    ),
+    (4096, 14336): (
+        (32, W4A8ScheduleId.DENSE_SPLITK4_N32, 0),
+        (128, W4A8ScheduleId.SLIDER_BM32_BK128, 2),
+        (512, W4A8ScheduleId.STATIC_BM128_NW4_GN1, 0),
+        (2048, W4A8ScheduleId.STATIC_BM128_NW8_GN1, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM256_2X4_GN0, 0),
+    ),
+    (7168, 2048): (
+        (64, W4A8ScheduleId.DENSE_SPLITK4_N32, 0),
+        (256, W4A8ScheduleId.STATIC_BM128_NW4_GN4, 0),
+        (2048, W4A8ScheduleId.STATIC_BM128_NW4_GN1, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (2048, 7168): (
+        (128, W4A8ScheduleId.DENSE_SPLITK4_N32, 0),
+        (1024, W4A8ScheduleId.STATIC_BM128_NW4_GN4, 0),
+        (2048, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+        (4096, W4A8ScheduleId.STATIC_BM128_NW8_GN1, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+}
+
+GFX936_W4A8_INDEXED_TABLE: dict[tuple[int, int, int], W4A8PolicyBuckets] = {
+    (64, 4096, 4096): ((_INF_M, W4A8ScheduleId.INDEXED_SLIDER_NW4, 3),),
+    (64, 4096, 2048): ((_INF_M, W4A8ScheduleId.INDEXED_SLIDER_NW4, 3),),
+    (64, 7168, 2048): ((_INF_M, W4A8ScheduleId.INDEXED_SLIDER_NW4, 3),),
+    (64, 2048, 7168): ((_INF_M, W4A8ScheduleId.INDEXED_SLIDER_NW4, 3),),
+}
+
+
+# 64-CU W4A8 policy tables for gfx938 (nmz, 64 CUs, 8 MB L2, 64 KB LDS).
+GFX938_W4A8_CONTIGUOUS_TABLE: dict[tuple[int, int, int], W4A8PolicyBuckets] = {
+    (64, 4096, 4096): (
+        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 2),
+        (28, W4A8ScheduleId.SLIDER_BM32_BK128, 2),
+        (64, W4A8ScheduleId.SLIDER_BM64_8KB, 2),
+        (128, W4A8ScheduleId.SLIDER_BM128_NW4_GN2, 3),
+        (320, W4A8ScheduleId.STATIC_BM128_NW4_GN1, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (64, 4096, 2048): (
+        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 2),
+        (28, W4A8ScheduleId.SLIDER_BM32_BK128, 2),
+        (64, W4A8ScheduleId.SLIDER_BM64_8KB, 2),
+        (128, W4A8ScheduleId.SLIDER_BM128_NW4_GN2, 3),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN1, 0),
+    ),
+    (32, 4096, 4096): (
+        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 2),
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 2),
+        (64, W4A8ScheduleId.STATIC_BM128_NW8_GN1, 0),
+        (192, W4A8ScheduleId.STATIC_BM128_NW4_GN1, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (64, 7168, 2048): (
+        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 2),
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 2),
+        (64, W4A8ScheduleId.SLIDER_BM64_8KB, 2),
+        (160, W4A8ScheduleId.STATIC_BM128_NW4_GN2_STREAM, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN1, 0),
+    ),
+    (64, 2048, 7168): (
+        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 2),
+        (64, W4A8ScheduleId.SLIDER_BM32_BK128, 3),
+        (160, W4A8ScheduleId.SLIDER_BM128_NW4_GN2, 4),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW8_GN1, 0),
+    ),
+    (8, 14336, 4096): (
+        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 2),
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 2),
+        (64, W4A8ScheduleId.SLIDER_BM64_8KB, 2),
+        (160, W4A8ScheduleId.SLIDER_BM128_NW4_GN2, 3),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN4, 0),
+    ),
+    (8, 4096, 14336): (
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 2),
+        (64, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW8_GN1, 0),
+    ),
+}
+
+GFX938_W4A8_MASKED_TABLE: dict[tuple[int, int, int], W4A8PolicyBuckets] = {
+    (64, 4096, 4096): (
+        (16, W4A8ScheduleId.MASKED_SPLITK4_N32, 0),
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 2),
+        (128, W4A8ScheduleId.SLIDER_BM128_NW4_GN2, 3),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (64, 4096, 2048): (
+        (16, W4A8ScheduleId.MASKED_SPLITK4_N32, 0),
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 2),
+        (128, W4A8ScheduleId.SLIDER_BM128_NW4_GN2, 3),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (32, 4096, 4096): (
+        (8, W4A8ScheduleId.MASKED_SPLITK4_N32, 0),
+        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 2),
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 2),
+        (64, W4A8ScheduleId.STATIC_BM128_NW8_GN1, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+}
+
+GFX938_W4A8_DENSE_TABLE: dict[tuple[int, int], W4A8PolicyBuckets] = {
+    (4096, 4096): (
+        (128, W4A8ScheduleId.DENSE_SPLITK4_N32, 0),
+        (512, W4A8ScheduleId.STATIC_BM128_NW4_GN4, 0),
+        (1024, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+        (2048, W4A8ScheduleId.STATIC_BM256_2X4_GN0, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (4096, 2048): (
+        (128, W4A8ScheduleId.DENSE_SPLITK4_N32, 0),
+        (512, W4A8ScheduleId.STATIC_BM128_NW4_GN1, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (14336, 4096): (
+        (16, W4A8ScheduleId.DENSE_SPLITK4_N32, 0),
+        (128, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+        (1024, W4A8ScheduleId.STATIC_BM128_NW4_GN1, 0),
+        (2048, W4A8ScheduleId.STATIC_BM128_NW4_GN2, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN4, 0),
+    ),
+    (4096, 14336): (
+        (32, W4A8ScheduleId.DENSE_SPLITK4_N32, 0),
+        (128, W4A8ScheduleId.SLIDER_BM32_BK128, 2),
+        (512, W4A8ScheduleId.STATIC_BM128_NW4_GN1, 0),
+        (2048, W4A8ScheduleId.STATIC_BM128_NW8_GN1, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM256_2X4_GN0, 0),
+    ),
+    (7168, 2048): (
+        (64, W4A8ScheduleId.DENSE_SPLITK4_N32, 0),
+        (256, W4A8ScheduleId.STATIC_BM128_NW4_GN4, 0),
+        (2048, W4A8ScheduleId.STATIC_BM128_NW4_GN1, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (2048, 7168): (
+        (128, W4A8ScheduleId.DENSE_SPLITK4_N32, 0),
+        (1024, W4A8ScheduleId.STATIC_BM128_NW4_GN4, 0),
+        (2048, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+        (4096, W4A8ScheduleId.STATIC_BM128_NW8_GN1, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+}
+
+GFX938_W4A8_INDEXED_TABLE: dict[tuple[int, int, int], W4A8PolicyBuckets] = {
+    (64, 4096, 4096): ((_INF_M, W4A8ScheduleId.INDEXED_SLIDER_NW4, 3),),
+    (64, 4096, 2048): ((_INF_M, W4A8ScheduleId.INDEXED_SLIDER_NW4, 3),),
+    (64, 7168, 2048): ((_INF_M, W4A8ScheduleId.INDEXED_SLIDER_NW4, 3),),
+    (64, 2048, 7168): ((_INF_M, W4A8ScheduleId.INDEXED_SLIDER_NW4, 3),),
+}
+
+
+def _lookup_bucket(buckets: W4A8PolicyBuckets, m_per_expert: int) -> tuple[W4A8ScheduleId, int]:
+    for max_m, sched_id, ctas_per_cu in buckets:
+        if m_per_expert <= max_m:
+            return sched_id, ctas_per_cu
+    return buckets[-1][1], buckets[-1][2]
+
+
+def _clamp_persistent_ctas(
+    sched_id: W4A8ScheduleId,
+    ctas_per_cu: int,
+    cu_count: int,
+    experts: int,
+    n: int,
+    m_per_expert: int,
+) -> int:
+    if ctas_per_cu <= 0 or cu_count <= 0:
+        return 0
+    spec = W4A8_SCHEDULE_SPECS[sched_id]
+    n_blocks = max(1, (n + spec.block_n - 1) // spec.block_n)
+    m_tiles_est = max(1, (m_per_expert + spec.block_m - 1) // spec.block_m)
+    max_useful_tasks = max(cu_count, experts * m_tiles_est * n_blocks)
+    return max(1, min(65535, ctas_per_cu * cu_count, max_useful_tasks))
+
+
+def _normalize_gemm_type(gemm_type: str | GemmType | None, num_experts: int) -> GemmType:
+    if isinstance(gemm_type, GemmType):
+        return gemm_type
+    if gemm_type is not None:
+        return GemmType(gemm_type)
+    return GemmType.GROUPED_MASKED if num_experts else GemmType.DENSE
+
+
+def _is_w4a8_n32_candidate(layer_config: LayerConfig) -> bool:
+    return (
+        layer_config.a_dtype == dtypes.int8
+        and layer_config.b_dtype in (dtypes.uint4, dtypes.float4e0m3)
+        and layer_config.is_token_input_scale
+        and layer_config.is_channel_weight_scale
+        and layer_config.as_dtype == dtypes.float32
+        and not layer_config.has_zero_point
+        and not layer_config.has_bias
+        and not (layer_config.is_tensor_weight_scale_2 or layer_config.is_channel_weight_scale_2)
+    )
 
 
 class HCUHeuristics(DeviceHeuristics):
+    """Base heuristics and tuning policy interface for Hygon HCU architectures."""
+
+    hip_arch: str = ""
+    max_smem_size: int = 64 * 1024
+    wave_size: int = 64
+    default_cu_count: int = 80
+    l2_cache_size_mb: float = 8.0
+    hbm_bandwidth_gbps: float = 1843.2
+    mmac_tops: dict[str, float] = {
+        "int8": 884.7,
+        "int4": 1769.4,
+        "float16": 221.2,
+        "bfloat16": 221.2,
+    }
     b16_allowed_dtypes = [dtypes.float16, dtypes.bfloat16]
     b8_allowed_dtypes = [dtypes.int8]
+    b4_allowed_dtypes: list[dtypes.DataType] = []
+    supports_scale_mmac: bool = False
     masked_w4a8_shapes: frozenset[tuple[int, int]] = frozenset()
+
+    @classmethod
+    def get_device_profile(cls, *, include_grid_size: bool = True) -> DeviceProfile:
+        num_cus = cls.default_cu_count
+        max_smem = cls.max_smem_size
+        max_threads = 2560
+        max_regs = 196608
+        name = cls.hip_arch or "hcu"
+        if current_device is not None and getattr(current_device, "hip_arch", None):
+            name = current_device.hip_arch
+            if current_device.sm_count > 0:
+                num_cus = current_device.sm_count
+            if current_device.max_smem_size_kb > 0:
+                max_smem = int(current_device.max_smem_size_kb * 1024)
+            if current_device.max_threads_per_sm > 0:
+                max_threads = current_device.max_threads_per_sm
+            if current_device.max_registers_per_sm > 0:
+                max_regs = current_device.max_registers_per_sm
+        return DeviceProfile(
+            name=name,
+            sm_version=0,
+            num_sms=num_cus if include_grid_size else None,
+            max_smem_size=max_smem,
+            max_threads_per_sm=max_threads,
+            max_registers_per_sm=max_regs,
+        )
 
     @classmethod
     def supports_masked_w4a8_split_k(cls, experts: int, n: int, k: int) -> bool:
@@ -22,7 +619,7 @@ class HCUHeuristics(DeviceHeuristics):
         return experts >= 1 and n > 0 and n % 512 == 0 and k > 0 and k % 256 == 0
 
     @staticmethod
-    def supports_mxfp8_panel(layer_config) -> bool:
+    def supports_mxfp8_panel(layer_config: LayerConfig) -> bool:
         has_fp8_operands = (
             layer_config.a_dtype == dtypes.float8e4m3
             and layer_config.b_dtype == dtypes.float8e4m3
@@ -38,42 +635,65 @@ class HCUHeuristics(DeviceHeuristics):
         return has_fp8_operands and has_mx_scales and not layer_config.has_zero_point
 
     @staticmethod
-    def use_integer_mmac(layer_config):
-        a, b = layer_config.a_dtype, layer_config.b_dtype
+    def use_integer_mmac(layer_config: LayerConfig) -> bool:
+        a_dtype, b_dtype = layer_config.a_dtype, layer_config.b_dtype
         k = layer_config.shape_k - layer_config.pad_shape_k
         group_k = math.gcd(
             layer_config.weight_scale_group_size or k, layer_config.input_scale_group_size or k
         )
         if group_k > (2**31 - 1) // 16384:
             return False
-        if a.is_integer_type and b in (dtypes.float4e2m1, dtypes.float4e0m3):
+        if a_dtype.is_integer_type and b_dtype in (dtypes.float4e2m1, dtypes.float4e0m3):
             return not layer_config.has_zero_point
         return (
-            a.is_integer_type
-            and b.is_integer_type
+            a_dtype.is_integer_type
+            and b_dtype.is_integer_type
             and not layer_config.is_fp_zero_point
-            and (not layer_config.has_zero_point or b.num_bits < 8)
+            and (not layer_config.has_zero_point or b_dtype.num_bits < 8)
         )
 
     @classmethod
-    def use_fp8_mmac(cls, a, b, has_zero_point=False, use_f16_accum=False):
+    def use_fp8_mmac(
+        cls,
+        a: dtypes.DataType,
+        b: dtypes.DataType,
+        has_zero_point: bool = False,
+        use_f16_accum: bool = False,
+    ) -> bool:
         if has_zero_point or use_f16_accum or a not in (dtypes.float8e4m3, dtypes.float8e5m2):
             return False
         if a not in cls.b8_allowed_dtypes:
             return False
-        return b in (dtypes.float8e4m3, dtypes.float8e5m2, dtypes.float4e2m1, dtypes.float4e0m3, dtypes.uint4)
+        return b in (
+            dtypes.float8e4m3,
+            dtypes.float8e5m2,
+            dtypes.float4e2m1,
+            dtypes.float4e0m3,
+            dtypes.uint4,
+        )
 
     @staticmethod
-    def grouped_row_blocks(total_rows, experts):
+    def grouped_row_blocks(total_rows: int, experts: int) -> int:
         return max(1, min(1024, (total_rows + 16 * experts - 1) // (16 * experts)))
 
     @staticmethod
-    def mixed_block_n(block_shape):
+    def mixed_block_n(block_shape: tuple[int, int, int]) -> int:
         width = block_shape[1]
         return width if width in (16, 32) else 64
 
     @staticmethod
-    def integer_panel_config(mode, n, experts, activation_bits, group_k, rows_hint, fp16, half_accum, compact_scale, cus):
+    def integer_panel_config(
+        mode: int,
+        n: int,
+        experts: int,
+        activation_bits: int,
+        group_k: int,
+        rows_hint: int,
+        fp16: bool,
+        half_accum: bool,
+        compact_scale: bool,
+        cus: int,
+    ) -> tuple[int, int, int]:
         """Return waves per block, persistent blocks and 16-column tiles per wave."""
         if mode != 1 or experts > 64 or n % 32 or half_accum or (activation_bits == 16 and group_k != 32):
             return 4, 4 * cus, 1
@@ -95,59 +715,627 @@ class HCUHeuristics(DeviceHeuristics):
         return 2, (8 if 0 < rows_hint <= 8 else 16) * cus, 2
 
     @classmethod
-    def small_m_limit(cls, layer_config):
+    def mxfp8_panel_config(cls, rows_hint: int, n: int, experts: int, cus: int) -> tuple[int, int, int]:
+        """Return waves per block, persistent blocks, and N tiles for MXFP8 panels."""
+        n_tiles = max(1, n // 64)
+        if 0 < rows_hint <= 16 * max(1, experts):
+            return 4, min(4 * cus, n_tiles * max(1, experts)), 2
+        return 4, 2 * cus, 4
+
+    @classmethod
+    def resolve_w4a8_persistent_ctas(
+        cls,
+        schedule_id: int,
+        *,
+        gemm_type: str,
+        experts: int,
+        n: int,
+        rows: int,
+        valid_shape_m: int = 0,
+        cu_count: int | None = None,
+    ) -> int:
+        try:
+            sched = W4A8ScheduleId(int(schedule_id))
+        except ValueError:
+            return 0
+        spec = W4A8_SCHEDULE_SPECS.get(sched)
+        if spec is None or not spec.is_persistent or spec.ctas_per_cu <= 0:
+            return 0
+        cus = cu_count if (cu_count and cu_count > 0) else cls.default_cu_count
+        if gemm_type == "indexed":
+            return max(1, min(65535, spec.ctas_per_cu * cus))
+        eff_experts = max(1, experts) if gemm_type != "dense" else 1
+        eff_rows = valid_shape_m if valid_shape_m > 0 else rows
+        m_per_expert = max(1, (eff_rows + eff_experts - 1) // eff_experts)
+        return _clamp_persistent_ctas(sched, spec.ctas_per_cu, cus, eff_experts, n, m_per_expert)
+
+    @classmethod
+    def _select_analytical_w4a8_schedule(
+        cls,
+        *,
+        gemm_type: str,
+        experts: int,
+        n: int,
+        k: int,
+        m_per_expert: int,
+        block_size: int,
+        cu_count: int,
+    ) -> tuple[W4A8ScheduleId, int]:
+        if gemm_type == "indexed":
+            if block_size in (16, 32, 64, 128) and k % 256 == 0:
+                return W4A8ScheduleId.INDEXED_SLIDER_NW4, 3 * cu_count
+            return W4A8ScheduleId.AUTO, 0
+
+        if gemm_type == "dense" and m_per_expert <= 64:
+            return W4A8ScheduleId.DENSE_SPLITK4_N32, 0
+
+        if gemm_type == "grouped_masked" and m_per_expert <= 16 and experts <= 64 and n == 4096 and k >= 2048:
+            return W4A8ScheduleId.MASKED_SPLITK4_N32, 0
+
+        if m_per_expert <= 16:
+            return W4A8ScheduleId.SLIDER_BM16_BK128, _clamp_persistent_ctas(
+                W4A8ScheduleId.SLIDER_BM16_BK128, 2, cu_count, experts, n, m_per_expert
+            )
+        if m_per_expert <= 32:
+            return W4A8ScheduleId.SLIDER_BM32_BK128, _clamp_persistent_ctas(
+                W4A8ScheduleId.SLIDER_BM32_BK128, 2, cu_count, experts, n, m_per_expert
+            )
+        if m_per_expert <= 64:
+            if k > 4096 and n <= 4096:
+                return W4A8ScheduleId.STATIC_BM128_NW8_GN1_STREAM, 0
+            return W4A8ScheduleId.SLIDER_BM64_8KB, _clamp_persistent_ctas(
+                W4A8ScheduleId.SLIDER_BM64_8KB, 2, cu_count, experts, n, m_per_expert
+            )
+        if m_per_expert <= 128:
+            if gemm_type == "grouped_contiguous" and experts * (n // 256) <= 12 * cu_count:
+                return W4A8ScheduleId.SLIDER_BM128_NW4_GN2, _clamp_persistent_ctas(
+                    W4A8ScheduleId.SLIDER_BM128_NW4_GN2, 3, cu_count, experts, n, m_per_expert
+                )
+            if k > 4096:
+                return W4A8ScheduleId.STATIC_BM128_NW8_GN1_STREAM, 0
+            return W4A8ScheduleId.SLIDER_BM64_8KB, _clamp_persistent_ctas(
+                W4A8ScheduleId.SLIDER_BM64_8KB, 3, cu_count, experts, n, m_per_expert
+            )
+
+        if gemm_type == "dense":
+            if k >= 8192 and m_per_expert >= 4096 and n <= 4096:
+                return W4A8ScheduleId.STATIC_BM256_2X4_GN0, 0
+            if k >= 7168 and m_per_expert >= 1024:
+                return W4A8ScheduleId.STATIC_BM128_NW8_GN1, 0
+            if n >= 8192 and m_per_expert >= 2048:
+                return W4A8ScheduleId.STATIC_BM128_NW4_GN4, 0
+            return W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0
+
+        if k > 4096:
+            return W4A8ScheduleId.STATIC_BM128_NW8_GN1, 0
+        # Fit active B-panels inside the shared L2 budget (60% of L2).
+        l2_budget_bytes = int(cls.l2_cache_size_mb * 1024 * 1024 * 0.6)
+        panel_bytes = 256 * k // 2
+        if panel_bytes * 4 <= l2_budget_bytes and m_per_expert >= 384:
+            return W4A8ScheduleId.STATIC_BM128_NW4_GN2, 0
+        if experts <= 32:
+            return W4A8ScheduleId.STATIC_BM128_NW4_GN1, 0
+        return W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0
+
+    @classmethod
+    @functools.lru_cache(maxsize=4096)
+    def select_w4a8_n32_schedule(
+        cls,
+        *,
+        gemm_type: str,
+        experts: int,
+        n: int,
+        k: int,
+        rows: int,
+        valid_shape_m: int = 0,
+        block_size: int = 1,
+        cu_count: int = 80,
+    ) -> tuple[int, int]:
+        """Select ``(schedule_id, persistent_ctas)`` for HCU N32 W4A8 kernels."""
+        if not cls.supports_w4a8_n32(experts, n, k):
+            return int(W4A8ScheduleId.AUTO), 0
+
+        cu_count = max(1, cu_count or cls.default_cu_count)
+        if gemm_type == "indexed":
+            sched_id, ctas_per_cu = cls._lookup_indexed_policy(experts, n, k, rows, block_size, cu_count)
+            return int(sched_id), ctas_per_cu
+
+        if gemm_type == "grouped_masked" and valid_shape_m <= 0:
+            capacity = max(1, rows // max(1, experts))
+            if capacity <= 8 and experts <= 64 and n == 4096 and k >= 2048:
+                return int(W4A8ScheduleId.MASKED_SPLITK4_N32), 0
+            if capacity <= 16:
+                return int(W4A8ScheduleId.SLIDER_BM16_BK128), _clamp_persistent_ctas(
+                    W4A8ScheduleId.SLIDER_BM16_BK128, 2, cu_count, experts, n, capacity
+                )
+            if capacity <= 32:
+                return int(W4A8ScheduleId.SLIDER_BM32_BK128), _clamp_persistent_ctas(
+                    W4A8ScheduleId.SLIDER_BM32_BK128, 2, cu_count, experts, n, capacity
+                )
+            return int(W4A8ScheduleId.SLIDER_ADAPT), _clamp_persistent_ctas(
+                W4A8ScheduleId.SLIDER_ADAPT, 3, cu_count, experts, n, capacity
+            )
+
+        effective_rows = valid_shape_m if valid_shape_m > 0 else rows
+        m_per_expert = max(1, math.ceil(max(1, effective_rows) / max(1, experts)))
+        sched_id, persistent_ctas = cls._lookup_policy(
+            gemm_type=gemm_type,
+            experts=experts,
+            n=n,
+            k=k,
+            m_per_expert=m_per_expert,
+            block_size=block_size,
+            cu_count=cu_count,
+        )
+        return int(sched_id), persistent_ctas
+
+    @classmethod
+    def _lookup_indexed_policy(
+        cls,
+        experts: int,
+        n: int,
+        k: int,
+        rows: int,
+        block_size: int,
+        cu_count: int,
+    ) -> tuple[W4A8ScheduleId, int]:
+        if block_size in (16, 32, 64, 128) and k % 256 == 0:
+            return W4A8ScheduleId.INDEXED_SLIDER_NW4, 3 * cu_count
+        return W4A8ScheduleId.AUTO, 0
+
+    @classmethod
+    def _lookup_policy(
+        cls,
+        *,
+        gemm_type: str,
+        experts: int,
+        n: int,
+        k: int,
+        m_per_expert: int,
+        block_size: int,
+        cu_count: int,
+    ) -> tuple[W4A8ScheduleId, int]:
+        sched_id, ctas_per_cu = cls._select_analytical_w4a8_schedule(
+            gemm_type=gemm_type,
+            experts=experts,
+            n=n,
+            k=k,
+            m_per_expert=m_per_expert,
+            block_size=block_size,
+            cu_count=cu_count,
+        )
+        ctas = _clamp_persistent_ctas(sched_id, ctas_per_cu, cu_count, experts, n, m_per_expert)
+        return sched_id, ctas
+
+    @classmethod
+    def select_masked_w4a8_mode(cls, layer_config: LayerConfig, shape_m: int) -> bool:
+        """Return whether masked Gate+Up should use the shared activation LDS kernel."""
+        n = layer_config.shape_n - layer_config.pad_shape_n
+        k = layer_config.shape_k - layer_config.pad_shape_k
+        experts = layer_config.num_experts or 1
+        return (
+            cls.supports_masked_w4a8_split_k(experts, n, k)
+            and k == 4096
+            and shape_m <= 16 * experts
+        )
+
+    @classmethod
+    def small_m_limit(cls, layer_config: LayerConfig) -> int:
         return 0
 
     @classmethod
-    def get_config(cls, layer_config, shape_m, use_f16_accum=False, **options):
-        native_fp8 = cls.use_fp8_mmac(
+    def _m_bucket_boundaries(cls, layer_config: LayerConfig, gemm_type: GemmType) -> list[int]:
+        experts = layer_config.num_experts or 1
+        limit = cls.small_m_limit(layer_config)
+        if not (_is_w4a8_n32_candidate(layer_config) and cls.supports_w4a8_n32(
+            experts,
+            layer_config.shape_n - layer_config.pad_shape_n,
+            layer_config.shape_k - layer_config.pad_shape_k,
+        )):
+            return [limit] if limit > 0 else []
+
+        if gemm_type == GemmType.INDEXED:
+            return []
+        if gemm_type == GemmType.DENSE:
+            raw_bounds = [16, 32, 64, 128, 512, 2048]
+        else:
+            raw_bounds = [m * experts for m in (4, 8, 16, 24, 32, 64, 96, 128, 192, 256, 448)]
+        if limit > 0:
+            raw_bounds.append(limit)
+        return sorted({b for b in raw_bounds if b > 0})
+
+    @classmethod
+    def get_base_config(
+        cls,
+        a_dtype: dtypes.DataType,
+        b_dtype: dtypes.DataType,
+        group_size: int = 0,
+        use_f16_accum: bool = False,
+        use_fused_e8m0_scale: bool = False,
+        gemm_type: GemmType = GemmType.DENSE,
+        shape_k: int = 0,
+    ) -> dict:
+        is_native_fp8 = cls.use_fp8_mmac(a_dtype, b_dtype, False, use_f16_accum)
+        is_int_operands = a_dtype.is_integer_type and (
+            b_dtype.is_integer_type or b_dtype in (dtypes.float4e2m1, dtypes.float4e0m3)
+        )
+        tile_k = 32 if (is_int_operands or is_native_fp8) else 16
+        return {
+            "block_shape": (16, 64, tile_k),
+            "warp_shape": (16, 16, tile_k),
+            "mma_type": "mmac",
+            "num_stages": 2,
+            "num_ctas_per_sm": 1,
+            "use_f16_accum": use_f16_accum,
+            "use_stream_k": False,
+            "use_gate_lds": False,
+            "hcu_w4a8_schedule": 0,
+            "hcu_persistent_ctas": 0,
+        }
+
+    @classmethod
+    def get_config(
+        cls,
+        layer_config: LayerConfig,
+        shape_m: int,
+        use_f16_accum: bool = False,
+        use_batch_invariant: bool = False,
+        gemm_type: str | GemmType | None = None,
+        use_m_major_input_scale: bool = False,
+        **options,
+    ) -> dict:
+        del use_batch_invariant, use_m_major_input_scale, options
+        resolved_gemm = _normalize_gemm_type(gemm_type, layer_config.num_experts or 0)
+        is_native_fp8 = cls.use_fp8_mmac(
             layer_config.a_dtype, layer_config.b_dtype, layer_config.has_zero_point, use_f16_accum
         )
         is_mxfp8 = not use_f16_accum and cls.supports_mxfp8_panel(layer_config)
-        tile_k = 32 if cls.use_integer_mmac(layer_config) or native_fp8 or is_mxfp8 else 16
-        block_n = 16 if 0 < shape_m <= cls.small_m_limit(layer_config) else 64
+        is_int_mmac = cls.use_integer_mmac(layer_config)
+        tile_k = 32 if (is_int_mmac or is_native_fp8 or is_mxfp8) else 16
+
+        n = layer_config.shape_n - layer_config.pad_shape_n
+        k = layer_config.shape_k - layer_config.pad_shape_k
+        experts = layer_config.num_experts or 1
+        effective_m = max(1, shape_m)
+        profile = cls.get_device_profile(include_grid_size=True)
+        cus = profile.num_sms or cls.default_cu_count
+
+        is_w4a8_n32 = _is_w4a8_n32_candidate(layer_config) and cls.supports_w4a8_n32(experts, n, k)
+        if is_w4a8_n32:
+            # When gemm_type is omitted on an MoE layer, keep block_shape[0]=16
+            # so indexed callers inferring route_block from block_shape remain safe.
+            query_gemm = resolved_gemm.value
+            block_size = 16
+            sched_id, persistent_ctas = cls.select_w4a8_n32_schedule(
+                gemm_type=query_gemm,
+                experts=experts,
+                n=n,
+                k=k,
+                rows=effective_m,
+                valid_shape_m=effective_m,
+                block_size=block_size,
+                cu_count=cus,
+            )
+            spec = W4A8_SCHEDULE_SPECS.get(W4A8ScheduleId(sched_id), W4A8_SCHEDULE_SPECS[W4A8ScheduleId.AUTO])
+            is_indexed_unknown = resolved_gemm == GemmType.INDEXED or (gemm_type is None and experts > 1)
+            block_m = 16 if is_indexed_unknown else spec.block_m
+            block_n = 64 if is_indexed_unknown else spec.block_n
+            block_k = spec.block_k if (not is_indexed_unknown and spec.block_k >= tile_k) else tile_k
+            return {
+                "block_shape": (block_m, block_n, block_k),
+                "warp_shape": (16, 16, block_k),
+                "mma_type": "mmac",
+                "num_stages": 2,
+                "num_ctas_per_sm": 3 if spec.is_persistent else 4,
+                "use_f16_accum": use_f16_accum,
+                "use_stream_k": False,
+                "use_gate_lds": False,
+                "hcu_w4a8_schedule": sched_id,
+                "hcu_persistent_ctas": persistent_ctas,
+            }
+
+        block_n = 16 if 0 < effective_m <= cls.small_m_limit(layer_config) else 64
+        use_gate_lds = resolved_gemm == GemmType.GROUPED_MASKED and cls.select_masked_w4a8_mode(
+            layer_config, effective_m
+        )
         return {
             "block_shape": (16, block_n, tile_k),
             "warp_shape": (16, 16, tile_k),
             "mma_type": "mmac",
+            "num_stages": 2,
+            "num_ctas_per_sm": 1,
             "use_f16_accum": use_f16_accum,
             "use_stream_k": False,
+            "use_gate_lds": use_gate_lds,
+            "hcu_w4a8_schedule": 0,
+            "hcu_persistent_ctas": 0,
         }
 
     @classmethod
-    def get_configs(cls, layer_config, **options):
-        boundary = cls.small_m_limit(layer_config)
-        configs = []
-        if boundary:
-            configs.append((0, boundary, cls.get_config(layer_config, boundary, **options)))
-        configs.append((boundary, 1 << 30, cls.get_config(layer_config, boundary + 1, **options)))
-        return configs
+    def get_configs(
+        cls,
+        layer_config: LayerConfig,
+        use_f16_accum: bool = False,
+        use_batch_invariant: bool = False,
+        gemm_type: str | GemmType | None = None,
+        use_m_major_input_scale: bool = False,
+        **options,
+    ) -> list[tuple[int, int, dict]]:
+        resolved_gemm = _normalize_gemm_type(gemm_type, layer_config.num_experts or 0)
+        boundaries = cls._m_bucket_boundaries(layer_config, resolved_gemm)
+        points = [0, *boundaries, _INF_M]
+        merged: list[tuple[int, int, dict]] = []
+        for low, high in zip(points[:-1], points[1:], strict=True):
+            probe_m = low + 1 if high == _INF_M else high
+            cfg = cls.get_config(
+                layer_config,
+                probe_m,
+                use_f16_accum=use_f16_accum,
+                use_batch_invariant=use_batch_invariant,
+                gemm_type=gemm_type,
+                use_m_major_input_scale=use_m_major_input_scale,
+                **options,
+            )
+            if merged and merged[-1][2] == cfg:
+                prev_low, _, prev_cfg = merged[-1]
+                merged[-1] = (prev_low, high, prev_cfg)
+            else:
+                merged.append((low, high, cfg))
+        return merged
+
+    @classmethod
+    def get_tuning_decision(
+        cls,
+        layer_config: LayerConfig,
+        shape_m: int,
+        use_f16_accum: bool = False,
+        use_batch_invariant: bool = False,
+        gemm_type: str | GemmType | None = None,
+        use_m_major_input_scale: bool = False,
+    ) -> TuningDecision:
+        resolved_gemm = _normalize_gemm_type(gemm_type, layer_config.num_experts or 0)
+        profile = cls.get_device_profile(include_grid_size=True)
+        problem = TuningProblem(
+            layer_config=layer_config,
+            shape_m=max(1, shape_m),
+            gemm_type=resolved_gemm,
+            device=profile,
+            use_f16_accum=use_f16_accum,
+            use_batch_invariant=use_batch_invariant,
+            use_m_major_input_scale=use_m_major_input_scale,
+        )
+        cfg = cls.get_config(
+            layer_config,
+            shape_m,
+            use_f16_accum=use_f16_accum,
+            use_batch_invariant=use_batch_invariant,
+            gemm_type=gemm_type,
+            use_m_major_input_scale=use_m_major_input_scale,
+        )
+        sched_id = W4A8ScheduleId(cfg.get("hcu_w4a8_schedule", 0))
+        spec = W4A8_SCHEDULE_SPECS.get(sched_id, W4A8_SCHEDULE_SPECS[W4A8ScheduleId.AUTO])
+        candidate_id = (
+            f"{cls.hip_arch}_{resolved_gemm.value}_{spec.name}"
+            if sched_id != W4A8ScheduleId.AUTO
+            else f"{cls.hip_arch}_{resolved_gemm.value}_mmac_b{cfg['block_shape'][1]}k{cfg['block_shape'][2]}"
+        )
+        candidate = ScheduleCandidate(
+            candidate_id=candidate_id,
+            block_shape=cfg["block_shape"],
+            warp_shape=cfg["warp_shape"],
+            use_stream_k=False,
+            use_f16_accum=use_f16_accum,
+            num_stages=cfg.get("num_stages", 2),
+            num_ctas_per_sm=cfg.get("num_ctas_per_sm", 1),
+            use_warp_spec=False,
+            use_tma=False,
+        )
+        n_threads = spec.n_waves * cls.wave_size if sched_id != W4A8ScheduleId.AUTO else (cfg["block_shape"][1] // 16) * cls.wave_size
+        n_tiles = max(1, (layer_config.shape_n - layer_config.pad_shape_n + cfg["block_shape"][1] - 1) // cfg["block_shape"][1])
+        m_tiles = problem.estimate_num_blocks_m(cfg["block_shape"][0])
+        num_tiles = max(1, m_tiles * n_tiles)
+        cus = profile.num_sms or cls.default_cu_count
+        smem_bytes = spec.smem_bytes if sched_id != W4A8ScheduleId.AUTO else 8192
+        cta_limit = max(1, min(profile.max_threads_per_sm // max(1, n_threads), profile.resident_smem_size // max(1, smem_bytes)))
+        analysis = CandidateAnalysis(
+            candidate=candidate,
+            hard_violations=(),
+            resource_violations=(),
+            num_math_threads=n_threads,
+            num_load_threads=0,
+            num_threads=n_threads,
+            smem_size=smem_bytes,
+            num_output_tiles=num_tiles,
+            thread_smem_cta_limit=cta_limit,
+            waves=max(1, (num_tiles + cus * cta_limit - 1) // (cus * cta_limit)),
+        )
+        family = "hcu_w4a8_n32" if sched_id != W4A8ScheduleId.AUTO else "hcu_mmac"
+        reason = (
+            f"arch={problem.device.name} cus={cus} gemm={resolved_gemm.value} "
+            f"m={shape_m} sched={spec.name}(id={int(sched_id)}, ctas={cfg.get('hcu_persistent_ctas', 0)})"
+        )
+        return TuningDecision(
+            problem=problem,
+            family=family,
+            selected=candidate,
+            considered=(analysis,),
+            reason=reason,
+        )
 
 
 class Gfx936Heuristics(HCUHeuristics):
+    """Calibrated heuristics and W4A8 strategy tables for gfx936."""
+
+    hip_arch = "gfx936"
+    default_cu_count = 80
+    l2_cache_size_mb = 8.0
+    hbm_bandwidth_gbps = 1843.2
+    mmac_tops = {"int8": 884.7, "int4": 1769.4, "float16": 221.2, "bfloat16": 221.2}
     masked_w4a8_shapes = frozenset({(4096, 4096), (4096, 2048)})
 
     @classmethod
-    def small_m_limit(cls, layer_config):
+    def _lookup_indexed_policy(
+        cls,
+        experts: int,
+        n: int,
+        k: int,
+        rows: int,
+        block_size: int,
+        cu_count: int,
+    ) -> tuple[W4A8ScheduleId, int]:
+        if block_size in (16, 32, 64, 128) and k % 256 == 0:
+            buckets = GFX936_W4A8_INDEXED_TABLE.get((experts, n, k))
+            if buckets is not None:
+                sched_id, ctas_per_cu = _lookup_bucket(buckets, max(1, rows // max(1, experts)))
+                return sched_id, max(1, ctas_per_cu * cu_count)
+            return W4A8ScheduleId.INDEXED_SLIDER_NW4, 3 * cu_count
+        return W4A8ScheduleId.AUTO, 0
+
+    @classmethod
+    def _lookup_policy(
+        cls,
+        *,
+        gemm_type: str,
+        experts: int,
+        n: int,
+        k: int,
+        m_per_expert: int,
+        block_size: int,
+        cu_count: int,
+    ) -> tuple[W4A8ScheduleId, int]:
+        if gemm_type == "grouped_contiguous":
+            buckets = GFX936_W4A8_CONTIGUOUS_TABLE.get((experts, n, k))
+            if buckets is not None:
+                sched_id, ctas_per_cu = _lookup_bucket(buckets, m_per_expert)
+                return sched_id, _clamp_persistent_ctas(sched_id, ctas_per_cu, cu_count, experts, n, m_per_expert)
+        elif gemm_type == "grouped_masked":
+            buckets = GFX936_W4A8_MASKED_TABLE.get((experts, n, k))
+            if buckets is not None:
+                sched_id, ctas_per_cu = _lookup_bucket(buckets, m_per_expert)
+                return sched_id, _clamp_persistent_ctas(sched_id, ctas_per_cu, cu_count, experts, n, m_per_expert)
+        elif gemm_type == "dense":
+            buckets = GFX936_W4A8_DENSE_TABLE.get((n, k))
+            if buckets is not None:
+                sched_id, ctas_per_cu = _lookup_bucket(buckets, m_per_expert)
+                return sched_id, _clamp_persistent_ctas(sched_id, ctas_per_cu, cu_count, 1, n, m_per_expert)
+
+        return super()._lookup_policy(
+            gemm_type=gemm_type,
+            experts=experts,
+            n=n,
+            k=k,
+            m_per_expert=m_per_expert,
+            block_size=block_size,
+            cu_count=cu_count,
+        )
+
+    @classmethod
+    def small_m_limit(cls, layer_config: LayerConfig) -> int:
         if layer_config.a_dtype != dtypes.int8 or layer_config.b_dtype.num_bits != 4:
             return 0
         if not layer_config.is_group_weight_scale or layer_config.has_zero_point:
             return 0
         n = layer_config.shape_n - layer_config.pad_shape_n
         experts = layer_config.num_experts or 1
-        return 16 * experts if (n + 63) // 64 * experts < current_device.sm_count else 0
+        cus = cls.get_device_profile(include_grid_size=True).num_sms or cls.default_cu_count
+        return 16 * experts if (n + 63) // 64 * experts < cus else 0
 
 
 class Gfx938Heuristics(HCUHeuristics):
+    """Heuristics, 64-CU W4A8 strategy tables, and native FP8 policies for gfx938 (nmz)."""
+
+    hip_arch = "gfx938"
+    default_cu_count = 64
+    l2_cache_size_mb = 8.0
     b8_allowed_dtypes = [dtypes.int8, dtypes.float8e4m3, dtypes.float8e5m2]
+    masked_w4a8_shapes = frozenset({(4096, 4096), (4096, 2048)})
 
     @classmethod
-    def small_m_limit(cls, layer_config):
+    def _lookup_indexed_policy(
+        cls,
+        experts: int,
+        n: int,
+        k: int,
+        rows: int,
+        block_size: int,
+        cu_count: int,
+    ) -> tuple[W4A8ScheduleId, int]:
+        if block_size in (16, 32, 64, 128) and k % 256 == 0:
+            buckets = GFX938_W4A8_INDEXED_TABLE.get((experts, n, k))
+            if buckets is not None:
+                sched_id, ctas_per_cu = _lookup_bucket(buckets, max(1, rows // max(1, experts)))
+                return sched_id, max(1, ctas_per_cu * cu_count)
+            return W4A8ScheduleId.INDEXED_SLIDER_NW4, 3 * cu_count
+        return W4A8ScheduleId.AUTO, 0
+
+    @classmethod
+    def _lookup_policy(
+        cls,
+        *,
+        gemm_type: str,
+        experts: int,
+        n: int,
+        k: int,
+        m_per_expert: int,
+        block_size: int,
+        cu_count: int,
+    ) -> tuple[W4A8ScheduleId, int]:
+        if gemm_type == "grouped_contiguous":
+            buckets = GFX938_W4A8_CONTIGUOUS_TABLE.get((experts, n, k))
+            if buckets is not None:
+                sched_id, ctas_per_cu = _lookup_bucket(buckets, m_per_expert)
+                return sched_id, _clamp_persistent_ctas(sched_id, ctas_per_cu, cu_count, experts, n, m_per_expert)
+        elif gemm_type == "grouped_masked":
+            buckets = GFX938_W4A8_MASKED_TABLE.get((experts, n, k))
+            if buckets is not None:
+                sched_id, ctas_per_cu = _lookup_bucket(buckets, m_per_expert)
+                return sched_id, _clamp_persistent_ctas(sched_id, ctas_per_cu, cu_count, experts, n, m_per_expert)
+        elif gemm_type == "dense":
+            buckets = GFX938_W4A8_DENSE_TABLE.get((n, k))
+            if buckets is not None:
+                sched_id, ctas_per_cu = _lookup_bucket(buckets, m_per_expert)
+                return sched_id, _clamp_persistent_ctas(sched_id, ctas_per_cu, cu_count, 1, n, m_per_expert)
+
+        return super()._lookup_policy(
+            gemm_type=gemm_type,
+            experts=experts,
+            n=n,
+            k=k,
+            m_per_expert=m_per_expert,
+            block_size=block_size,
+            cu_count=cu_count,
+        )
+
+    @classmethod
+    def small_m_limit(cls, layer_config: LayerConfig) -> int:
         if not cls.use_fp8_mmac(layer_config.a_dtype, layer_config.b_dtype, layer_config.has_zero_point):
             return 0
         n = layer_config.shape_n - layer_config.pad_shape_n
         experts = layer_config.num_experts or 1
-        return 16 * experts if (n + 63) // 64 < current_device.sm_count else 0
+        cus = cls.get_device_profile(include_grid_size=True).num_sms or cls.default_cu_count
+        return 16 * experts if (n + 63) // 64 < cus else 0
 
 
-hcu_heuristics_map = {"gfx936": Gfx936Heuristics, "gfx938": Gfx938Heuristics}
+class Gfx946Heuristics(HCUHeuristics):
+    """Extensible heuristics entry point for Hygon gfx946 (ShaoBo)."""
+
+    hip_arch = "gfx946"
+    default_cu_count = 80
+    l2_cache_size_mb = 16.0
+    b8_allowed_dtypes = [dtypes.int8, dtypes.float8e4m3, dtypes.float8e5m2]
+    b4_allowed_dtypes = [dtypes.float4e2m1, dtypes.float4e0m3, dtypes.uint4]
+    supports_scale_mmac = True
+    mmac_tops = {
+        "int8": 1000.0,
+        "int4": 2000.0,
+        "float8e4m3": 1000.0,
+        "float16": 500.0,
+        "bfloat16": 500.0,
+    }
+
+
+hcu_heuristics_map = {
+    "gfx936": Gfx936Heuristics,
+    "gfx938": Gfx938Heuristics,
+    "gfx946": Gfx946Heuristics,
+}

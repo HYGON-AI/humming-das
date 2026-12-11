@@ -219,7 +219,7 @@ def test_mmac_refresh_after_state_and_dtype_changes():
 @pytest.mark.parametrize(
     "count_dtype, out_dtype", [(torch.int32, torch.bfloat16), (torch.int64, torch.float16)]
 )
-def test_x3_masked_k_partition(k, use_gate_lds, count_dtype, out_dtype):
+def test_masked_k_partition(k, use_gate_lds, count_dtype, out_dtype):
     from humming.ops import hip_w4a8_gemm
     from humming.ops.hip_w4a8 import pack_mmac_w4a8
 
@@ -445,3 +445,179 @@ def test_hip_w4a8_general_decode_masked_n32(output_dtype, index_dtype):
             if c > 0:
                 ref[e, :c] = ((a[e, :c].float() @ w_f[e].T) * sa[e, :c, None] * sb[e][None, :]).to(output_dtype)
         torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float16])
+def test_hip_w4a8_sliders_dense_and_indexed_graph(output_dtype):
+    from humming.ops.hip_w4a8 import _pack_layer_w4a8, hip_w4a8_gemm
+
+    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx936":
+        pytest.skip("gfx936 N32 slider path")
+    device = torch.device("cuda")
+    gen = torch.Generator(device=device).manual_seed(4099)
+
+    def unpack(w):
+        shifts = torch.arange(8, dtype=torch.int32) * 4
+        return (((w.cpu().unsqueeze(-1) >> shifts) & 0xF) - 8).reshape(*w.shape[:-1], -1).int()
+
+    # 1. 2D Dense 6D-N32 HummingLayer end-to-end
+    n, k = 512, 256
+    w_dense_raw = torch.randint(-2**31, 2**31 - 1, (n, k // 8), device=device, dtype=torch.int32, generator=gen)
+    w_dense_pack = _pack_layer_w4a8(w_dense_raw)
+    assert w_dense_pack.ndim == 6
+    w_dense_ref = unpack(w_dense_raw)
+    sb_dense = torch.randn((n,), device=device, dtype=torch.float32, generator=gen) * 0.05
+    for m in (7, 33, 130):
+        a = torch.randint(-128, 128, (m, k), device=device, dtype=torch.int8, generator=gen)
+        sa = torch.rand((m,), device=device, dtype=torch.float32, generator=gen) * 0.1
+        expected = ((a.cpu().int() @ w_dense_ref.T).float() * sa.cpu().unsqueeze(-1) * sb_dense.cpu()).to(output_dtype)
+        for sid in (1, 2, 3, 10, 14):
+            out = hip_w4a8_gemm(
+                a, w_dense_pack, sa, sb_dense, gemm_type="dense",
+                output_dtype=output_dtype, weight_format="mmac", schedule_id=sid, persistent_ctas=160,
+            )
+            torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+    # 2. Contiguous CSR sliding-tile schedules (BM16, BM32, BM64, SLIDER_ADAPT, BM128_GN2)
+    e = 6
+    w_raw = torch.randint(-2**31, 2**31 - 1, (e, n, k // 8), device=device, dtype=torch.int32, generator=gen)
+    w_pack = _pack_layer_w4a8(w_raw)
+    w_ref = unpack(w_raw)
+    sb = torch.randn((e, n), device=device, dtype=torch.float32, generator=gen) * 0.05
+    cnts = [0, 5, 19, 37, 0, 72]
+    offs = torch.tensor([0] + torch.tensor(cnts).cumsum(0).tolist(), device=device, dtype=torch.int32)
+    rows = int(offs[-1].item())
+    a = torch.randint(-128, 128, (rows, k), device=device, dtype=torch.int8, generator=gen)
+    sa = torch.rand((rows,), device=device, dtype=torch.float32, generator=gen) * 0.1
+    ref_csr = torch.empty((rows, n), dtype=output_dtype)
+    for exp_i, (s, t) in enumerate(zip(offs[:-1].tolist(), offs[1:].tolist(), strict=True)):
+        if t > s:
+            ref_csr[s:t] = (
+                (a[s:t].cpu().int() @ w_ref[exp_i].T).float() * sa[s:t].cpu().unsqueeze(-1) * sb[exp_i].cpu()
+            ).to(output_dtype)
+    for sid in (1, 2, 3, 4, 10, 11, 12, 13, 16):
+        out = hip_w4a8_gemm(
+            a, w_pack, sa, sb, expert_layout=offs, gemm_type="grouped_contiguous",
+            output_dtype=output_dtype, weight_format="mmac", schedule_id=sid, persistent_ctas=160,
+        )
+        torch.testing.assert_close(out.cpu(), ref_csr, rtol=0, atol=0)
+
+    # 3. Overallocated grouped_masked HIP Graph replay with SLIDER_ADAPT (capacity=160, live <= 90)
+    cap = 160
+    xm = torch.randint(-128, 128, (e, cap, k), device=device, dtype=torch.int8, generator=gen)
+    sm = torch.rand((e, cap), device=device, dtype=torch.float32, generator=gen) * 0.1
+    cnt_buf = torch.zeros((e,), device=device, dtype=torch.int32)
+    out_m = torch.full((e, cap, n), -777, device=device, dtype=output_dtype)
+    hip_w4a8_gemm(
+        xm, w_pack, sm, sb, outputs=out_m, expert_layout=cnt_buf,
+        gemm_type="grouped_masked", output_dtype=output_dtype, weight_format="mmac",
+        schedule_id=4, persistent_ctas=160,
+    )
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        hip_w4a8_gemm(
+            xm, w_pack, sm, sb, outputs=out_m, expert_layout=cnt_buf,
+            gemm_type="grouped_masked", output_dtype=output_dtype, weight_format="mmac",
+            schedule_id=4, persistent_ctas=160,
+        )
+    for live_pat in ([0] * e, [1, 0, 15, 0, 7, 3], [5, 19, 33, 0, 65, 90]):
+        cnt_buf.copy_(torch.tensor(live_pat, dtype=torch.int32))
+        out_m.fill_(-777)
+        graph.replay()
+        actual = out_m.cpu()
+        for exp_i, c_live in enumerate(live_pat):
+            assert (actual[exp_i, c_live:] == -777).all()
+            if c_live > 0:
+                want = (
+                    (xm[exp_i, :c_live].cpu().int() @ w_ref[exp_i].T).float()
+                    * sm[exp_i, :c_live].cpu().unsqueeze(-1)
+                    * sb[exp_i].cpu()
+                ).to(output_dtype)
+                torch.testing.assert_close(actual[exp_i, :c_live], want, rtol=0, atol=0)
+
+    # 4. Indexed LDS-pipelined slider (block_size=64, top_k=2)
+    toks, top_k, blk = 37, 2, 64
+    padded_n = toks * top_k
+    num_blks = (padded_n + blk - 1) // blk + 1
+    ai = torch.randint(-128, 128, (toks, k), device=device, dtype=torch.int8, generator=gen)
+    sai = torch.rand((toks,), device=device, dtype=torch.float32, generator=gen) * 0.1
+    slots = torch.randperm(padded_n, device=device, dtype=torch.int32)
+    sorted_ids = torch.full((num_blks * blk,), -1, device=device, dtype=torch.int32)
+    sorted_ids[:padded_n] = slots
+    expert_ids = torch.tensor([2, 5, 0][:num_blks], device=device, dtype=torch.int32)
+    num_padded = torch.tensor([padded_n], device=device, dtype=torch.int32)
+    out_idx = torch.full((padded_n, n), -777, device=device, dtype=output_dtype)
+    hip_w4a8_gemm(
+        ai, w_pack, sai, sb, outputs=out_idx, gemm_type="indexed",
+        sorted_ids=sorted_ids, expert_ids=expert_ids, num_tokens_padded=num_padded,
+        top_k=top_k, block_size=blk, output_dtype=output_dtype, weight_format="mmac",
+        schedule_id=30, persistent_ctas=160,
+    )
+    ref_idx = torch.full((padded_n, n), -777, dtype=output_dtype)
+    for pos in range(padded_n):
+        dst = int(sorted_ids[pos].item())
+        exp_i = int(expert_ids[pos // blk].item())
+        src = dst // top_k
+        ref_idx[dst] = (
+            (ai[src : src + 1].cpu().int() @ w_ref[exp_i].T).float() * sai[src].cpu() * sb[exp_i].cpu()
+        ).to(output_dtype)[0]
+    torch.testing.assert_close(out_idx.cpu(), ref_idx, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float16])
+def test_hip_w4a8_n32_all_schedules_and_modes(out_dtype):
+    from humming.ops import hip_w4a8_gemm
+    from humming.ops.hip_w4a8 import _pack_layer_w4a8
+    from humming.testing.data import generate_moe_tensors, generate_random_topk_ids
+
+    torch.manual_seed(777)
+    # 1. Dense schedules including Split-K=4 (6), GN2/GN4 (12,13,19), L2-cached NW8 (15), sliders (16,17), BM256 (20,21,22)
+    N, K = 1024, 512
+    w_raw = torch.randint(-2**31, 2**31 - 1, (N, K // 8), dtype=torch.int32, device="cuda")
+    w_packed = _pack_layer_w4a8(w_raw)
+    sw = torch.rand((N,), dtype=torch.float32, device="cuda") * 0.02 + 0.005
+    for M in (1, 17, 65, 257):
+        x = torch.randint(-64, 64, (M, K), dtype=torch.int8, device="cuda")
+        sa = torch.rand((M,), dtype=torch.float32, device="cuda") * 0.02 + 0.005
+        ref = hip_w4a8_gemm(x, w_packed, sa, sw, gemm_type="dense", weight_format="mmac", output_dtype=out_dtype, schedule_id=10)
+        for sid in (1, 2, 3, 4, 6, 11, 12, 13, 14, 15, 16, 17, 19, 20, 21, 22):
+            out = hip_w4a8_gemm(x, w_packed, sa, sw, gemm_type="dense", weight_format="mmac", output_dtype=out_dtype, schedule_id=sid)
+            torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-2)
+
+    # 2. Non-512 small-M Split-K in w4a8.cu
+    for n2, k2 in ((1536, 512), (640, 256)):
+        w2_raw = torch.randint(-2**31, 2**31 - 1, (n2, k2 // 8), dtype=torch.int32, device="cuda")
+        w2_pack = _pack_layer_w4a8(w2_raw)
+        sw2 = torch.rand((n2,), dtype=torch.float32, device="cuda") * 0.02 + 0.005
+        for M in (1, 16, 19, 48):
+            x2 = torch.randint(-64, 64, (M, k2), dtype=torch.int8, device="cuda")
+            sa2 = torch.rand((M,), dtype=torch.float32, device="cuda") * 0.02 + 0.005
+            out2 = hip_w4a8_gemm(x2, w2_pack, sa2, sw2, gemm_type="dense", weight_format="mmac", output_dtype=out_dtype)
+            ref2 = hip_w4a8_gemm(x2, w2_raw, sa2, sw2, gemm_type="dense", weight_format="humming", output_dtype=out_dtype)
+            torch.testing.assert_close(out2, ref2, rtol=1e-2, atol=1e-2)
+
+    # 3. Masked capacity=512 > 128 with live <= 8 (SLIDER_ADAPT & auto)
+    E, cap = 16, 512
+    w_e = _pack_layer_w4a8(torch.randint(-2**31, 2**31 - 1, (E, N, K // 8), dtype=torch.int32, device="cuda"))
+    sw_e = torch.rand((E, N), dtype=torch.float32, device="cuda") * 0.02 + 0.005
+    x_m = torch.randint(-64, 64, (E, cap, K), dtype=torch.int8, device="cuda")
+    sa_m = torch.rand((E, cap), dtype=torch.float32, device="cuda") * 0.02 + 0.005
+    cnt = torch.randint(0, 9, (E,), dtype=torch.int32, device="cuda")
+    ref_m = hip_w4a8_gemm(x_m, w_e, sa_m, sw_e, expert_layout=cnt, gemm_type="grouped_masked", weight_format="mmac", output_dtype=out_dtype, schedule_id=10)
+    for sid in (0, 4):
+        out_m = hip_w4a8_gemm(x_m, w_e, sa_m, sw_e, expert_layout=cnt, gemm_type="grouped_masked", weight_format="mmac", output_dtype=out_dtype, schedule_id=sid)
+        for e in range(E):
+            lv = int(cnt[e].item())
+            if lv > 0:
+                torch.testing.assert_close(out_m[e, :lv], ref_m[e, :lv], rtol=1e-2, atol=1e-2)
+
+    # 4. Indexed with partially padded blocks & all block sizes (16, 32, 64, 128)
+    rows, top_k = 23, 4
+    x_i = torch.randint(-64, 64, (rows, K), dtype=torch.int8, device="cuda")
+    sa_i = torch.rand((rows,), dtype=torch.float32, device="cuda") * 0.02 + 0.005
+    assign = generate_random_topk_ids(rows, E, top_k, balanced=False)
+    for blk in (16, 32, 64, 128):
+        _, _, s_ids, e_ids, pad = generate_moe_tensors(assign, E, "indexed", blk)
+        out_i = hip_w4a8_gemm(x_i, w_e, sa_i, sw_e, gemm_type="indexed", sorted_ids=s_ids, expert_ids=e_ids, num_tokens_padded=pad, top_k=top_k, block_size=blk, weight_format="mmac", output_dtype=out_dtype, schedule_id=30)
+        ref_i = hip_w4a8_gemm(x_i, w_e, sa_i, sw_e, gemm_type="indexed", sorted_ids=s_ids, expert_ids=e_ids, num_tokens_padded=pad, top_k=top_k, block_size=blk, weight_format="mmac", output_dtype=out_dtype, schedule_id=99)
+        torch.testing.assert_close(out_i, ref_i, rtol=1e-2, atol=1e-2)

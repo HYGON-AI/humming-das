@@ -131,6 +131,8 @@ extern "C" __constant__ uint32_t BS_DTYPE_ID = {{bs_dtype}}::kId;
 @dataclasses.dataclass(kw_only=True)
 class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
     use_gate_lds: bool = False
+    hcu_w4a8_schedule: int = 0
+    hcu_persistent_ctas: int = 0
     name: ClassVar[str] = "humming"
     disable_fast_math: ClassVar[bool] = True
     _str2kernel_cache: ClassVar[dict[tuple, torch.Tensor]] = {}
@@ -186,6 +188,8 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
                             "block_shape": self.block_shape, "hip_block_n": block_n,
                             "use_gate_lds": self.use_gate_lds, "hip_fp8_panel": fp8_panel,
                             "hip_scale_encoding": scale_encoding,
+                            "hcu_w4a8_schedule": self.hcu_w4a8_schedule,
+                            "hcu_persistent_ctas": self.hcu_persistent_ctas,
                         }
                     ),
                 }

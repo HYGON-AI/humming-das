@@ -51,10 +51,13 @@ def compile_library(unit: str, arch: str) -> Path:
 
 
 def _select_compiler(unit: str, arch: str) -> tuple[str, tuple[str, ...]]:
-    if arch == "gfx936" and unit in ("w4a8_n32", "w4a8"):
+    if arch in ("gfx936", "gfx938") and unit in ("w4a8_n32", "w4a8"):
         aicc = shutil.which("aicc")
         if aicc is not None:
             return aicc, ("-mllvm", "-support-768-vgprs=true")
+        compiler = shutil.which("hipcc")
+        if compiler is not None:
+            return compiler, ("-mllvm", "-enable-num-vgprs-768=true")
     compiler = shutil.which("hipcc")
     if compiler is None:
         raise RuntimeError("hipcc is required to build Humming for HCU")
@@ -65,8 +68,11 @@ def _compile(unit: str, source: bytes, arch: str) -> Path:
     if arch not in TARGETS:
         raise ValueError(f"unknown HIP target {arch}")
     extra_flags: tuple[str, ...] = ()
-    if arch == "gfx936" and unit in ("w4a8_n32", "w4a8") and shutil.which("aicc") is not None:
-        extra_flags = ("-mllvm", "-support-768-vgprs=true")
+    if arch in ("gfx936", "gfx938") and unit in ("w4a8_n32", "w4a8"):
+        if shutil.which("aicc") is not None:
+            extra_flags = ("-mllvm", "-support-768-vgprs=true")
+        elif shutil.which("hipcc") is not None:
+            extra_flags = ("-mllvm", "-enable-num-vgprs-768=true")
     flags = (*COMPILER_FLAGS, *extra_flags)
     signature = hashlib.sha256(source)
     signature.update(_header_signature())

@@ -1,0 +1,182 @@
+"""Unit tests for HCU tuning tables, heuristics, and schedule selection."""
+
+import pytest
+import torch
+
+from humming import dtypes
+from humming.config import ComputeConfig, GemmType, LayerConfig
+from humming.testing.tuning import generate_heuristics_configs
+from humming.tune.hcu import (
+    Gfx936Heuristics,
+    Gfx938Heuristics,
+    Gfx946Heuristics,
+    W4A8ScheduleId,
+    hcu_heuristics_map,
+)
+
+
+def _make_w4a8_layer(*, experts: int = 64, n: int = 4096, k: int = 4096, arch: str = "gfx936") -> LayerConfig:
+    return LayerConfig(
+        shape_n=n,
+        shape_k=k,
+        num_experts=experts,
+        a_dtype=dtypes.int8,
+        b_dtype=dtypes.uint4,
+        c_dtype=dtypes.bfloat16,
+        input_scale_group_size=0,
+        as_dtype=dtypes.float32,
+        weight_scale_group_size=0,
+        bs_dtype=dtypes.float32,
+        hip_arch=arch,
+    )
+
+
+def test_hcu_heuristics_registry_and_capabilities():
+    assert set(hcu_heuristics_map) == {"gfx936", "gfx938", "gfx946"}
+    assert Gfx936Heuristics.supports_w4a8_n32(64, 4096, 4096)
+    assert not Gfx936Heuristics.supports_w4a8_n32(64, 384, 256)
+    assert Gfx936Heuristics.supports_masked_w4a8_split_k(64, 4096, 4096)
+    assert Gfx938Heuristics.use_fp8_mmac(dtypes.float8e4m3, dtypes.float8e4m3)
+    assert Gfx946Heuristics.supports_scale_mmac
+    assert dtypes.float4e2m1 in Gfx946Heuristics.b4_allowed_dtypes
+
+
+def test_hcu_device_profile_and_base_config():
+    profile = Gfx936Heuristics.get_device_profile(include_grid_size=True)
+    assert profile.num_sms is not None and profile.num_sms > 0
+    assert profile.max_smem_size >= 64 * 1024
+    base = Gfx936Heuristics.get_base_config(dtypes.int8, dtypes.uint4)
+    assert base["use_stream_k"] is False
+    assert base["warp_shape"][2] == base["block_shape"][2]
+
+
+def test_gfx936_calibrated_schedule_selection():
+    # grouped_contiguous E=64, (4096, 4096): small/medium/large M buckets
+    sid_small, ctas_small = Gfx936Heuristics.select_w4a8_n32_schedule(
+        gemm_type="grouped_contiguous", experts=64, n=4096, k=4096, rows=200640, valid_shape_m=8 * 64, cu_count=80
+    )
+    assert sid_small == int(W4A8ScheduleId.SLIDER_BM16_BK128)
+    assert ctas_small == 160
+
+    sid_tail, ctas_tail = Gfx936Heuristics.select_w4a8_n32_schedule(
+        gemm_type="grouped_contiguous", experts=64, n=4096, k=4096, rows=16896, valid_shape_m=33 * 64, cu_count=80
+    )
+    assert sid_tail == int(W4A8ScheduleId.SLIDER_BM64_8KB)
+    assert ctas_tail == 160
+
+    sid_mid, ctas_mid = Gfx936Heuristics.select_w4a8_n32_schedule(
+        gemm_type="grouped_contiguous", experts=64, n=4096, k=4096, rows=200640, valid_shape_m=96 * 64, cu_count=80
+    )
+    assert sid_mid == int(W4A8ScheduleId.SLIDER_BM128_NW4_GN2)
+    assert ctas_mid == 240
+
+    sid_large, ctas_large = Gfx936Heuristics.select_w4a8_n32_schedule(
+        gemm_type="grouped_contiguous", experts=64, n=4096, k=4096, rows=200640, valid_shape_m=384 * 64, cu_count=80
+    )
+    assert sid_large == int(W4A8ScheduleId.STATIC_BM128_NW4_GN0)
+    assert ctas_large == 0
+
+    # grouped_masked without valid_shape_m uses SLIDER_ADAPT for large capacities
+    sid_adapt, ctas_adapt = Gfx936Heuristics.select_w4a8_n32_schedule(
+        gemm_type="grouped_masked", experts=64, n=4096, k=4096, rows=64 * 256, valid_shape_m=0, cu_count=80
+    )
+    assert sid_adapt == int(W4A8ScheduleId.SLIDER_ADAPT)
+    assert ctas_adapt == 240
+
+    # indexed with aligned block_size selects LDS-pipelined slider, block_size=4 falls back
+    sid_idx, _ = Gfx936Heuristics.select_w4a8_n32_schedule(
+        gemm_type="indexed", experts=64, n=4096, k=4096, rows=1024, block_size=64, cu_count=80
+    )
+    assert sid_idx == int(W4A8ScheduleId.INDEXED_SLIDER_NW4)
+    sid_idx_small, _ = Gfx936Heuristics.select_w4a8_n32_schedule(
+        gemm_type="indexed", experts=64, n=4096, k=4096, rows=1024, block_size=4, cu_count=80
+    )
+    assert sid_idx_small == int(W4A8ScheduleId.AUTO)
+
+
+def test_hcu_get_configs_and_tuning_decision():
+    lc = _make_w4a8_layer()
+    configs = Gfx936Heuristics.get_configs(lc, gemm_type=GemmType.GROUPED_CONTIGUOUS)
+    assert len(configs) >= 5
+    assert configs[0][0] == 0
+    assert configs[-1][1] == 1 << 30
+    for (lo, hi, cfg), (next_lo, _, _) in zip(configs[:-1], configs[1:], strict=True):
+        assert lo < hi == next_lo
+        assert cfg["use_stream_k"] is False
+        assert cfg["warp_shape"][2] == cfg["block_shape"][2]
+
+    # When gemm_type is omitted on an MoE layer, block_shape[0] stays 16 for indexed safety.
+    cfg_none = Gfx936Heuristics.get_config(lc, 4096, gemm_type=None)
+    assert cfg_none["block_shape"][0] == 16
+
+    decision = Gfx936Heuristics.get_tuning_decision(
+        lc, shape_m=33 * 64, gemm_type=GemmType.GROUPED_CONTIGUOUS
+    )
+    assert decision.family == "hcu_w4a8_n32"
+    assert decision.selected_analysis.legal
+    assert "slider_bm64_8kb" in decision.reason
+
+
+@pytest.mark.skipif(
+    not torch.version.hip
+    or not torch.cuda.is_available()
+    or torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] not in ("gfx936", "gfx938"),
+    reason="requires HCU gfx936 or gfx938",
+)
+@pytest.mark.parametrize("use_batch_invariant", [False, True])
+def test_generate_heuristics_configs_on_hcu(use_batch_invariant):
+    arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+    for gemm_type, num_experts in (
+        (GemmType.DENSE, 0),
+        (GemmType.GROUPED_MASKED, 64),
+        (GemmType.GROUPED_CONTIGUOUS, 64),
+        (GemmType.INDEXED, 64),
+    ):
+        lc = _make_w4a8_layer(experts=num_experts, arch=arch)
+        cc = ComputeConfig(gemm_type=gemm_type, use_batch_invariant=use_batch_invariant)
+        configs = generate_heuristics_configs(lc, cc, [16, 512, 4096, 24576])
+        assert len(configs) == 4
+        for cfg in configs:
+            assert cfg["use_stream_k"] is False
+            assert cfg["warp_shape"][2] == cfg["block_shape"][2]
+
+
+def test_gfx936_and_gfx938_dense_and_persistent_ctas():
+    for cls, cus in ((Gfx936Heuristics, 80), (Gfx938Heuristics, 64)):
+        # Small-M Dense selects DENSE_SPLITK4_N32
+        sid_small, ctas_small = cls.select_w4a8_n32_schedule(
+            gemm_type="dense", experts=1, n=4096, k=14336, rows=16, cu_count=cus
+        )
+        assert sid_small == int(W4A8ScheduleId.DENSE_SPLITK4_N32)
+        assert ctas_small == 0
+
+        # Wide-N large-M Dense selects STATIC_BM128_NW4_GN4
+        sid_wide, _ = cls.select_w4a8_n32_schedule(
+            gemm_type="dense", experts=1, n=14336, k=4096, rows=8192, cu_count=cus
+        )
+        assert sid_wide == int(W4A8ScheduleId.STATIC_BM128_NW4_GN4)
+
+        # Large-K large-M Dense selects STATIC_BM256_2X4_GN0
+        sid_bm256, _ = cls.select_w4a8_n32_schedule(
+            gemm_type="dense", experts=1, n=4096, k=14336, rows=8192, cu_count=cus
+        )
+        assert sid_bm256 == int(W4A8ScheduleId.STATIC_BM256_2X4_GN0)
+
+        # Explicit persistent slider resolves non-zero CTAs scaled to CU count
+        ctas_s16 = cls.resolve_w4a8_persistent_ctas(
+            int(W4A8ScheduleId.SLIDER_BM128_NW4_GN2),
+            gemm_type="grouped_contiguous",
+            experts=64,
+            n=4096,
+            rows=64 * 96,
+            valid_shape_m=64 * 96,
+            cu_count=cus,
+        )
+        assert ctas_s16 == 3 * cus
+
+        # Indexed resolves 3 * cus persistent CTAs
+        sid_idx, ctas_idx = cls.select_w4a8_n32_schedule(
+            gemm_type="indexed", experts=64, n=4096, k=4096, rows=2048, block_size=64, cu_count=cus
+        )
+        assert sid_idx == int(W4A8ScheduleId.INDEXED_SLIDER_NW4)
+        assert ctas_idx == 3 * cus

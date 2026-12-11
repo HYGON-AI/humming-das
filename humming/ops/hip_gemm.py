@@ -323,8 +323,8 @@ def _mixed_out(
         raise ValueError("invalid packed weight dimensions")
     prefix = (experts,) if c.num_experts else ()
     packed_shape = (*prefix, n, k * w.num_bits // 32)
-    if weight.ndim == 7 and c.num_experts and use_w4a8_layout(c):
-        packed_shape = (experts, k // 256, n // 512, 4, 16, 64, 4)
+    if ((weight.ndim == 7 and c.num_experts) or (weight.ndim == 6 and not c.num_experts)) and use_w4a8_layout(c):
+        packed_shape = (*prefix, k // 256, n // 512, 4, 16, 64, 4)
     panel = weight.ndim > len(prefix) + 2 and tuple(weight.shape) == _integer_panel_layout(c)
     fp8_panel = weight.ndim > len(prefix) + 2 and tuple(weight.shape) == _fp8_panel_layout(c)
     if panel or fp8_panel:
@@ -465,6 +465,9 @@ def _mixed_out(
             output_dtype=outputs.dtype,
             weight_format="mmac",
             use_gate_lds=use_gate_lds,
+            valid_shape_m=valid_shape_m,
+            schedule_id=int(tuning.get("hcu_w4a8_schedule", 0) or 0),
+            persistent_ctas=int(tuning.get("hcu_persistent_ctas", 0) or 0),
         )
         return
     if not rows or not blocks:
