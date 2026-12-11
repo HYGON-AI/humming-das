@@ -280,3 +280,71 @@ def test_w8a8_dual_arch_heuristics_and_fp8_gating():
     cfgs_938 = Gfx938Heuristics.get_configs(lc_fp8, gemm_type=GemmType.GROUPED_CONTIGUOUS)
     assert len(cfgs_938) >= 3
     assert cfgs_938[0][0] == 0 and cfgs_938[-1][1] == 1 << 30
+
+
+def test_w4a16_dual_arch_heuristics_and_group_sizes():
+    from humming.tune.hcu import W4A16ScheduleId
+
+    for cls, cus in ((Gfx936Heuristics, 80), (Gfx938Heuristics, 64)):
+        assert cls.supports_w4a16_n32(48, 4608, 5120, group_size=32)
+        assert cls.supports_w4a16_n32(48, 4608, 5120, group_size=64)
+        assert cls.supports_w4a16_n32(48, 4608, 5120, group_size=128)
+        assert cls.supports_w4a16_n32(48, 4608, 5120, group_size=0)
+        assert not cls.supports_w4a16_n32(48, 4608, 5120, group_size=48)
+        assert not cls.supports_w4a16_n32(4, 128, 64, group_size=32)
+
+        sid_adapt, ctas_adapt = cls.select_w4a16_n32_schedule(
+            gemm_type="grouped_masked",
+            experts=32,
+            n=4096,
+            k=6144,
+            group_size=32,
+            rows=32 * 256,
+            valid_shape_m=0,
+            cu_count=cus,
+        )
+        assert sid_adapt == int(W4A16ScheduleId.SLIDER_ADAPT)
+        assert ctas_adapt == 3 * cus
+
+        sid_idx, ctas_idx = cls.select_w4a16_n32_schedule(
+            gemm_type="indexed",
+            experts=32,
+            n=4096,
+            k=6144,
+            group_size=32,
+            rows=2048,
+            block_size=64,
+            cu_count=cus,
+        )
+        assert sid_idx == int(W4A16ScheduleId.INDEXED_SLIDER_NW4)
+        assert ctas_idx == 3 * cus
+
+        # 32 KB LDS BM=128 persistent slider caps ctas_per_cu at <= 2
+        ctas_bm128 = cls.resolve_w4a16_persistent_ctas(
+            int(W4A16ScheduleId.SLIDER_BM128_NW4_GN2),
+            gemm_type="grouped_contiguous",
+            experts=32,
+            n=4096,
+            rows=32 * 96,
+            valid_shape_m=32 * 96,
+            cu_count=cus,
+        )
+        assert ctas_bm128 == 2 * cus
+
+    for arch, cls in (("gfx936", Gfx936Heuristics), ("gfx938", Gfx938Heuristics)):
+        lc_w4a16 = LayerConfig(
+            shape_n=4096,
+            shape_k=6144,
+            num_experts=32,
+            a_dtype=dtypes.bfloat16,
+            b_dtype=dtypes.uint4,
+            c_dtype=dtypes.bfloat16,
+            input_scale_group_size=0,
+            weight_scale_group_size=32,
+            bs_dtype=dtypes.bfloat16,
+            hip_arch=arch,
+        )
+        cfgs = cls.get_configs(lc_w4a16, gemm_type=GemmType.GROUPED_CONTIGUOUS)
+        assert len(cfgs) >= 3
+        assert cfgs[0][0] == 0 and cfgs[-1][1] == 1 << 30
+
