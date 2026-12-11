@@ -1,0 +1,2365 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+
+#include <hip/hip_bfloat16.h>
+#include <hip/hip_fp16.h>
+
+#include <humming/mma/hip/mmac.cuh>
+#include <type_traits>
+
+namespace humming::hip {
+
+using N32Word = unsigned __attribute__((ext_vector_type(4)));
+using U16x8 = unsigned short __attribute__((ext_vector_type(8)));
+
+union W8Reg16 {
+  N32Word u4;
+  I32x2 half[2];
+};
+
+#if defined(HUMMING_TARGET_GFX938) || defined(__gfx938__)
+constexpr int kDefaultW8CUs = 64;
+#else
+constexpr int kDefaultW8CUs = 80;
+#endif
+
+// ============================================================================
+// Multi-format MMAC Trait:
+//   FMT 0: INT8 x INT8   (gfx936 & gfx938)
+//   FMT 1: E4M3 x E4M3   (gfx938 native FP8)
+//   FMT 2: E5M2 x E4M3   (gfx938 native FP8)
+//   FMT 3: E4M3 x E5M2   (gfx938 native FP8)
+//   FMT 4: E5M2 x E5M2   (gfx938 native FP8)
+// ============================================================================
+template <int FMT>
+struct W8Fmt;
+
+template <>
+struct W8Fmt<0> {
+  using Acc = I32x4;
+  static __device__ __forceinline__ Acc zero() { return {0, 0, 0, 0}; }
+  static __device__ __forceinline__ Acc mma(I32x2 a, I32x2 b, Acc c) {
+    return mmac_i8(a, b, c);
+  }
+};
+
+#if !defined(HUMMING_TARGET_GFX936)
+template <bool A_BF8, bool B_BF8>
+struct W8Fp8Base {
+  using Acc = F32x4;
+  static __device__ __forceinline__ Acc zero() { return {0.0f, 0.0f, 0.0f, 0.0f}; }
+  static __device__ __forceinline__ Acc mma(I32x2 a, I32x2 b, Acc c) {
+#if defined(__gfx938__) && defined(__HIP_DEVICE_COMPILE__)
+    return mmac_fp8<A_BF8, B_BF8>(a, b, c);
+#else
+    (void)a;
+    (void)b;
+    return c;
+#endif
+  }
+};
+
+template <> struct W8Fmt<1> : W8Fp8Base<false, false> {};
+template <> struct W8Fmt<2> : W8Fp8Base<true,  false> {};
+template <> struct W8Fmt<3> : W8Fp8Base<false, true>  {};
+template <> struct W8Fmt<4> : W8Fp8Base<true,  true>  {};
+#endif
+
+// ============================================================================
+// Buffer Resource Descriptors & Synchronization Helpers
+// ============================================================================
+__device__ __forceinline__ N32Word w8_rsrc_a(const void* ptr, int stride, uint32_t size_bytes) {
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+  uint32_t hi = uint32_t(addr >> 32);
+  if (((stride ^ (stride - 1)) == 0) || ((stride & 128) == 0)) {
+    hi |= (1u << 30) | ((uint32_t(stride) & 0x3fffu) << 16);
+  }
+  return {
+      uint32_t(__builtin_amdgcn_readfirstlane(uint32_t(addr))),
+      uint32_t(__builtin_amdgcn_readfirstlane(hi)),
+      size_bytes,
+      0x00020000u};
+}
+
+template <uint32_t B_FLAGS>
+__device__ __forceinline__ N32Word w8_rsrc_b(const void* ptr) {
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+  return {
+      uint32_t(__builtin_amdgcn_readfirstlane(uint32_t(addr))),
+      uint32_t(__builtin_amdgcn_readfirstlane(uint32_t(addr >> 32))) | B_FLAGS,
+      0x80000000u,
+      0x00020000u};
+}
+
+__device__ __forceinline__ N32Word w8_rsrc_c(const void* ptr, uint32_t size_bytes) {
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+  return {
+      uint32_t(__builtin_amdgcn_readfirstlane(uint32_t(addr))),
+      uint32_t(__builtin_amdgcn_readfirstlane(uint32_t(addr >> 32))),
+      size_bytes,
+      0x00020000u};
+}
+
+__device__ __forceinline__ void w8_sync_cta() {
+  __builtin_amdgcn_sched_barrier(0);
+  asm volatile("s_barrier" ::: "memory");
+  __builtin_amdgcn_sched_barrier(0);
+}
+
+template <int REMAINING, bool BARRIER = false>
+__device__ __forceinline__ void wait_w8_loads() {
+  __builtin_amdgcn_sched_barrier(0);
+  if constexpr (BARRIER) {
+    asm volatile("s_waitcnt vmcnt(%0)\n\ts_barrier" ::"i"(REMAINING) : "memory");
+  } else {
+    asm volatile("s_waitcnt vmcnt(%0)" ::"i"(REMAINING) : "memory");
+  }
+  __builtin_amdgcn_sched_barrier(0);
+}
+
+template <typename Out>
+__device__ __forceinline__ uint32_t pack_out_pair_w8(float v0, float v1) {
+  if constexpr (std::is_same_v<Out, hip_bfloat16>) {
+#if defined(__gfx938__) && defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_bit_cast(uint32_t, __builtin_hcu_cvt_pk_bf16_f32(0, v0, 0, v1, false));
+#else
+    uint32_t u0 = __builtin_bit_cast(uint32_t, v0);
+    uint32_t u1 = __builtin_bit_cast(uint32_t, v1);
+    u0 += 0x7fffu + ((u0 >> 16) & 1u);
+    u1 += 0x7fffu + ((u1 >> 16) & 1u);
+    return (u0 >> 16) | (u1 & 0xffff0000u);
+#endif
+  } else {
+    __half h0 = __float2half(v0);
+    __half h1 = __float2half(v1);
+    uint16_t r0 = __builtin_bit_cast(uint16_t, h0);
+    uint16_t r1 = __builtin_bit_cast(uint16_t, h1);
+    return uint32_t(r0) | (uint32_t(r1) << 16);
+  }
+}
+
+// ============================================================================
+// 1. Custom W8A8 N32 Even/Odd Column-Interleaved Weight Packing
+//    Physical layout: [E, K/64, N/32, 2 (half_k=0,1), 64 (lane)] of N32Word (16B)
+//    Each (k64, n32) tile is 2048 bytes:
+//      +0..1023    : half_k=0 (K=0..31),  {col_even[8B], col_odd[8B]}
+//      +1024..2047 : half_k=1 (K=32..63), {col_even[8B], col_odd[8B]}
+//    Gives 0 unpack ALU instructions and 8 contiguous output columns per lane!
+// ============================================================================
+template <bool XOR_SIGN>
+__global__ __launch_bounds__(64) void pack_w8a8_n32_kernel(
+    const uint32_t* __restrict__ src,
+    N32Word* __restrict__ dst,
+    int n,
+    int k,
+    int e_offset) {
+  const int t = int(blockIdx.x);
+  const int h = int(blockIdx.y);
+  const int e = e_offset + int(blockIdx.z);
+  const int lane = int(threadIdx.x);
+  const int r = lane & 15;
+  const int g = lane >> 4;
+  const int col = t * 32 + (r & 3) * 8 + (r >> 2) * 2;
+  const int64_t wstride = k >> 2;
+  const int64_t idx0 = (int64_t(e) * n + col) * wstride + int64_t(h) * 16 + g * 4;
+  const int64_t idx1 = idx0 + wstride;
+  constexpr uint32_t kFlip = XOR_SIGN ? 0x80808080u : 0u;
+
+  N32Word v0 = {
+      src[idx0 + 0] ^ kFlip,
+      src[idx0 + 1] ^ kFlip,
+      src[idx1 + 0] ^ kFlip,
+      src[idx1 + 1] ^ kFlip,
+  };
+  N32Word v1 = {
+      src[idx0 + 2] ^ kFlip,
+      src[idx0 + 3] ^ kFlip,
+      src[idx1 + 2] ^ kFlip,
+      src[idx1 + 3] ^ kFlip,
+  };
+
+  const int64_t dst_base = ((int64_t(e) * (k >> 6) + h) * (n >> 5) + t) * 128;
+  dst[dst_base + lane] = v0;
+  dst[dst_base + 64 + lane] = v1;
+}
+
+// ============================================================================
+// 2. Tile Lookup & Swizzling (Arbitrary 1 <= E <= 65535, LAY_MODE 0/1/2)
+// ============================================================================
+template <typename Count, bool ML_INNER>
+__device__ __forceinline__ void lookup_csr_w8(
+    const Count* __restrict__ offsets,
+    int total_rows,
+    int experts,
+    int n_blocks,
+    int cta_id,
+    int& expert,
+    int& m_start,
+    int& m_valid,
+    int& bx) {
+  const int lane = threadIdx.x & 63;
+  int cum_prev = 0;
+  int found_e = -1, found_start = 0, found_valid = 0, found_bx = 0;
+
+  for (int e_base = 0; e_base < experts; e_base += 64) {
+    const int e = e_base + lane;
+    int e_start = 0, e_live = 0, e_tiles = 0;
+    if (e < experts) {
+      int64_t s64 = max(int64_t{0}, min(int64_t(total_rows), static_cast<int64_t>(offsets[e])));
+      int64_t e64 = max(s64, min(int64_t(total_rows), static_cast<int64_t>(offsets[e + 1])));
+      e_start = int(s64);
+      e_live = int(e64 - s64);
+      e_tiles = (e_live + 127) >> 7;
+    }
+    const int ctas_e = e_tiles * n_blocks;
+    int prefix = ctas_e;
+#pragma unroll
+    for (int sh = 1; sh < 64; sh <<= 1) {
+      int up = __shfl_up(prefix, sh, 64);
+      if (lane >= sh) prefix += up;
+    }
+    const int e_cta_start = cum_prev + prefix - ctas_e;
+    const int e_cta_end = cum_prev + prefix;
+    const bool hit = (e < experts) && (ctas_e > 0) && (cta_id >= e_cta_start) && (cta_id < e_cta_end);
+    const uint64_t mask = __ballot(hit);
+    if (mask != 0ULL) {
+      const int src = __ffsll(static_cast<unsigned long long>(mask)) - 1;
+      const int hit_e = e_base + src;
+      const int hit_start = __shfl(e_start, src, 64);
+      const int hit_live = __shfl(e_live, src, 64);
+      const int hit_tiles = __shfl(e_tiles, src, 64);
+      const int hit_local = cta_id - __shfl(e_cta_start, src, 64);
+      int hit_m_tile, hit_bx;
+      if constexpr (ML_INNER) {
+        hit_bx = hit_local / hit_tiles;
+        hit_m_tile = hit_local - hit_bx * hit_tiles;
+      } else {
+        hit_m_tile = hit_local / n_blocks;
+        hit_bx = hit_local - hit_m_tile * n_blocks;
+      }
+      found_e = hit_e;
+      found_start = hit_start + hit_m_tile * 128;
+      found_valid = min(128, hit_live - hit_m_tile * 128);
+      found_bx = hit_bx;
+      break;
+    }
+    cum_prev += __shfl(prefix, 63, 64);
+    if (cta_id < cum_prev) break;
+  }
+  expert = __builtin_amdgcn_readfirstlane(found_e);
+  m_start = __builtin_amdgcn_readfirstlane(found_start);
+  m_valid = __builtin_amdgcn_readfirstlane(found_valid);
+  bx = __builtin_amdgcn_readfirstlane(found_bx);
+}
+
+template <typename Count, bool ML_INNER>
+__device__ __forceinline__ void lookup_masked_w8(
+    const Count* __restrict__ counts,
+    int capacity,
+    int experts,
+    int n_blocks,
+    int cta_id,
+    int& expert,
+    int& m_start,
+    int& m_valid,
+    int& bx) {
+  const int lane = threadIdx.x & 63;
+  int cum_prev = 0;
+  int found_e = -1, found_start = 0, found_valid = 0, found_bx = 0;
+
+  for (int e_base = 0; e_base < experts; e_base += 64) {
+    const int e = e_base + lane;
+    int e_live = 0, e_tiles = 0;
+    if (e < experts) {
+      e_live = int(max(int64_t{0}, min(int64_t(capacity), static_cast<int64_t>(counts[e]))));
+      e_tiles = (e_live + 127) >> 7;
+    }
+    const int ctas_e = e_tiles * n_blocks;
+    int prefix = ctas_e;
+#pragma unroll
+    for (int sh = 1; sh < 64; sh <<= 1) {
+      int up = __shfl_up(prefix, sh, 64);
+      if (lane >= sh) prefix += up;
+    }
+    const int e_cta_start = cum_prev + prefix - ctas_e;
+    const int e_cta_end = cum_prev + prefix;
+    const bool hit = (e < experts) && (ctas_e > 0) && (cta_id >= e_cta_start) && (cta_id < e_cta_end);
+    const uint64_t mask = __ballot(hit);
+    if (mask != 0ULL) {
+      const int src = __ffsll(static_cast<unsigned long long>(mask)) - 1;
+      const int hit_e = e_base + src;
+      const int hit_live = __shfl(e_live, src, 64);
+      const int hit_tiles = __shfl(e_tiles, src, 64);
+      const int hit_local = cta_id - __shfl(e_cta_start, src, 64);
+      int hit_m_tile, hit_bx;
+      if constexpr (ML_INNER) {
+        hit_bx = hit_local / hit_tiles;
+        hit_m_tile = hit_local - hit_bx * hit_tiles;
+      } else {
+        hit_m_tile = hit_local / n_blocks;
+        hit_bx = hit_local - hit_m_tile * n_blocks;
+      }
+      found_e = hit_e;
+      found_start = hit_e * capacity + hit_m_tile * 128;
+      found_valid = min(128, hit_live - hit_m_tile * 128);
+      found_bx = hit_bx;
+      break;
+    }
+    cum_prev += __shfl(prefix, 63, 64);
+    if (cta_id < cum_prev) break;
+  }
+  expert = __builtin_amdgcn_readfirstlane(found_e);
+  m_start = __builtin_amdgcn_readfirstlane(found_start);
+  m_valid = __builtin_amdgcn_readfirstlane(found_valid);
+  bx = __builtin_amdgcn_readfirstlane(found_bx);
+}
+
+template <typename Count, int BM, int SHIFT, int LAY_MODE>
+__device__ __forceinline__ int slider_expert_span_w8(
+    const Count* __restrict__ layout, int rows_or_cap, int e, int& first_row, int& live_rows) {
+  if constexpr (LAY_MODE == 0) {
+    first_row = 0;
+    live_rows = e == 0 ? rows_or_cap : 0;
+  } else if constexpr (LAY_MODE == 1) {
+    first_row = e * rows_or_cap;
+    live_rows = int(max(int64_t{0}, min(int64_t(rows_or_cap), static_cast<int64_t>(layout[e]))));
+  } else {
+    int64_t s64 = max(int64_t{0}, min(int64_t(rows_or_cap), static_cast<int64_t>(layout[e])));
+    int64_t e64 = max(s64, min(int64_t(rows_or_cap), static_cast<int64_t>(layout[e + 1])));
+    first_row = int(s64);
+    live_rows = int(e64 - s64);
+  }
+  return (live_rows + (BM - 1)) >> SHIFT;
+}
+
+template <typename Count, int LAY_MODE>
+__device__ __forceinline__ int slider_max_live_w8(
+    const Count* __restrict__ layout, int rows_or_cap, int experts) {
+  if constexpr (LAY_MODE == 0) {
+    return rows_or_cap;
+  } else {
+    const int lane = threadIdx.x & 63;
+    int mx = 0;
+    for (int e_base = 0; e_base < experts; e_base += 64) {
+      const int e = e_base + lane;
+      int dummy_first = 0, lv = 0;
+      if (e < experts) {
+        slider_expert_span_w8<Count, 16, 4, LAY_MODE>(layout, rows_or_cap, e, dummy_first, lv);
+      }
+      mx = max(mx, lv);
+    }
+#pragma unroll
+    for (int sh = 32; sh >= 1; sh >>= 1) mx = max(mx, __shfl_xor(mx, sh, 64));
+    return __builtin_amdgcn_readfirstlane(mx);
+  }
+}
+
+__device__ __forceinline__ void swizzle_expert_tile_w8(
+    int local_id, int e_tiles, int n_blocks, int group_n, int& m_tile, int& bx) {
+  if (group_n <= 0) {
+    m_tile = local_id / n_blocks;
+    bx = local_id - m_tile * n_blocks;
+  } else if (group_n == 1) {
+    bx = local_id / e_tiles;
+    m_tile = local_id - bx * e_tiles;
+  } else {
+    const int gspan = group_n * e_tiles;
+    const int gid = local_id / gspan;
+    const int in_g = local_id - gid * gspan;
+    const int gcols = min(group_n, n_blocks - gid * group_n);
+    m_tile = in_g / gcols;
+    bx = gid * group_n + (in_g - m_tile * gcols);
+  }
+}
+
+template <typename Count, int BM, int SHIFT, int LAY_MODE>
+__device__ __forceinline__ void resolve_task_swizzled_w8(
+    const Count* __restrict__ layout, int rows_or_cap, int experts, int n_blocks, int group_n,
+    int task, int& expert, int& m_start, int& m_valid, int& bx, int& total_tasks) {
+  if constexpr (LAY_MODE == 0) {
+    const int e_tiles = (rows_or_cap + (BM - 1)) >> SHIFT;
+    total_tasks = e_tiles * n_blocks;
+    if (task >= total_tasks || rows_or_cap <= 0) {
+      expert = -1;
+      return;
+    }
+    int m_tile, hbx;
+    swizzle_expert_tile_w8(task, e_tiles, n_blocks, group_n, m_tile, hbx);
+    expert = 0;
+    m_start = __builtin_amdgcn_readfirstlane(m_tile * BM);
+    m_valid = __builtin_amdgcn_readfirstlane(min(BM, rows_or_cap - m_start));
+    bx = __builtin_amdgcn_readfirstlane(hbx);
+  } else if (experts <= 64) {
+    const int lane = threadIdx.x & 63;
+    int e_first = 0, e_live = 0, e_tiles = 0;
+    if (lane < experts) {
+      e_tiles = slider_expert_span_w8<Count, BM, SHIFT, LAY_MODE>(layout, rows_or_cap, lane, e_first, e_live);
+    }
+    const int ctas_e = e_tiles * n_blocks;
+    int prefix = ctas_e;
+#pragma unroll
+    for (int sh = 1; sh < 64; sh <<= 1) {
+      int up = __shfl_up(prefix, sh, 64);
+      if (lane >= sh) prefix += up;
+    }
+    const int e_cta_start = prefix - ctas_e;
+    const uint64_t mask = __ballot((lane < experts) && (ctas_e > 0) && (task >= e_cta_start) && (task < prefix));
+    total_tasks = __builtin_amdgcn_readfirstlane(__shfl(prefix, 63, 64));
+    if (mask != 0ULL) {
+      const int src = __ffsll(static_cast<unsigned long long>(mask)) - 1;
+      const int hit_first = __shfl(e_first, src, 64);
+      const int hit_live = __shfl(e_live, src, 64);
+      const int hit_tiles = __shfl(e_tiles, src, 64);
+      const int local_id = task - __shfl(e_cta_start, src, 64);
+      int m_tile, hbx;
+      swizzle_expert_tile_w8(local_id, hit_tiles, n_blocks, group_n, m_tile, hbx);
+      expert = __builtin_amdgcn_readfirstlane(src);
+      m_start = __builtin_amdgcn_readfirstlane(
+          LAY_MODE == 1 ? (src * rows_or_cap + m_tile * BM) : (hit_first + m_tile * BM));
+      m_valid = __builtin_amdgcn_readfirstlane(min(BM, hit_live - m_tile * BM));
+      bx = __builtin_amdgcn_readfirstlane(hbx);
+    } else {
+      expert = -1;
+    }
+  } else {
+    const int lane = threadIdx.x & 63;
+    int cum_prev = 0;
+    int found_e = -1, found_start = 0, found_valid = 0, found_bx = 0;
+    for (int e_base = 0; e_base < experts; e_base += 64) {
+      const int e = e_base + lane;
+      int e_first = 0, e_live = 0, e_tiles = 0;
+      if (e < experts) {
+        e_tiles = slider_expert_span_w8<Count, BM, SHIFT, LAY_MODE>(layout, rows_or_cap, e, e_first, e_live);
+      }
+      const int ctas_e = e_tiles * n_blocks;
+      int prefix = ctas_e;
+#pragma unroll
+      for (int sh = 1; sh < 64; sh <<= 1) {
+        int up = __shfl_up(prefix, sh, 64);
+        if (lane >= sh) prefix += up;
+      }
+      const int e_cta_start = cum_prev + prefix - ctas_e;
+      const int e_cta_end = cum_prev + prefix;
+      const bool hit = (e < experts) && (ctas_e > 0) && (task >= e_cta_start) && (task < e_cta_end);
+      const uint64_t mask = __ballot(hit);
+      if (mask != 0ULL && found_e < 0) {
+        const int src = __ffsll(static_cast<unsigned long long>(mask)) - 1;
+        const int hit_e = e_base + src;
+        const int hit_first = __shfl(e_first, src, 64);
+        const int hit_live = __shfl(e_live, src, 64);
+        const int hit_tiles = __shfl(e_tiles, src, 64);
+        const int local_id = task - __shfl(e_cta_start, src, 64);
+        int m_tile, hbx;
+        swizzle_expert_tile_w8(local_id, hit_tiles, n_blocks, group_n, m_tile, hbx);
+        found_e = hit_e;
+        found_start = LAY_MODE == 1 ? (hit_e * rows_or_cap + m_tile * BM) : (hit_first + m_tile * BM);
+        found_valid = min(BM, hit_live - m_tile * BM);
+        found_bx = hbx;
+      }
+      cum_prev += __shfl(prefix, 63, 64);
+    }
+    total_tasks = __builtin_amdgcn_readfirstlane(cum_prev);
+    expert = __builtin_amdgcn_readfirstlane(found_e);
+    m_start = __builtin_amdgcn_readfirstlane(found_start);
+    m_valid = __builtin_amdgcn_readfirstlane(found_valid);
+    bx = __builtin_amdgcn_readfirstlane(found_bx);
+  }
+}
+
+template <typename Count, int BM, int SHIFT, int LAY_MODE>
+__device__ __forceinline__ int decode_count_tiles_w8(
+    const Count* __restrict__ layout, int rows_or_cap, int experts, int lane,
+    int& lane_first_64, int& lane_live_64, int& cum_64) {
+  if constexpr (LAY_MODE == 0) {
+    lane_first_64 = 0;
+    lane_live_64 = rows_or_cap;
+    cum_64 = (rows_or_cap + (BM - 1)) >> SHIFT;
+    return cum_64;
+  } else if (experts <= 64) {
+    int t = 0;
+    lane_first_64 = 0;
+    lane_live_64 = 0;
+    if (lane < experts) {
+      t = slider_expert_span_w8<Count, BM, SHIFT, LAY_MODE>(
+          layout, rows_or_cap, lane, lane_first_64, lane_live_64);
+    }
+    int p = t;
+#pragma unroll
+    for (int sh = 1; sh < 64; sh <<= 1) {
+      int up = __shfl_up(p, sh, 64);
+      if (lane >= sh) p += up;
+    }
+    cum_64 = p;
+    return __builtin_amdgcn_readfirstlane(__shfl(p, 63, 64));
+  } else {
+    int total = 0;
+    for (int e_base = 0; e_base < experts; e_base += 64) {
+      int e = e_base + lane, f = 0, lv = 0, t = 0;
+      if (e < experts) {
+        t = slider_expert_span_w8<Count, BM, SHIFT, LAY_MODE>(layout, rows_or_cap, e, f, lv);
+      }
+      int p = t;
+#pragma unroll
+      for (int sh = 1; sh < 64; sh <<= 1) {
+        int up = __shfl_up(p, sh, 64);
+        if (lane >= sh) p += up;
+      }
+      total += __shfl(p, 63, 64);
+    }
+    return __builtin_amdgcn_readfirstlane(total);
+  }
+}
+
+template <typename Count, int BM, int SHIFT, int LAY_MODE>
+__device__ __forceinline__ void decode_resolve_tile_w8(
+    const Count* __restrict__ layout, int rows_or_cap, int experts, int lane,
+    int lane_first_64, int lane_live_64, int cum_64,
+    int tile, int& expert, int& first_row, int& live, int& m_off) {
+  if constexpr (LAY_MODE == 0) {
+    expert = 0;
+    first_row = 0;
+    live = rows_or_cap;
+    m_off = tile * BM;
+  } else if (experts <= 64) {
+    uint64_t mask = __ballot(lane < experts && cum_64 > tile);
+    int src = __ffsll(static_cast<unsigned long long>(mask)) - 1;
+    expert = __builtin_amdgcn_readfirstlane(src);
+    first_row = __builtin_amdgcn_readfirstlane(__shfl(lane_first_64, expert, 64));
+    live = __builtin_amdgcn_readfirstlane(__shfl(lane_live_64, expert, 64));
+    int end_t = __builtin_amdgcn_readfirstlane(__shfl(cum_64, expert, 64));
+    int start_t = end_t - ((live + (BM - 1)) >> SHIFT);
+    m_off = (tile - start_t) * BM;
+  } else {
+    int cum_prev = 0;
+    for (int e_base = 0; e_base < experts; e_base += 64) {
+      int e = e_base + lane, f = 0, lv = 0, t = 0;
+      if (e < experts) {
+        t = slider_expert_span_w8<Count, BM, SHIFT, LAY_MODE>(layout, rows_or_cap, e, f, lv);
+      }
+      int p = t;
+#pragma unroll
+      for (int sh = 1; sh < 64; sh <<= 1) {
+        int up = __shfl_up(p, sh, 64);
+        if (lane >= sh) p += up;
+      }
+      uint64_t mask = __ballot(e < experts && (cum_prev + p) > tile);
+      if (mask != 0ULL) {
+        int src = __ffsll(static_cast<unsigned long long>(mask)) - 1;
+        expert = __builtin_amdgcn_readfirstlane(e_base + src);
+        first_row = __builtin_amdgcn_readfirstlane(__shfl(f, src, 64));
+        live = __builtin_amdgcn_readfirstlane(__shfl(lv, src, 64));
+        int end_t = cum_prev + __builtin_amdgcn_readfirstlane(__shfl(p, src, 64));
+        int start_t = end_t - ((live + (BM - 1)) >> SHIFT);
+        m_off = (tile - start_t) * BM;
+        return;
+      }
+      cum_prev += __shfl(p, 63, 64);
+    }
+  }
+}
+
+// ============================================================================
+// 3. Unified Double-Buffered BK=64 Tile Engine
+//    Supports M_TILES in {1, 2, 4, 8}, N_WAVES in {4, 8}, N_PER_WAVE in {1, 2}.
+//    BUF_BYTES = M_TILES * 1024 (2KB total LDS for BM=16 up to 16KB for BM=128).
+// ============================================================================
+template <int M_TILES, int BUF, int BUF_BYTES = M_TILES * 1024>
+__device__ __forceinline__ void w8_read_a_lds(
+    W8Reg16 (&a_reg)[M_TILES], uint32_t lds_base, int row, int cg) {
+  const uint32_t off = lds_base + uint32_t(BUF * BUF_BYTES + row * 64 + ((cg ^ ((row >> 1) & 3)) * 16));
+  if constexpr (M_TILES == 8) {
+    asm volatile(
+        "ds_read_b128 %0, %8 offset:0\n\t"
+        "ds_read_b128 %1, %8 offset:1024\n\t"
+        "ds_read_b128 %2, %8 offset:2048\n\t"
+        "ds_read_b128 %3, %8 offset:3072\n\t"
+        "ds_read_b128 %4, %8 offset:4096\n\t"
+        "ds_read_b128 %5, %8 offset:5120\n\t"
+        "ds_read_b128 %6, %8 offset:6144\n\t"
+        "ds_read_b128 %7, %8 offset:7168\n"
+        : "=&v"(a_reg[0].u4), "=&v"(a_reg[1].u4), "=&v"(a_reg[2].u4), "=&v"(a_reg[3].u4),
+          "=&v"(a_reg[4].u4), "=&v"(a_reg[5].u4), "=&v"(a_reg[6].u4), "=&v"(a_reg[7].u4)
+        : "v"(off) : "memory");
+  } else if constexpr (M_TILES == 4) {
+    asm volatile(
+        "ds_read_b128 %0, %4 offset:0\n\t"
+        "ds_read_b128 %1, %4 offset:1024\n\t"
+        "ds_read_b128 %2, %4 offset:2048\n\t"
+        "ds_read_b128 %3, %4 offset:3072\n"
+        : "=&v"(a_reg[0].u4), "=&v"(a_reg[1].u4), "=&v"(a_reg[2].u4), "=&v"(a_reg[3].u4)
+        : "v"(off) : "memory");
+  } else if constexpr (M_TILES == 2) {
+    asm volatile(
+        "ds_read_b128 %0, %2 offset:0\n\t"
+        "ds_read_b128 %1, %2 offset:1024\n"
+        : "=&v"(a_reg[0].u4), "=&v"(a_reg[1].u4)
+        : "v"(off) : "memory");
+  } else {
+    asm volatile("ds_read_b128 %0, %1 offset:0\n" : "=&v"(a_reg[0].u4) : "v"(off) : "memory");
+  }
+  __builtin_amdgcn_sched_barrier(0);
+}
+
+template <int N_PER_WAVE>
+__device__ __forceinline__ void w8_load_b(
+    W8Reg16* dst, uint32_t b_lane, N32Word br, uint32_t soff) {
+  if constexpr (N_PER_WAVE == 1) {
+    asm volatile(
+        "buffer_load_dwordx4 %0, %2, %3, %4 offen offset:0\n\t"
+        "buffer_load_dwordx4 %1, %2, %3, %4 offen offset:1024\n"
+        : "=&v"(dst[0].u4), "=&v"(dst[1].u4)
+        : "v"(b_lane), "s"(br), "s"(soff)
+        : "memory");
+  } else {
+    asm volatile(
+        "buffer_load_dwordx4 %0, %4, %5, %6 offen offset:0\n\t"
+        "buffer_load_dwordx4 %1, %4, %5, %6 offen offset:1024\n\t"
+        "buffer_load_dwordx4 %2, %4, %5, %6 offen offset:2048\n\t"
+        "buffer_load_dwordx4 %3, %4, %5, %6 offen offset:3072\n"
+        : "=&v"(dst[0].u4), "=&v"(dst[1].u4), "=&v"(dst[2].u4), "=&v"(dst[3].u4)
+        : "v"(b_lane), "s"(br), "s"(soff)
+        : "memory");
+  }
+  __builtin_amdgcn_sched_barrier(0);
+}
+
+template <int FMT, int M_TILES, int N_PER_WAVE, int NG, int GRP, bool FIRST>
+__device__ __forceinline__ void w8_mma_half(
+    const W8Reg16 (&a_reg)[M_TILES],
+    const W8Reg16& b_k0,
+    const W8Reg16& b_k1,
+    typename W8Fmt<FMT>::Acc (&acc)[M_TILES][2 * N_PER_WAVE]) {
+  using Trait = W8Fmt<FMT>;
+  constexpr int HALF_M = (M_TILES + 1) / 2;
+  constexpr int MI_START = GRP * HALF_M;
+  constexpr int MI_END = (GRP + 1) * HALF_M < M_TILES ? (GRP + 1) * HALF_M : M_TILES;
+  if constexpr (MI_START < MI_END) {
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+#pragma unroll
+      for (int mi = MI_START; mi < MI_END; ++mi) {
+        if constexpr (FIRST) {
+          acc[mi][NG * 2 + p] = Trait::mma(a_reg[mi].half[0], b_k0.half[p], Trait::zero());
+        } else {
+          acc[mi][NG * 2 + p] = Trait::mma(a_reg[mi].half[0], b_k0.half[p], acc[mi][NG * 2 + p]);
+        }
+      }
+    }
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+#pragma unroll
+      for (int mi = MI_START; mi < MI_END; ++mi) {
+        acc[mi][NG * 2 + p] = Trait::mma(a_reg[mi].half[1], b_k1.half[p], acc[mi][NG * 2 + p]);
+      }
+    }
+  }
+}
+
+template <int FMT, int N_WAVES, int M_TILES, int N_PER_WAVE, int CUR, bool FIRST>
+__device__ __forceinline__ void w8_k_step(
+    int s, int stages, uint32_t next_b_soff,
+    uint32_t lds_base, int wave, int row, int cg,
+    uint32_t av0, uint32_t av1, N32Word ar,
+    uint32_t b_lane, N32Word br,
+    W8Reg16 (&a_reg)[M_TILES],
+    W8Reg16 (&packed)[2][2 * N_PER_WAVE],
+    typename W8Fmt<FMT>::Acc (&acc)[M_TILES][2 * N_PER_WAVE]) {
+  constexpr int NXT = CUR ^ 1;
+  constexpr int BUF_BYTES = M_TILES * 1024;
+  constexpr int HALF_M = (M_TILES + 1) / 2;
+
+  w8_read_a_lds<M_TILES, CUR, BUF_BYTES>(a_reg, lds_base, row, cg);
+  W8Reg16* r = packed[CUR];
+  if constexpr (N_PER_WAVE == 1) {
+    asm volatile("s_waitcnt vmcnt(0)\n" : "+v"(r[0].u4), "+v"(r[1].u4) :: "memory");
+  } else {
+    asm volatile("s_waitcnt vmcnt(0)\n" : "+v"(r[0].u4), "+v"(r[1].u4), "+v"(r[2].u4), "+v"(r[3].u4) :: "memory");
+  }
+  __builtin_amdgcn_sched_barrier(0);
+
+  if (s + 1 < stages) {
+    const uint32_t soff_a = uint32_t((s + 1) * 64);
+    const uint32_t buf_base = lds_base + uint32_t(NXT * BUF_BYTES);
+    if constexpr (N_WAVES == 8) {
+      if (wave < M_TILES) {
+        const uint32_t m0 = buf_base + uint32_t(wave * 1024);
+        asm volatile("s_mov_b32 m0, %1\n\tbuffer_load_dwordx4 %0, %2, %3 offen lds\n"
+                     : : "v"(av0), "s"(m0), "s"(ar), "s"(soff_a) : "memory");
+      }
+    } else {
+      if (wave < M_TILES) {
+        const uint32_t m0 = buf_base + uint32_t(wave * 1024);
+        asm volatile("s_mov_b32 m0, %1\n\tbuffer_load_dwordx4 %0, %2, %3 offen lds\n"
+                     : : "v"(av0), "s"(m0), "s"(ar), "s"(soff_a) : "memory");
+      }
+      if constexpr (M_TILES > 4) {
+        if (wave + 4 < M_TILES) {
+          const uint32_t m0 = buf_base + uint32_t((wave + 4) * 1024);
+          asm volatile("s_mov_b32 m0, %1\n\tbuffer_load_dwordx4 %0, %2, %3 offen lds\n"
+                       : : "v"(av1), "s"(m0), "s"(ar), "s"(soff_a) : "memory");
+        }
+      }
+    }
+    __builtin_amdgcn_sched_barrier(0);
+    w8_load_b<N_PER_WAVE>(packed[NXT], b_lane, br, next_b_soff);
+  }
+
+  asm volatile("s_waitcnt lgkmcnt(%0)\n" : : "n"(M_TILES - HALF_M) : "memory");
+  __builtin_amdgcn_sched_barrier(0);
+  w8_mma_half<FMT, M_TILES, N_PER_WAVE, 0, 0, FIRST>(a_reg, r[0], r[1], acc);
+  if constexpr (M_TILES > 1) {
+    asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+    __builtin_amdgcn_sched_barrier(0);
+    w8_mma_half<FMT, M_TILES, N_PER_WAVE, 0, 1, FIRST>(a_reg, r[0], r[1], acc);
+  }
+  if constexpr (N_PER_WAVE == 2) {
+    w8_mma_half<FMT, M_TILES, N_PER_WAVE, 1, 0, FIRST>(a_reg, r[2], r[3], acc);
+    if constexpr (M_TILES > 1) {
+      w8_mma_half<FMT, M_TILES, N_PER_WAVE, 1, 1, FIRST>(a_reg, r[2], r[3], acc);
+    }
+  }
+
+  if (s + 1 < stages) {
+    if constexpr (N_PER_WAVE == 1) {
+      asm volatile("s_waitcnt vmcnt(2)\n" ::: "memory");
+    } else {
+      asm volatile("s_waitcnt vmcnt(4)\n" ::: "memory");
+    }
+    w8_sync_cta();
+  }
+}
+
+template <int FMT, typename Out, int N_WAVES, int M_TILES, int N_PER_WAVE, uint32_t B_FLAGS>
+__device__ __forceinline__ void compute_w8a8_tile(
+    const uint8_t* __restrict__ a_ptr,
+    const N32Word* __restrict__ b_ptr,
+    const float* __restrict__ sa_ptr,
+    const float* __restrict__ sb_ptr,
+    Out* __restrict__ c_ptr,
+    int expert,
+    int m_start,
+    int m_valid,
+    int bx,
+    int n,
+    int k,
+    uint8_t* smem) {
+  if (m_valid <= 0) return;
+  constexpr int BN = N_WAVES * N_PER_WAVE * 32;
+  const int tid = int(threadIdx.x);
+  const int lane = tid & 63;
+  const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
+  const int row = lane & 15;
+  const int cg = lane >> 4;
+  const uint32_t lds_base = uint32_t(reinterpret_cast<uintptr_t>(smem));
+
+  N32Word ar = w8_rsrc_a(a_ptr + int64_t(m_start) * k, k, uint32_t(m_valid) * uint32_t(k));
+  uint32_t av0 = 0, av1 = 0;
+  if constexpr (N_WAVES == 8) {
+    const int r0 = tid >> 2;
+    const int cr0 = r0 < m_valid ? r0 : (m_valid - 1);
+    av0 = uint32_t(cr0) * uint32_t(k) + uint32_t(((tid & 3) ^ ((r0 >> 1) & 3)) * 16);
+  } else {
+    const int r0 = tid >> 2;
+    const int r1 = r0 + 64;
+    const int cr0 = r0 < m_valid ? r0 : (m_valid - 1);
+    const int cr1 = r1 < m_valid ? r1 : (m_valid - 1);
+    av0 = uint32_t(cr0) * uint32_t(k) + uint32_t(((tid & 3) ^ ((r0 >> 1) & 3)) * 16);
+    av1 = uint32_t(cr1) * uint32_t(k) + uint32_t(((tid & 3) ^ ((r1 >> 1) & 3)) * 16);
+  }
+
+  const int n32 = n >> 5;
+  const int stages = k >> 6;
+  const N32Word* be = b_ptr + int64_t(expert) * stages * n32 * 128;
+  N32Word br = w8_rsrc_b<B_FLAGS>(be);
+  const uint32_t b_lane = uint32_t(lane * 16);
+
+  const int raw_nt = bx * (N_WAVES * N_PER_WAVE) + wave * N_PER_WAVE;
+  const int safe_nt = min(raw_nt, max(0, n32 - N_PER_WAVE));
+  const uint32_t b_n_base_bytes = uint32_t(__builtin_amdgcn_readfirstlane(uint32_t(safe_nt * 2048)));
+  const uint32_t b_k_stride_bytes = uint32_t(__builtin_amdgcn_readfirstlane(uint32_t(n32 * 2048)));
+
+  typename W8Fmt<FMT>::Acc acc[M_TILES][2 * N_PER_WAVE];
+  W8Reg16 packed[2][2 * N_PER_WAVE];
+  W8Reg16 a_reg[M_TILES];
+
+  // Stage 0 preload
+  if constexpr (N_WAVES == 8) {
+    if (wave < M_TILES) {
+      const uint32_t m0 = lds_base + uint32_t(wave * 1024);
+      asm volatile("s_mov_b32 m0, %1\n\tbuffer_load_dwordx4 %0, %2, 0 offen lds\n"
+                   : : "v"(av0), "s"(m0), "s"(ar) : "memory");
+    }
+  } else {
+    if (wave < M_TILES) {
+      const uint32_t m0 = lds_base + uint32_t(wave * 1024);
+      asm volatile("s_mov_b32 m0, %1\n\tbuffer_load_dwordx4 %0, %2, 0 offen lds\n"
+                   : : "v"(av0), "s"(m0), "s"(ar) : "memory");
+    }
+    if constexpr (M_TILES > 4) {
+      if (wave + 4 < M_TILES) {
+        const uint32_t m0 = lds_base + uint32_t((wave + 4) * 1024);
+        asm volatile("s_mov_b32 m0, %1\n\tbuffer_load_dwordx4 %0, %2, 0 offen lds\n"
+                     : : "v"(av1), "s"(m0), "s"(ar) : "memory");
+      }
+    }
+  }
+  __builtin_amdgcn_sched_barrier(0);
+  w8_load_b<N_PER_WAVE>(packed[0], b_lane, br, b_n_base_bytes);
+  asm volatile("s_waitcnt vmcnt(0)\n" ::: "memory");
+  w8_sync_cta();
+
+  uint32_t k_soff = b_n_base_bytes + b_k_stride_bytes;
+  w8_k_step<FMT, N_WAVES, M_TILES, N_PER_WAVE, 0, true>(
+      0, stages, k_soff, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, a_reg, packed, acc);
+  int s = 1;
+#pragma unroll 1
+  for (; s + 1 < stages; s += 2) {
+    k_soff += b_k_stride_bytes;
+    w8_k_step<FMT, N_WAVES, M_TILES, N_PER_WAVE, 1, false>(
+        s, stages, k_soff, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, a_reg, packed, acc);
+    k_soff += b_k_stride_bytes;
+    w8_k_step<FMT, N_WAVES, M_TILES, N_PER_WAVE, 0, false>(
+        s + 1, stages, k_soff, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, a_reg, packed, acc);
+  }
+  if (s < stages) {
+    w8_k_step<FMT, N_WAVES, M_TILES, N_PER_WAVE, 1, false>(
+        s, stages, 0u, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, a_reg, packed, acc);
+  }
+
+  const int col_base = bx * BN + wave * (N_PER_WAVE * 32);
+  if (col_base >= n) return;
+  const float* sb_e = sb_ptr + int64_t(expert) * n + col_base;
+  float bs[N_PER_WAVE][8];
+#pragma unroll
+  for (int nh = 0; nh < N_PER_WAVE; ++nh) {
+    const int c = nh * 32 + cg * 8;
+    if (col_base + nh * 32 < n) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) bs[nh][i] = sb_e[c + i];
+    }
+  }
+
+  const uint64_t c_span = uint64_t(m_valid) * uint64_t(n) * sizeof(Out);
+  const bool use_buf = (c_span <= 0xffffffffull) && ((reinterpret_cast<uintptr_t>(c_ptr) & 15) == 0);
+  N32Word cr = w8_rsrc_c(c_ptr + int64_t(m_start) * n, uint32_t(c_span));
+
+#pragma unroll
+  for (int mi = 0; mi < M_TILES; ++mi) {
+    const int r_local = mi * 16 + row;
+    if (r_local < m_valid) {
+      const float as = sa_ptr[int64_t(m_start) + r_local];
+#pragma unroll
+      for (int nh = 0; nh < N_PER_WAVE; ++nh) {
+        const int c = col_base + nh * 32 + cg * 8;
+        if (c < n) {
+          union OutVec { U16x8 v16; uint32_t u32[4]; } out_v;
+#pragma unroll
+          for (int rr = 0; rr < 4; ++rr) {
+            float v0 = float(acc[mi][nh * 2 + 0][rr]) * as * bs[nh][2 * rr + 0];
+            float v1 = float(acc[mi][nh * 2 + 1][rr]) * as * bs[nh][2 * rr + 1];
+            out_v.u32[rr] = pack_out_pair_w8<Out>(v0, v1);
+          }
+          if (use_buf) {
+            const uint32_t c_off = (uint32_t(r_local) * uint32_t(n) + uint32_t(c)) * uint32_t(sizeof(Out));
+            asm volatile("buffer_store_dwordx4 %0, %1, %2, 0 offen slc\n"
+                         : : "v"(out_v.v16), "v"(c_off), "s"(cr) : "memory");
+          } else {
+            Out* dst = c_ptr + (int64_t(m_start) + r_local) * n + c;
+            const Out* elems = reinterpret_cast<const Out*>(&out_v);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) dst[i] = elems[i];
+          }
+        }
+      }
+    }
+  }
+}
+
+// ============================================================================
+// 4. BM=256 (2x4 = 8 Waves, BN=256, 32 KB Double-Buffered LDS) Engine
+//    Raises CTA arithmetic intensity to 256 OPS/Byte for large W8A8 GEMM/MoE.
+// ============================================================================
+template <int FMT, int CUR, bool FIRST>
+__device__ __forceinline__ void w8_bm256_k_step(
+    int s, int stages, uint32_t next_b_soff,
+    uint32_t lds_base, uint32_t wave_lds_off, int wave, int row, int cg,
+    uint32_t av0, uint32_t av1, N32Word ar,
+    uint32_t b_lane, N32Word br,
+    W8Reg16 (&a_reg)[8],
+    W8Reg16 (&packed)[2][4],
+    typename W8Fmt<FMT>::Acc (&acc)[8][4]) {
+  constexpr int NXT = CUR ^ 1;
+
+  w8_read_a_lds<8, 0, 8192>(a_reg, lds_base + uint32_t(CUR * 16384) + wave_lds_off, row, cg);
+  W8Reg16* r = packed[CUR];
+  asm volatile("s_waitcnt vmcnt(0)\n" : "+v"(r[0].u4), "+v"(r[1].u4), "+v"(r[2].u4), "+v"(r[3].u4) :: "memory");
+  __builtin_amdgcn_sched_barrier(0);
+
+  if (s + 1 < stages) {
+    const uint32_t soff_a = uint32_t((s + 1) * 64);
+    const uint32_t buf_base = lds_base + uint32_t(NXT * 16384);
+    const uint32_t m0_0 = buf_base + uint32_t(wave * 1024);
+    const uint32_t m0_1 = buf_base + uint32_t((wave + 8) * 1024);
+    asm volatile("s_mov_b32 m0, %1\n\tbuffer_load_dwordx4 %0, %2, %3 offen lds\n"
+                 : : "v"(av0), "s"(m0_0), "s"(ar), "s"(soff_a) : "memory");
+    asm volatile("s_mov_b32 m0, %1\n\tbuffer_load_dwordx4 %0, %2, %3 offen lds\n"
+                 : : "v"(av1), "s"(m0_1), "s"(ar), "s"(soff_a) : "memory");
+    __builtin_amdgcn_sched_barrier(0);
+    w8_load_b<2>(packed[NXT], b_lane, br, next_b_soff);
+  }
+
+  asm volatile("s_waitcnt lgkmcnt(4)\n" ::: "memory");
+  __builtin_amdgcn_sched_barrier(0);
+  w8_mma_half<FMT, 8, 2, 0, 0, FIRST>(a_reg, r[0], r[1], acc);
+  asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+  __builtin_amdgcn_sched_barrier(0);
+  w8_mma_half<FMT, 8, 2, 0, 1, FIRST>(a_reg, r[0], r[1], acc);
+
+  w8_mma_half<FMT, 8, 2, 1, 0, FIRST>(a_reg, r[2], r[3], acc);
+  w8_mma_half<FMT, 8, 2, 1, 1, FIRST>(a_reg, r[2], r[3], acc);
+
+  if (s + 1 < stages) {
+    asm volatile("s_waitcnt vmcnt(4)\n" ::: "memory");
+    w8_sync_cta();
+  }
+}
+
+template <int FMT, typename Out, uint32_t B_FLAGS>
+__device__ __forceinline__ void compute_bm256_2x4_w8(
+    const uint8_t* __restrict__ a_ptr,
+    const N32Word* __restrict__ b_ptr,
+    const float* __restrict__ sa_ptr,
+    const float* __restrict__ sb_ptr,
+    Out* __restrict__ c_ptr,
+    int expert,
+    int m_start,
+    int m_valid,
+    int bx,
+    int n,
+    int k,
+    uint8_t* smem) {
+  if (m_valid <= 0) return;
+  const int tid = int(threadIdx.x);
+  const int lane = tid & 63;
+  const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
+  const int wave_m = __builtin_amdgcn_readfirstlane(wave >> 2);
+  const int wave_n = __builtin_amdgcn_readfirstlane(wave & 3);
+  const int row = lane & 15;
+  const int cg = lane >> 4;
+  const uint32_t lds_base = uint32_t(reinterpret_cast<uintptr_t>(smem));
+  const uint32_t wave_lds_off = uint32_t(wave_m * 8192);
+
+  const int safe_max_row = m_valid - 1;
+  N32Word ar = w8_rsrc_a(a_ptr + int64_t(m_start) * k, k, uint32_t(m_valid) * uint32_t(k));
+  const int r0 = tid >> 2;
+  const int r1 = r0 + 128;
+  const int cr0 = r0 < m_valid ? r0 : safe_max_row;
+  const int cr1 = r1 < m_valid ? r1 : safe_max_row;
+  const uint32_t av0 = uint32_t(cr0) * uint32_t(k) + uint32_t(((tid & 3) ^ ((r0 >> 1) & 3)) * 16);
+  const uint32_t av1 = uint32_t(cr1) * uint32_t(k) + uint32_t(((tid & 3) ^ ((r1 >> 1) & 3)) * 16);
+
+  const int n32 = n >> 5;
+  const int stages = k >> 6;
+  const N32Word* be = b_ptr + int64_t(expert) * stages * n32 * 128;
+  N32Word br = w8_rsrc_b<B_FLAGS>(be);
+  const uint32_t b_lane = uint32_t(lane * 16);
+
+  const int raw_nt = bx * 8 + wave_n * 2;
+  const int safe_nt = min(raw_nt, max(0, n32 - 2));
+  const uint32_t b_n_base_bytes = uint32_t(__builtin_amdgcn_readfirstlane(uint32_t(safe_nt * 2048)));
+  const uint32_t b_k_stride_bytes = uint32_t(__builtin_amdgcn_readfirstlane(uint32_t(n32 * 2048)));
+
+  typename W8Fmt<FMT>::Acc acc[8][4];
+  W8Reg16 packed[2][4];
+  W8Reg16 a_reg[8];
+
+  {
+    const uint32_t m0_0 = lds_base + uint32_t(wave * 1024);
+    const uint32_t m0_1 = lds_base + uint32_t((wave + 8) * 1024);
+    asm volatile("s_mov_b32 m0, %1\n\tbuffer_load_dwordx4 %0, %2, 0 offen lds\n"
+                 : : "v"(av0), "s"(m0_0), "s"(ar) : "memory");
+    asm volatile("s_mov_b32 m0, %1\n\tbuffer_load_dwordx4 %0, %2, 0 offen lds\n"
+                 : : "v"(av1), "s"(m0_1), "s"(ar) : "memory");
+  }
+  __builtin_amdgcn_sched_barrier(0);
+  w8_load_b<2>(packed[0], b_lane, br, b_n_base_bytes);
+  asm volatile("s_waitcnt vmcnt(0)\n" ::: "memory");
+  w8_sync_cta();
+
+  uint32_t k_soff = b_n_base_bytes + b_k_stride_bytes;
+  w8_bm256_k_step<FMT, 0, true>(
+      0, stages, k_soff, lds_base, wave_lds_off, wave, row, cg, av0, av1, ar, b_lane, br, a_reg, packed, acc);
+  int s = 1;
+#pragma unroll 1
+  for (; s + 1 < stages; s += 2) {
+    k_soff += b_k_stride_bytes;
+    w8_bm256_k_step<FMT, 1, false>(
+        s, stages, k_soff, lds_base, wave_lds_off, wave, row, cg, av0, av1, ar, b_lane, br, a_reg, packed, acc);
+    k_soff += b_k_stride_bytes;
+    w8_bm256_k_step<FMT, 0, false>(
+        s + 1, stages, k_soff, lds_base, wave_lds_off, wave, row, cg, av0, av1, ar, b_lane, br, a_reg, packed, acc);
+  }
+  if (s < stages) {
+    w8_bm256_k_step<FMT, 1, false>(
+        s, stages, 0u, lds_base, wave_lds_off, wave, row, cg, av0, av1, ar, b_lane, br, a_reg, packed, acc);
+  }
+
+  const int m_wave_start = m_start + wave_m * 128;
+  const int m_wave_valid = min(128, m_valid - wave_m * 128);
+  const int col_base = bx * 256 + wave_n * 64;
+  if (m_wave_valid <= 0 || col_base >= n) return;
+
+  const float* sb_e = sb_ptr + int64_t(expert) * n + col_base;
+  float bs[2][8];
+#pragma unroll
+  for (int nh = 0; nh < 2; ++nh) {
+    const int c = nh * 32 + cg * 8;
+    if (col_base + nh * 32 < n) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) bs[nh][i] = sb_e[c + i];
+    }
+  }
+
+  const uint64_t c_span = uint64_t(m_wave_valid) * uint64_t(n) * sizeof(Out);
+  const bool use_buf = (c_span <= 0xffffffffull) && ((reinterpret_cast<uintptr_t>(c_ptr) & 15) == 0);
+  N32Word cr = w8_rsrc_c(c_ptr + int64_t(m_wave_start) * n, uint32_t(c_span));
+
+#pragma unroll
+  for (int mi = 0; mi < 8; ++mi) {
+    const int r_local = mi * 16 + row;
+    if (r_local < m_wave_valid) {
+      const float as = sa_ptr[int64_t(m_wave_start) + r_local];
+#pragma unroll
+      for (int nh = 0; nh < 2; ++nh) {
+        const int c = col_base + nh * 32 + cg * 8;
+        if (c < n) {
+          union OutVec { U16x8 v16; uint32_t u32[4]; } out_v;
+#pragma unroll
+          for (int rr = 0; rr < 4; ++rr) {
+            float v0 = float(acc[mi][nh * 2 + 0][rr]) * as * bs[nh][2 * rr + 0];
+            float v1 = float(acc[mi][nh * 2 + 1][rr]) * as * bs[nh][2 * rr + 1];
+            out_v.u32[rr] = pack_out_pair_w8<Out>(v0, v1);
+          }
+          if (use_buf) {
+            const uint32_t voff = uint32_t((int64_t(r_local) * n + c) * sizeof(Out));
+            asm volatile("buffer_store_dwordx4 %0, %1, %2, 0 offen slc\n"
+                         : : "v"(out_v.v16), "v"(voff), "s"(cr) : "memory");
+          } else {
+            Out* dst = c_ptr + (int64_t(m_wave_start) + r_local) * n + c;
+            const Out* elems = reinterpret_cast<const Out*>(&out_v);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) dst[i] = elems[i];
+          }
+        }
+      }
+    }
+  }
+}
+
+// ============================================================================
+// 5. Persistent Sliders & Static Kernel Entrypoints (LAY_MODE 0, 1, 2)
+// ============================================================================
+template <int FMT, typename Out, typename Count, int M_TILES, int N_PER_WAVE, uint32_t B_FLAGS, int LAY_MODE>
+__device__ __forceinline__ void run_decode_slider_w8(
+    const uint8_t* __restrict__ a, const N32Word* __restrict__ b,
+    const float* __restrict__ sa, const float* __restrict__ sb,
+    Out* __restrict__ c, const Count* __restrict__ layout,
+    int rows_or_cap, int experts, int n, int k, uint8_t* smem) {
+  constexpr int BM = M_TILES * 16;
+  constexpr int SHIFT = (M_TILES == 4) ? 6 : ((M_TILES == 2) ? 5 : 4);
+  constexpr int BN = 4 * N_PER_WAVE * 32;
+  const int lane = int(threadIdx.x) & 63;
+  const int nblocks = (n + BN - 1) / BN;
+
+  int lane_first_64 = 0, lane_live_64 = 0, cum_64 = 0;
+  const int num_tiles = decode_count_tiles_w8<Count, BM, SHIFT, LAY_MODE>(
+      layout, rows_or_cap, experts, lane, lane_first_64, lane_live_64, cum_64);
+  if (num_tiles == 0) return;
+
+  const int total_tasks = num_tiles * nblocks;
+  const int active_grid = int(gridDim.x);
+
+  for (int task = int(blockIdx.x); task < total_tasks; task += active_grid) {
+    const int tile = task / nblocks;
+    const int bx = task - tile * nblocks;
+    int expert = 0, first_row = 0, live = 0, m_off = 0;
+    decode_resolve_tile_w8<Count, BM, SHIFT, LAY_MODE>(
+        layout, rows_or_cap, experts, lane, lane_first_64, lane_live_64, cum_64,
+        tile, expert, first_row, live, m_off);
+    const int m_valid = min(BM, live - m_off);
+    compute_w8a8_tile<FMT, Out, 4, M_TILES, N_PER_WAVE, B_FLAGS>(
+        a, b, sa, sb, c, expert, first_row + m_off, m_valid, bx, n, k, smem);
+    w8_sync_cta();
+  }
+}
+
+template <int FMT, typename Out, typename Count, int LAY_MODE>
+__global__ __launch_bounds__(256, 6)
+void kernel_slider_bm16_w8(
+    const uint8_t* __restrict__ a, const N32Word* __restrict__ b,
+    const float* __restrict__ sa, const float* __restrict__ sb,
+    Out* __restrict__ c, const Count* __restrict__ layout,
+    int rows_or_cap, int experts, int n, int k) {
+  extern __shared__ uint8_t smem[];
+  run_decode_slider_w8<FMT, Out, Count, 1, 2, 0x00800000u, LAY_MODE>(
+      a, b, sa, sb, c, layout, rows_or_cap, experts, n, k, smem);
+}
+
+template <int FMT, typename Out, typename Count, int LAY_MODE>
+__global__ __launch_bounds__(256, 8)
+void kernel_slider_bm16_bn128_w8(
+    const uint8_t* __restrict__ a, const N32Word* __restrict__ b,
+    const float* __restrict__ sa, const float* __restrict__ sb,
+    Out* __restrict__ c, const Count* __restrict__ layout,
+    int rows_or_cap, int experts, int n, int k) {
+  extern __shared__ uint8_t smem[];
+  run_decode_slider_w8<FMT, Out, Count, 1, 1, 0x00800000u, LAY_MODE>(
+      a, b, sa, sb, c, layout, rows_or_cap, experts, n, k, smem);
+}
+
+template <int FMT, typename Out, typename Count, int LAY_MODE>
+__global__ __launch_bounds__(256, 6)
+void kernel_slider_bm32_w8(
+    const uint8_t* __restrict__ a, const N32Word* __restrict__ b,
+    const float* __restrict__ sa, const float* __restrict__ sb,
+    Out* __restrict__ c, const Count* __restrict__ layout,
+    int rows_or_cap, int experts, int n, int k) {
+  extern __shared__ uint8_t smem[];
+  run_decode_slider_w8<FMT, Out, Count, 2, 2, 0x00800000u, LAY_MODE>(
+      a, b, sa, sb, c, layout, rows_or_cap, experts, n, k, smem);
+}
+
+template <int FMT, typename Out, typename Count, int LAY_MODE>
+__global__ __launch_bounds__(256, 6)
+void kernel_slider_bm32_bn128_w8(
+    const uint8_t* __restrict__ a, const N32Word* __restrict__ b,
+    const float* __restrict__ sa, const float* __restrict__ sb,
+    Out* __restrict__ c, const Count* __restrict__ layout,
+    int rows_or_cap, int experts, int n, int k) {
+  extern __shared__ uint8_t smem[];
+  run_decode_slider_w8<FMT, Out, Count, 2, 1, 0x00800000u, LAY_MODE>(
+      a, b, sa, sb, c, layout, rows_or_cap, experts, n, k, smem);
+}
+
+template <int FMT, typename Out, typename Count, uint32_t B_FLAGS, int LAY_MODE>
+__global__ __launch_bounds__(256, 4)
+void kernel_slider_bm64_w8(
+    const uint8_t* __restrict__ a, const N32Word* __restrict__ b,
+    const float* __restrict__ sa, const float* __restrict__ sb,
+    Out* __restrict__ c, const Count* __restrict__ layout,
+    int rows_or_cap, int experts, int n, int k) {
+  extern __shared__ uint8_t smem[];
+  run_decode_slider_w8<FMT, Out, Count, 4, 2, B_FLAGS, LAY_MODE>(
+      a, b, sa, sb, c, layout, rows_or_cap, experts, n, k, smem);
+}
+
+template <int FMT, typename Out, typename Count, int LAY_MODE>
+__global__ __launch_bounds__(256, 2)
+void kernel_slider_adapt_w8(
+    const uint8_t* __restrict__ a, const N32Word* __restrict__ b,
+    const float* __restrict__ sa, const float* __restrict__ sb,
+    Out* __restrict__ c, const Count* __restrict__ layout,
+    int rows_or_cap, int experts, int n, int k) {
+  extern __shared__ uint8_t smem[];
+  const int mx = slider_max_live_w8<Count, LAY_MODE>(layout, rows_or_cap, experts);
+  if (mx <= 0) return;
+  if (mx <= 16) {
+    run_decode_slider_w8<FMT, Out, Count, 1, 2, 0x00800000u, LAY_MODE>(
+        a, b, sa, sb, c, layout, rows_or_cap, experts, n, k, smem);
+  } else if (mx <= 32) {
+    run_decode_slider_w8<FMT, Out, Count, 2, 2, 0x00800000u, LAY_MODE>(
+        a, b, sa, sb, c, layout, rows_or_cap, experts, n, k, smem);
+  } else if (mx <= 64) {
+    run_decode_slider_w8<FMT, Out, Count, 4, 2, 0x00800000u, LAY_MODE>(
+        a, b, sa, sb, c, layout, rows_or_cap, experts, n, k, smem);
+  } else {
+    const int n_blocks = (n + 255) >> 8;
+    for (int task = int(blockIdx.x); ; task += int(gridDim.x)) {
+      int expert, m_start, m_valid, bx, total_tasks;
+      resolve_task_swizzled_w8<Count, 128, 7, LAY_MODE>(
+          layout, rows_or_cap, experts, n_blocks, 0, task,
+          expert, m_start, m_valid, bx, total_tasks);
+      if (expert < 0) break;
+      compute_w8a8_tile<FMT, Out, 4, 8, 2, 0x0u>(
+          a, b, sa, sb, c, expert, m_start, m_valid, bx, n, k, smem);
+      w8_sync_cta();
+    }
+  }
+}
+
+template <int FMT, typename Out, typename Count, int N_WAVES, bool ML_INNER, uint32_t B_FLAGS, int LAY_MODE>
+__global__ __launch_bounds__(N_WAVES * 64, 2)
+void kernel_bm128_w8(
+    const uint8_t* __restrict__ a, const N32Word* __restrict__ b,
+    const float* __restrict__ sa, const float* __restrict__ sb,
+    Out* __restrict__ c, const Count* __restrict__ layout,
+    int rows_or_cap, int experts, int n, int k) {
+  extern __shared__ uint8_t smem[];
+  constexpr int BN = N_WAVES * 64;
+  const int n_blocks = (n + BN - 1) / BN;
+  int expert, m_start, m_valid, bx;
+  if constexpr (LAY_MODE == 0) {
+    int total_tasks;
+    resolve_task_swizzled_w8<Count, 128, 7, 0>(
+        layout, rows_or_cap, 1, n_blocks, ML_INNER ? 1 : 0, int(blockIdx.x),
+        expert, m_start, m_valid, bx, total_tasks);
+  } else if constexpr (LAY_MODE == 1) {
+    lookup_masked_w8<Count, ML_INNER>(
+        layout, rows_or_cap, experts, n_blocks, int(blockIdx.x), expert, m_start, m_valid, bx);
+  } else {
+    const int live_rows = int(min(int64_t(rows_or_cap), static_cast<int64_t>(layout[experts])));
+    if (int(blockIdx.x) >= (((live_rows >> 7) + experts) * n_blocks)) return;
+    lookup_csr_w8<Count, ML_INNER>(
+        layout, rows_or_cap, experts, n_blocks, int(blockIdx.x), expert, m_start, m_valid, bx);
+  }
+  if (expert < 0) return;
+  compute_w8a8_tile<FMT, Out, N_WAVES, 8, 2, B_FLAGS>(
+      a, b, sa, sb, c, expert, m_start, m_valid, bx, n, k, smem);
+}
+
+template <int FMT, typename Out, typename Count, int N_WAVES, int GROUP_N, uint32_t B_FLAGS, int LAY_MODE>
+__global__ __launch_bounds__(N_WAVES * 64, 2)
+void kernel_bm128_swizzled_w8(
+    const uint8_t* __restrict__ a, const N32Word* __restrict__ b,
+    const float* __restrict__ sa, const float* __restrict__ sb,
+    Out* __restrict__ c, const Count* __restrict__ layout,
+    int rows_or_cap, int experts, int n, int k) {
+  extern __shared__ uint8_t smem[];
+  constexpr int BN = N_WAVES * 64;
+  const int n_blocks = (n + BN - 1) / BN;
+  if constexpr (LAY_MODE == 2) {
+    const int live_rows = int(min(int64_t(rows_or_cap), static_cast<int64_t>(layout[experts])));
+    if (int(blockIdx.x) >= (((live_rows >> 7) + experts) * n_blocks)) return;
+  }
+  int expert, m_start, m_valid, bx, total_tasks;
+  resolve_task_swizzled_w8<Count, 128, 7, LAY_MODE>(
+      layout, rows_or_cap, experts, n_blocks, GROUP_N, int(blockIdx.x),
+      expert, m_start, m_valid, bx, total_tasks);
+  if (expert < 0) return;
+  compute_w8a8_tile<FMT, Out, N_WAVES, 8, 2, B_FLAGS>(
+      a, b, sa, sb, c, expert, m_start, m_valid, bx, n, k, smem);
+}
+
+template <int FMT, typename Out, typename Count, int N_WAVES, int GROUP_N, uint32_t B_FLAGS, int LAY_MODE>
+__global__ __launch_bounds__(N_WAVES * 64, 2)
+void kernel_slider_bm128_w8(
+    const uint8_t* __restrict__ a, const N32Word* __restrict__ b,
+    const float* __restrict__ sa, const float* __restrict__ sb,
+    Out* __restrict__ c, const Count* __restrict__ layout,
+    int rows_or_cap, int experts, int n, int k) {
+  extern __shared__ uint8_t smem[];
+  constexpr int BN = N_WAVES * 64;
+  const int n_blocks = (n + BN - 1) / BN;
+  for (int task = int(blockIdx.x); ; task += int(gridDim.x)) {
+    int expert, m_start, m_valid, bx, total_tasks;
+    resolve_task_swizzled_w8<Count, 128, 7, LAY_MODE>(
+        layout, rows_or_cap, experts, n_blocks, GROUP_N, task,
+        expert, m_start, m_valid, bx, total_tasks);
+    if (expert < 0) break;
+    compute_w8a8_tile<FMT, Out, N_WAVES, 8, 2, B_FLAGS>(
+        a, b, sa, sb, c, expert, m_start, m_valid, bx, n, k, smem);
+    w8_sync_cta();
+  }
+}
+
+template <int FMT, typename Out, typename Count, int GROUP_N, uint32_t B_FLAGS, int LAY_MODE>
+__global__ __launch_bounds__(512, 2)
+void kernel_bm256_2x4_w8(
+    const uint8_t* __restrict__ a, const N32Word* __restrict__ b,
+    const float* __restrict__ sa, const float* __restrict__ sb,
+    Out* __restrict__ c, const Count* __restrict__ layout,
+    int rows_or_cap, int experts, int n, int k) {
+  extern __shared__ uint8_t smem[];
+  const int n_blocks = (n + 255) >> 8;
+  int expert, m_start, m_valid, bx, total_tasks;
+  resolve_task_swizzled_w8<Count, 256, 8, LAY_MODE>(
+      layout, rows_or_cap, experts, n_blocks, GROUP_N, int(blockIdx.x),
+      expert, m_start, m_valid, bx, total_tasks);
+  if (expert < 0) return;
+  compute_bm256_2x4_w8<FMT, Out, B_FLAGS>(
+      a, b, sa, sb, c, expert, m_start, m_valid, bx, n, k, smem);
+}
+
+template <int FMT, typename Out, typename Count, int GROUP_N, uint32_t B_FLAGS, int LAY_MODE>
+__global__ __launch_bounds__(512, 2)
+void kernel_slider_bm256_2x4_w8(
+    const uint8_t* __restrict__ a, const N32Word* __restrict__ b,
+    const float* __restrict__ sa, const float* __restrict__ sb,
+    Out* __restrict__ c, const Count* __restrict__ layout,
+    int rows_or_cap, int experts, int n, int k) {
+  extern __shared__ uint8_t smem[];
+  const int n_blocks = (n + 255) >> 8;
+  for (int task = int(blockIdx.x); ; task += int(gridDim.x)) {
+    int expert, m_start, m_valid, bx, total_tasks;
+    resolve_task_swizzled_w8<Count, 256, 8, LAY_MODE>(
+        layout, rows_or_cap, experts, n_blocks, GROUP_N, task,
+        expert, m_start, m_valid, bx, total_tasks);
+    if (expert < 0) break;
+    compute_bm256_2x4_w8<FMT, Out, B_FLAGS>(
+        a, b, sa, sb, c, expert, m_start, m_valid, bx, n, k, smem);
+    w8_sync_cta();
+  }
+}
+
+// ============================================================================
+// 6. Small-M In-CTA Split-K=4 Kernels (Dense sched=6 & Masked sched=5)
+// ============================================================================
+template <int FMT, typename Out, int M_TILES>
+__global__ __launch_bounds__(256, 4)
+void dense_splitk4_w8_kernel(
+    const uint8_t* __restrict__ input,
+    const N32Word* __restrict__ weight,
+    const float* __restrict__ token_scale,
+    const float* __restrict__ channel_scale,
+    Out* __restrict__ output,
+    int rows, int n, int k) {
+  using Trait = W8Fmt<FMT>;
+  using Acc = typename Trait::Acc;
+  constexpr int Splits = 4, Batch = 2, BM = M_TILES * 16;
+  const int n32 = n >> 5;
+  const int nt = int(blockIdx.x) % n32;
+  const int m_base = (int(blockIdx.x) / n32) * BM;
+  if (m_base >= rows) return;
+  const int m_valid = min(BM, rows - m_base);
+
+  const int wave = __builtin_amdgcn_readfirstlane(int(threadIdx.x) >> 6);
+  const int lane = int(threadIdx.x) & 63;
+  const int r = lane & 15;
+  const int g = lane >> 4;
+  const int chunks = k >> 6;
+  const uint32_t b_lane = uint32_t(lane * 16);
+  const uint32_t b_nt_bytes = uint32_t(__builtin_amdgcn_readfirstlane(uint32_t(nt * 2048)));
+  const uint32_t b_k_stride = uint32_t(__builtin_amdgcn_readfirstlane(uint32_t(n32 * 2048)));
+
+  extern __shared__ N32Word red_lds[];
+  N32Word br = w8_rsrc_b<0x00800000u>(weight);
+
+  const W8Reg16* act_ptrs[M_TILES];
+#pragma unroll
+  for (int mi = 0; mi < M_TILES; ++mi) {
+    int rr = min(mi * 16 + r, m_valid - 1);
+    act_ptrs[mi] = reinterpret_cast<const W8Reg16*>(input + int64_t(m_base + rr) * k) + g;
+  }
+
+  Acc acc[M_TILES][2];
+#pragma unroll
+  for (int mi = 0; mi < M_TILES; ++mi) {
+    acc[mi][0] = Trait::zero();
+    acc[mi][1] = Trait::zero();
+  }
+
+  int base = 0;
+#pragma clang loop unroll(disable)
+  for (; base + Splits * Batch <= chunks; base += Splits * Batch) {
+    W8Reg16 wv[Batch][2];
+    W8Reg16 xv[Batch][M_TILES];
+#pragma unroll
+    for (int j = 0; j < Batch; ++j) {
+      const int h = base + j * Splits + wave;
+      const uint32_t soff = b_nt_bytes + uint32_t(h) * b_k_stride;
+      w8_load_b<1>(wv[j], b_lane, br, soff);
+#pragma unroll
+      for (int mi = 0; mi < M_TILES; ++mi) {
+        xv[j][mi] = act_ptrs[mi][h * 4];
+      }
+    }
+    wait_w8_loads<0>();
+#pragma unroll
+    for (int j = 0; j < Batch; ++j) {
+#pragma unroll
+      for (int mi = 0; mi < M_TILES; ++mi) {
+        acc[mi][0] = Trait::mma(xv[j][mi].half[0], wv[j][0].half[0], acc[mi][0]);
+        acc[mi][1] = Trait::mma(xv[j][mi].half[0], wv[j][0].half[1], acc[mi][1]);
+        acc[mi][0] = Trait::mma(xv[j][mi].half[1], wv[j][1].half[0], acc[mi][0]);
+        acc[mi][1] = Trait::mma(xv[j][mi].half[1], wv[j][1].half[1], acc[mi][1]);
+      }
+    }
+  }
+#pragma clang loop unroll(disable)
+  for (; base < chunks; base += Splits) {
+    const int h = base + wave;
+    if (h < chunks) {
+      W8Reg16 wv[2];
+      W8Reg16 xv[M_TILES];
+      const uint32_t soff = b_nt_bytes + uint32_t(h) * b_k_stride;
+      w8_load_b<1>(wv, b_lane, br, soff);
+#pragma unroll
+      for (int mi = 0; mi < M_TILES; ++mi) {
+        xv[mi] = act_ptrs[mi][h * 4];
+      }
+      wait_w8_loads<0>();
+#pragma unroll
+      for (int mi = 0; mi < M_TILES; ++mi) {
+        acc[mi][0] = Trait::mma(xv[mi].half[0], wv[0].half[0], acc[mi][0]);
+        acc[mi][1] = Trait::mma(xv[mi].half[0], wv[0].half[1], acc[mi][1]);
+        acc[mi][0] = Trait::mma(xv[mi].half[1], wv[1].half[0], acc[mi][0]);
+        acc[mi][1] = Trait::mma(xv[mi].half[1], wv[1].half[1], acc[mi][1]);
+      }
+    }
+  }
+
+  const int col = nt * 32 + g * 8;
+  float bs[8];
+  if (wave == 0) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) bs[j] = channel_scale[col + j];
+  }
+  const bool aligned_out = (reinterpret_cast<uintptr_t>(output) & 15) == 0;
+
+#pragma unroll
+  for (int mi = 0; mi < M_TILES; ++mi) {
+    if (wave > 0) {
+#pragma unroll
+      for (int p = 0; p < 2; ++p) {
+        red_lds[((wave - 1) * 2 + p) * 64 + g * 16 + r] = __builtin_bit_cast(N32Word, acc[mi][p]);
+      }
+    }
+    __syncthreads();
+    if (wave == 0 && (mi * 16 + r) < m_valid) {
+#pragma unroll
+      for (int q = 0; q < Splits - 1; ++q) {
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+          acc[mi][p] += __builtin_bit_cast(Acc, red_lds[(q * 2 + p) * 64 + g * 16 + r]);
+        }
+      }
+      const int64_t dst_row = int64_t(m_base) + mi * 16 + r;
+      const float sx = token_scale[dst_row];
+      union OutVec { U16x8 v16; uint32_t u32[4]; } out_v;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        float v0 = float(acc[mi][0][j]) * sx * bs[2 * j + 0];
+        float v1 = float(acc[mi][1][j]) * sx * bs[2 * j + 1];
+        out_v.u32[j] = pack_out_pair_w8<Out>(v0, v1);
+      }
+      Out* dst = output + dst_row * n + col;
+      if (aligned_out) {
+        *reinterpret_cast<U16x8*>(dst) = out_v.v16;
+      } else {
+        const Out* elems = reinterpret_cast<const Out*>(&out_v);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) dst[j] = elems[j];
+      }
+    }
+    if constexpr (M_TILES > 1) {
+      if (mi + 1 < M_TILES) __syncthreads();
+    }
+  }
+}
+
+template <int FMT, typename Out, typename Count>
+__global__ __launch_bounds__(256, 4)
+void masked_splitk4_w8_kernel(
+    const uint8_t* __restrict__ input,
+    const N32Word* __restrict__ weight,
+    const float* __restrict__ token_scale,
+    const float* __restrict__ channel_scale,
+    Out* __restrict__ output,
+    const Count* __restrict__ counts,
+    int capacity, int experts, int n, int k) {
+  using Trait = W8Fmt<FMT>;
+  using Acc = typename Trait::Acc;
+  const int wave = __builtin_amdgcn_readfirstlane(int(threadIdx.x) >> 6);
+  const int lane = int(threadIdx.x) & 63;
+  const int r = lane & 15;
+  const int g = lane >> 4;
+  extern __shared__ uint8_t smem[];
+
+  const int lane_live = lane < experts ? int(min(int64_t(capacity), max(int64_t{0}, int64_t(counts[lane])))) : 0;
+  const uint64_t live_mask = __ballot(lane_live > 0);
+  const int num_live = __popcll(live_mask);
+  if (num_live == 0) return;
+
+  if (experts <= 64 && num_live <= 4 && __ballot(lane_live > 4) == 0) {
+    constexpr int Splits = 4, Batch = 2;
+    const int n32 = n >> 5;
+    const int nt = int(blockIdx.x) % n32;
+    const int ordinal = int(blockIdx.x) / n32;
+    if (ordinal >= num_live) return;
+    uint64_t bits = live_mask;
+    for (int i = 0; i < ordinal; ++i) bits &= bits - 1;
+    const int e = __ffsll(static_cast<unsigned long long>(bits)) - 1;
+    const int live = __shfl(lane_live, e);
+    const int chunks = k >> 6;
+    const uint32_t b_lane = uint32_t(lane * 16);
+    const uint32_t b_nt_bytes = uint32_t(__builtin_amdgcn_readfirstlane(uint32_t(nt * 2048)));
+    const uint32_t b_k_stride = uint32_t(__builtin_amdgcn_readfirstlane(uint32_t(n32 * 2048)));
+
+    N32Word br = w8_rsrc_b<0x00800000u>(weight + int64_t(e) * chunks * n32 * 128);
+    const int64_t first = int64_t(e) * capacity;
+    const auto* act = reinterpret_cast<const W8Reg16*>(input + (first + min(r, live - 1)) * k) + g;
+    Acc acc[2] = {Trait::zero(), Trait::zero()};
+
+    int base = 0;
+#pragma clang loop unroll(disable)
+    for (; base + Splits * Batch <= chunks; base += Splits * Batch) {
+      W8Reg16 wv[Batch][2];
+      W8Reg16 xv[Batch];
+#pragma unroll
+      for (int j = 0; j < Batch; ++j) {
+        const int h = base + j * Splits + wave;
+        w8_load_b<1>(wv[j], b_lane, br, b_nt_bytes + uint32_t(h) * b_k_stride);
+        xv[j] = act[h * 4];
+      }
+      wait_w8_loads<0>();
+#pragma unroll
+      for (int j = 0; j < Batch; ++j) {
+        acc[0] = Trait::mma(xv[j].half[0], wv[j][0].half[0], acc[0]);
+        acc[1] = Trait::mma(xv[j].half[0], wv[j][0].half[1], acc[1]);
+        acc[0] = Trait::mma(xv[j].half[1], wv[j][1].half[0], acc[0]);
+        acc[1] = Trait::mma(xv[j].half[1], wv[j][1].half[1], acc[1]);
+      }
+    }
+#pragma clang loop unroll(disable)
+    for (; base < chunks; base += Splits) {
+      const int h = base + wave;
+      if (h < chunks) {
+        W8Reg16 wv[2];
+        w8_load_b<1>(wv, b_lane, br, b_nt_bytes + uint32_t(h) * b_k_stride);
+        W8Reg16 xv = act[h * 4];
+        wait_w8_loads<0>();
+        acc[0] = Trait::mma(xv.half[0], wv[0].half[0], acc[0]);
+        acc[1] = Trait::mma(xv.half[0], wv[0].half[1], acc[1]);
+        acc[0] = Trait::mma(xv.half[1], wv[1].half[0], acc[0]);
+        acc[1] = Trait::mma(xv.half[1], wv[1].half[1], acc[1]);
+      }
+    }
+
+    auto* a_lds = reinterpret_cast<N32Word*>(smem);
+    if (wave && r < live) {
+#pragma unroll
+      for (int p = 0; p < 2; ++p) {
+        a_lds[(wave * 2 + p) * 16 + g * 4 + r] = __builtin_bit_cast(N32Word, acc[p]);
+      }
+    }
+    __syncthreads();
+    if (!wave && r < live) {
+#pragma unroll
+      for (int q = 1; q < Splits; ++q) {
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+          acc[p] += __builtin_bit_cast(Acc, a_lds[(q * 2 + p) * 16 + g * 4 + r]);
+        }
+      }
+      const int col = nt * 32 + g * 8;
+      const float sx = token_scale[first + r];
+      const float* sb_e = channel_scale + int64_t(e) * n + col;
+      union OutVec { U16x8 v16; uint32_t u32[4]; } out_v;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        float v0 = float(acc[0][j]) * sx * sb_e[2 * j + 0];
+        float v1 = float(acc[1][j]) * sx * sb_e[2 * j + 1];
+        out_v.u32[j] = pack_out_pair_w8<Out>(v0, v1);
+      }
+      Out* dst = output + (first + r) * n + col;
+      if ((reinterpret_cast<uintptr_t>(output) & 15) == 0) {
+        *reinterpret_cast<U16x8*>(dst) = out_v.v16;
+      } else {
+        const Out* elems = reinterpret_cast<const Out*>(&out_v);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) dst[j] = elems[j];
+      }
+    }
+    return;
+  }
+
+  run_decode_slider_w8<FMT, Out, Count, 1, 1, 0x00800000u, 1>(
+      input, weight, token_scale, channel_scale, output, counts, capacity, experts, n, k, smem);
+}
+
+// ============================================================================
+// 7. Indexed Top-K MoE Persistent Double-Buffered Slider (sched=30) + Fallback
+// ============================================================================
+template <int FMT, int M_TILES, int CUR, bool FIRST>
+__device__ __forceinline__ void w8_indexed_k_step_vec(
+    int s, int stages, uint32_t next_b_off,
+    uint32_t lds_base, uint8_t* smem, int row, int cg, int tid, int r0, int r1,
+    const N32Word* a0_vec, const N32Word* a1_vec,
+    uint32_t b_lane, N32Word br,
+    W8Reg16 (&a_reg)[M_TILES], W8Reg16 (&cur_b)[4], W8Reg16 (&nxt_b)[4],
+    typename W8Fmt<FMT>::Acc (&acc)[M_TILES][4]) {
+  constexpr int NXT = CUR ^ 1;
+  constexpr int BM = M_TILES * 16;
+  constexpr int BUF_BYTES = M_TILES * 1024;
+
+  w8_read_a_lds<M_TILES, CUR, BUF_BYTES>(a_reg, lds_base, row, cg);
+  asm volatile("s_waitcnt vmcnt(0)\n" : "+v"(cur_b[0].u4), "+v"(cur_b[1].u4), "+v"(cur_b[2].u4), "+v"(cur_b[3].u4) :: "memory");
+  __builtin_amdgcn_sched_barrier(0);
+
+  N32Word a_ldg0{0, 0, 0, 0};
+  N32Word a_ldg1{0, 0, 0, 0};
+  if (s + 1 < stages) {
+    const int k_vec_off = (s + 1) * 4;
+    if (r0 < BM) a_ldg0 = a0_vec[k_vec_off];
+    if constexpr (M_TILES > 4) {
+      if (r1 < BM) a_ldg1 = a1_vec[k_vec_off];
+    }
+    w8_load_b<2>(nxt_b, b_lane, br, next_b_off);
+  }
+
+  asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+  __builtin_amdgcn_sched_barrier(0);
+
+  w8_mma_half<FMT, M_TILES, 2, 0, 0, FIRST>(a_reg, cur_b[0], cur_b[1], acc);
+  if constexpr (M_TILES > 1) {
+    w8_mma_half<FMT, M_TILES, 2, 0, 1, FIRST>(a_reg, cur_b[0], cur_b[1], acc);
+  }
+  w8_mma_half<FMT, M_TILES, 2, 1, 0, FIRST>(a_reg, cur_b[2], cur_b[3], acc);
+  if constexpr (M_TILES > 1) {
+    w8_mma_half<FMT, M_TILES, 2, 1, 1, FIRST>(a_reg, cur_b[2], cur_b[3], acc);
+  }
+
+  if (s + 1 < stages) {
+    asm volatile("s_waitcnt vmcnt(4)\n" ::: "memory");
+    uint8_t* stage_smem = smem + NXT * BUF_BYTES;
+    if (r0 < BM) *reinterpret_cast<N32Word*>(stage_smem + tid * 16) = a_ldg0;
+    if constexpr (M_TILES > 4) {
+      if (r1 < BM) *reinterpret_cast<N32Word*>(stage_smem + (tid + 256) * 16) = a_ldg1;
+    }
+    asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+    w8_sync_cta();
+  }
+}
+
+template <int FMT, typename Out, int M_TILES, uint32_t B_FLAGS>
+__device__ __forceinline__ void compute_indexed_tile_w8(
+    const uint8_t* __restrict__ a_ptr, const N32Word* __restrict__ b_ptr,
+    const float* __restrict__ sa_ptr, const float* __restrict__ sb_ptr,
+    Out* __restrict__ c_ptr, const int* __restrict__ sorted,
+    int rows, int experts, int n, int k, int top_k,
+    int expert, int first, int live, int bx, uint8_t* smem) {
+  constexpr int BM = M_TILES * 16;
+  constexpr int BUF_BYTES = M_TILES * 1024;
+  const int tid = int(threadIdx.x);
+  const int lane = tid & 63;
+  const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
+  const int row = lane & 15;
+  const int cg = lane >> 4;
+  const uint32_t lds_base = uint32_t(reinterpret_cast<uintptr_t>(smem));
+  const int stages = k >> 6;
+  const int n32 = n >> 5;
+  const int64_t row_limit = int64_t(rows) * top_k;
+
+  const int r0 = tid >> 2;
+  const int r1 = r0 + 64;
+  const int cg_swiz0 = (tid & 3) ^ ((r0 >> 1) & 3);
+  const int cg_swiz1 = (tid & 3) ^ ((r1 >> 1) & 3);
+
+  auto resolve_in_row = [&](int rr) -> int64_t {
+    if (rr >= live) return 0;
+    int dst = sorted[first + rr];
+    if (dst < 0 || int64_t(dst) >= row_limit) return 0;
+    return int64_t(dst / top_k);
+  };
+  const int64_t safe_r0 = (r0 < BM) ? resolve_in_row(r0) : 0;
+  const int64_t safe_r1 = (M_TILES > 4 && r1 < BM) ? resolve_in_row(r1) : 0;
+
+  N32Word br = w8_rsrc_b<B_FLAGS>(b_ptr + int64_t(expert) * stages * n32 * 128);
+  const uint32_t b_lane = uint32_t(lane * 16);
+  const int raw_nt = bx * 8 + wave * 2;
+  const int safe_nt = min(raw_nt, max(0, n32 - 2));
+  const uint32_t b_n_base = uint32_t(__builtin_amdgcn_readfirstlane(uint32_t(safe_nt * 2048)));
+  const uint32_t b_k_stride = uint32_t(__builtin_amdgcn_readfirstlane(uint32_t(n32 * 2048)));
+
+  typename W8Fmt<FMT>::Acc acc[M_TILES][4];
+  W8Reg16 a_reg[M_TILES];
+  W8Reg16 packed[2][4];
+
+  const int64_t a_bytes = int64_t(rows) * int64_t(k);
+  if (a_bytes > 0 && a_bytes < (1LL << 31)) {
+    N32Word ar = w8_rsrc_c(a_ptr, uint32_t(a_bytes));
+    const uint32_t av0 = uint32_t(safe_r0 * k + cg_swiz0 * 16);
+    const uint32_t av1 = uint32_t(safe_r1 * k + cg_swiz1 * 16);
+
+    if (wave < M_TILES) {
+      const uint32_t m0 = lds_base + uint32_t(wave * 1024);
+      asm volatile("s_mov_b32 m0, %1\n\tbuffer_load_dwordx4 %0, %2, 0 offen lds\n"
+                   : : "v"(av0), "s"(m0), "s"(ar) : "memory");
+    }
+    if constexpr (M_TILES > 4) {
+      if (wave + 4 < M_TILES) {
+        const uint32_t m0 = lds_base + uint32_t((wave + 4) * 1024);
+        asm volatile("s_mov_b32 m0, %1\n\tbuffer_load_dwordx4 %0, %2, 0 offen lds\n"
+                     : : "v"(av1), "s"(m0), "s"(ar) : "memory");
+      }
+    }
+    w8_load_b<2>(packed[0], b_lane, br, b_n_base);
+    asm volatile("s_waitcnt vmcnt(0)\n" ::: "memory");
+    w8_sync_cta();
+
+    uint32_t k_soff = b_n_base + b_k_stride;
+    w8_k_step<FMT, 4, M_TILES, 2, 0, true>(
+        0, stages, k_soff, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, a_reg, packed, acc);
+    int s = 1;
+#pragma unroll 1
+    for (; s + 1 < stages; s += 2) {
+      k_soff += b_k_stride;
+      w8_k_step<FMT, 4, M_TILES, 2, 1, false>(
+          s, stages, k_soff, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, a_reg, packed, acc);
+      k_soff += b_k_stride;
+      w8_k_step<FMT, 4, M_TILES, 2, 0, false>(
+          s + 1, stages, k_soff, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, a_reg, packed, acc);
+    }
+    if (s < stages) {
+      w8_k_step<FMT, 4, M_TILES, 2, 1, false>(
+          s, stages, 0u, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, a_reg, packed, acc);
+    }
+  } else {
+    const N32Word* a0_vec = reinterpret_cast<const N32Word*>(a_ptr + safe_r0 * k + cg_swiz0 * 16);
+    const N32Word* a1_vec = reinterpret_cast<const N32Word*>(a_ptr + safe_r1 * k + cg_swiz1 * 16);
+    if (r0 < BM) *reinterpret_cast<N32Word*>(smem + tid * 16) = a0_vec[0];
+    if constexpr (M_TILES > 4) {
+      if (r1 < BM) *reinterpret_cast<N32Word*>(smem + (tid + 256) * 16) = a1_vec[0];
+    }
+    w8_load_b<2>(packed[0], b_lane, br, b_n_base);
+    asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+    w8_sync_cta();
+
+    uint32_t k_soff = b_n_base + b_k_stride;
+    w8_indexed_k_step_vec<FMT, M_TILES, 0, true>(
+        0, stages, k_soff, lds_base, smem, row, cg, tid, r0, r1,
+        a0_vec, a1_vec, b_lane, br, a_reg, packed[0], packed[1], acc);
+    int s = 1;
+#pragma unroll 1
+    for (; s + 1 < stages; s += 2) {
+      k_soff += b_k_stride;
+      w8_indexed_k_step_vec<FMT, M_TILES, 1, false>(
+          s, stages, k_soff, lds_base, smem, row, cg, tid, r0, r1,
+          a0_vec, a1_vec, b_lane, br, a_reg, packed[1], packed[0], acc);
+      k_soff += b_k_stride;
+      w8_indexed_k_step_vec<FMT, M_TILES, 0, false>(
+          s + 1, stages, k_soff, lds_base, smem, row, cg, tid, r0, r1,
+          a0_vec, a1_vec, b_lane, br, a_reg, packed[0], packed[1], acc);
+    }
+    if (s < stages) {
+      w8_indexed_k_step_vec<FMT, M_TILES, 1, false>(
+          s, stages, 0u, lds_base, smem, row, cg, tid, r0, r1,
+          a0_vec, a1_vec, b_lane, br, a_reg, packed[1], packed[0], acc);
+    }
+  }
+
+  const int col_base = bx * 256 + wave * 64;
+  if (col_base >= n) return;
+  const float* sb_e = sb_ptr + int64_t(expert) * n + col_base;
+  float bs[2][8];
+#pragma unroll
+  for (int nh = 0; nh < 2; ++nh) {
+    const int c = nh * 32 + cg * 8;
+    if (col_base + nh * 32 < n) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) bs[nh][i] = sb_e[c + i];
+    }
+  }
+  const bool aligned_out = (reinterpret_cast<uintptr_t>(c_ptr) & 15) == 0;
+
+#pragma unroll
+  for (int mi = 0; mi < M_TILES; ++mi) {
+    const int r_local = mi * 16 + row;
+    if (r_local < live) {
+      const int dst_row = sorted[first + r_local];
+      if (dst_row >= 0 && int64_t(dst_row) < row_limit) {
+        const float as = sa_ptr[dst_row / top_k];
+#pragma unroll
+        for (int nh = 0; nh < 2; ++nh) {
+          const int c = col_base + nh * 32 + cg * 8;
+          if (c < n) {
+            union OutVec { U16x8 v16; uint32_t u32[4]; } out_v;
+#pragma unroll
+            for (int rr = 0; rr < 4; ++rr) {
+              float v0 = float(acc[mi][nh * 2 + 0][rr]) * as * bs[nh][2 * rr + 0];
+              float v1 = float(acc[mi][nh * 2 + 1][rr]) * as * bs[nh][2 * rr + 1];
+              out_v.u32[rr] = pack_out_pair_w8<Out>(v0, v1);
+            }
+            Out* dst = c_ptr + int64_t(dst_row) * n + c;
+            if (aligned_out) {
+              *reinterpret_cast<U16x8*>(dst) = out_v.v16;
+            } else {
+              const Out* elems = reinterpret_cast<const Out*>(&out_v);
+#pragma unroll
+              for (int i = 0; i < 8; ++i) dst[i] = elems[i];
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+template <int FMT, typename Out, int MAX_M_TILES, uint32_t B_FLAGS>
+__global__ __launch_bounds__(256, 2)
+void kernel_indexed_slider_w8(
+    const uint8_t* __restrict__ a, const N32Word* __restrict__ b,
+    const float* __restrict__ sa, const float* __restrict__ sb,
+    Out* __restrict__ c, const int* __restrict__ sorted,
+    const int* __restrict__ ids, const int* __restrict__ padded,
+    int rows, int experts, int n, int k, int top_k, int block_rows, int sorted_capacity,
+    int num_blocks) {
+  extern __shared__ uint8_t smem[];
+  const int n_blocks = (n + 255) >> 8;
+  const int valid_padded = min(*padded, sorted_capacity);
+  const int active_m_blocks = min(num_blocks, (valid_padded + block_rows - 1) / block_rows);
+  const int total_tasks = active_m_blocks * n_blocks;
+  if (total_tasks <= 0 || rows <= 0) return;
+
+  const int lane = int(threadIdx.x) & 63;
+  const int64_t row_limit = int64_t(rows) * top_k;
+
+  for (int task = int(blockIdx.x); task < total_tasks; task += int(gridDim.x)) {
+    const int m_blk = task / n_blocks;
+    const int bx = task - m_blk * n_blocks;
+    const int first = m_blk * block_rows;
+    const int live = min(block_rows, valid_padded - first);
+    if (live > 0) {
+      const int e = __builtin_amdgcn_readfirstlane(ids[m_blk]);
+      if (e >= 0 && e < experts) {
+        int last_valid = -1;
+        for (int off = lane; off < live; off += 64) {
+          int s = sorted[first + off];
+          if (s >= 0 && int64_t(s) < row_limit) last_valid = off;
+        }
+#pragma unroll
+        for (int sh = 32; sh >= 1; sh >>= 1) last_valid = max(last_valid, __shfl_xor(last_valid, sh, 64));
+        const int eff_live = __builtin_amdgcn_readfirstlane(last_valid + 1);
+        if (eff_live > 0) {
+          if constexpr (MAX_M_TILES == 8) {
+            if (eff_live <= 16) {
+              compute_indexed_tile_w8<FMT, Out, 1, B_FLAGS>(a, b, sa, sb, c, sorted, rows, experts, n, k, top_k, e, first, eff_live, bx, smem);
+            } else if (eff_live <= 32) {
+              compute_indexed_tile_w8<FMT, Out, 2, B_FLAGS>(a, b, sa, sb, c, sorted, rows, experts, n, k, top_k, e, first, eff_live, bx, smem);
+            } else if (eff_live <= 64) {
+              compute_indexed_tile_w8<FMT, Out, 4, B_FLAGS>(a, b, sa, sb, c, sorted, rows, experts, n, k, top_k, e, first, eff_live, bx, smem);
+            } else {
+              compute_indexed_tile_w8<FMT, Out, 8, B_FLAGS>(a, b, sa, sb, c, sorted, rows, experts, n, k, top_k, e, first, eff_live, bx, smem);
+            }
+          } else if constexpr (MAX_M_TILES == 4) {
+            if (eff_live <= 16) {
+              compute_indexed_tile_w8<FMT, Out, 1, B_FLAGS>(a, b, sa, sb, c, sorted, rows, experts, n, k, top_k, e, first, eff_live, bx, smem);
+            } else if (eff_live <= 32) {
+              compute_indexed_tile_w8<FMT, Out, 2, B_FLAGS>(a, b, sa, sb, c, sorted, rows, experts, n, k, top_k, e, first, eff_live, bx, smem);
+            } else {
+              compute_indexed_tile_w8<FMT, Out, 4, B_FLAGS>(a, b, sa, sb, c, sorted, rows, experts, n, k, top_k, e, first, eff_live, bx, smem);
+            }
+          } else if constexpr (MAX_M_TILES == 2) {
+            if (eff_live <= 16) {
+              compute_indexed_tile_w8<FMT, Out, 1, B_FLAGS>(a, b, sa, sb, c, sorted, rows, experts, n, k, top_k, e, first, eff_live, bx, smem);
+            } else {
+              compute_indexed_tile_w8<FMT, Out, 2, B_FLAGS>(a, b, sa, sb, c, sorted, rows, experts, n, k, top_k, e, first, eff_live, bx, smem);
+            }
+          } else {
+            compute_indexed_tile_w8<FMT, Out, 1, B_FLAGS>(a, b, sa, sb, c, sorted, rows, experts, n, k, top_k, e, first, eff_live, bx, smem);
+          }
+        }
+      }
+    }
+    w8_sync_cta();
+  }
+}
+
+// General arbitrary-block_rows fallback for indexed / non-standard routing
+template <int FMT, typename Out, typename Count, bool INDEXED>
+__global__ __launch_bounds__(256)
+void w8_routed_fallback(
+    const uint8_t* __restrict__ a, const N32Word* __restrict__ w,
+    const float* __restrict__ sa, const float* __restrict__ sw,
+    Out* __restrict__ out, const Count* __restrict__ offsets,
+    const int* __restrict__ sorted, const int* __restrict__ ids, const int* __restrict__ padded,
+    int rows, int experts, int n, int k, int top_k, int block_rows, int sorted_capacity) {
+  using Trait = W8Fmt<FMT>;
+  using Acc = typename Trait::Acc;
+  const int tile = int(blockIdx.x) * 4 + int(threadIdx.x) / 64;
+  const int lane = int(threadIdx.x) & 63;
+  const int r = lane & 15, g = lane >> 4;
+  const int n32 = n >> 5;
+  if (tile >= n32) return;
+
+  int e = int(blockIdx.z), first = 0, live = rows;
+  if constexpr (INDEXED) {
+    first = int(blockIdx.y) * block_rows;
+    live = min(block_rows, min(*padded, sorted_capacity) - first);
+    if (live <= 0) return;
+    e = ids[blockIdx.y];
+    if (e < 0 || e >= experts) return;
+  } else if (offsets) {
+    first = int(min(int64_t(rows), max(int64_t{0}, int64_t(offsets[e]))));
+    live = int(min(int64_t(rows), int64_t(offsets[e + 1]))) - first;
+  }
+
+  const int chunks = k >> 6;
+  const N32Word* be = w + int64_t(e) * chunks * n32 * 128;
+  for (int m = INDEXED ? 0 : int(blockIdx.y) * 16; m < live; m += INDEXED ? 16 : int(gridDim.y) * 16) {
+    int dst = first + m + r;
+    bool valid = m + r < live;
+    if constexpr (INDEXED) {
+      dst = valid ? sorted[dst] : -1;
+      valid = dst >= 0 && int64_t(dst) < int64_t(rows) * top_k;
+    }
+    int src = valid ? (INDEXED ? dst / top_k : dst) : 0;
+    Acc sum[2] = {Trait::zero(), Trait::zero()};
+    for (int h = 0; h < chunks; ++h) {
+      W8Reg16 av, bv0, bv1;
+      __builtin_memcpy(&av, a + int64_t(src) * k + h * 64 + g * 16, 16);
+      const int64_t wbase = (int64_t(h) * n32 + tile) * 128;
+      bv0.u4 = be[wbase + lane];
+      bv1.u4 = be[wbase + 64 + lane];
+      sum[0] = Trait::mma(av.half[0], bv0.half[0], sum[0]);
+      sum[1] = Trait::mma(av.half[0], bv0.half[1], sum[1]);
+      sum[0] = Trait::mma(av.half[1], bv1.half[0], sum[0]);
+      sum[1] = Trait::mma(av.half[1], bv1.half[1], sum[1]);
+    }
+    if (valid) {
+      const int col = tile * 32 + g * 8;
+      const float sx = sa[src];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+          float y = float(sum[p][j]) * sx * sw[int64_t(e) * n + col + j * 2 + p];
+          if constexpr (std::is_same_v<Out, __half>) asm("" : "+v"(y));
+          out[int64_t(dst) * n + col + j * 2 + p] = static_cast<Out>(y);
+        }
+      }
+    }
+  }
+}
+
+// ============================================================================
+// 8. Host Dispatchers
+// ============================================================================
+template <int FMT, class Out, class Count, int LAY_MODE>
+int launch_mode_w8(
+    const uint8_t* input, const N32Word* weight, const float* sa, const float* sw, Out* output,
+    const void* layout, int rows_or_cap, int experts, int n, int k, int sched_id, int blocks,
+    hipStream_t stream) {
+  auto counts = static_cast<const Count*>(layout);
+  if (rows_or_cap <= 0 || experts <= 0) return hipSuccess;
+
+  const int n_blocks4 = (n + 255) >> 8;
+  const int n_blocks8 = (n + 511) >> 9;
+  const int default_grid = (blocks > 1) ? blocks : (2 * kDefaultW8CUs);
+  const int bm64_grid = (blocks > 1) ? blocks : (3 * kDefaultW8CUs);
+  const int bm128_grid = (blocks > 1) ? blocks : (3 * kDefaultW8CUs);
+  const int bm256_grid = (blocks > 1) ? blocks : kDefaultW8CUs;
+  const int m_tile_shift = (LAY_MODE == 2) ? ((rows_or_cap >> 7) + experts)
+                                           : (experts * ((rows_or_cap + 127) >> 7));
+  const int m_tile_256 = (LAY_MODE == 2) ? ((rows_or_cap >> 8) + experts)
+                                         : (experts * ((rows_or_cap + 255) >> 8));
+
+  int eff_sched = sched_id;
+  if (eff_sched == 18) eff_sched = 17;
+  // Fall back 8-wave BN=512 schedules to 4-wave BN=256 when N % 512 != 0
+  if ((n & 511) != 0) {
+    if (eff_sched == 14) eff_sched = 13;
+    else if (eff_sched == 15) eff_sched = 11;
+    else if (eff_sched == 17) eff_sched = 16;
+    else if (eff_sched == 23) eff_sched = 10;
+  }
+  if constexpr (LAY_MODE == 0) {
+    if (eff_sched == 4 || eff_sched == 5) eff_sched = (rows_or_cap <= 64 && (k % 256 == 0)) ? 6 : 16;
+    if (eff_sched == 6 && (rows_or_cap > 64 || (k % 256 != 0))) eff_sched = 7;
+  } else {
+    if (eff_sched == 5 || eff_sched == 6) eff_sched = 3;
+    if constexpr (LAY_MODE == 1) {
+      if (eff_sched == 20 || eff_sched == 22) eff_sched = 10;
+      else if (eff_sched == 21) eff_sched = 16;
+    }
+  }
+
+  switch (eff_sched) {
+    case 1:
+      kernel_slider_bm16_w8<FMT, Out, Count, LAY_MODE>
+          <<<dim3(default_grid), dim3(256), 2048, stream>>>(
+              input, weight, sa, sw, output, counts, rows_or_cap, experts, n, k);
+      return hipGetLastError();
+    case 2:
+      kernel_slider_bm32_w8<FMT, Out, Count, LAY_MODE>
+          <<<dim3(default_grid), dim3(256), 4096, stream>>>(
+              input, weight, sa, sw, output, counts, rows_or_cap, experts, n, k);
+      return hipGetLastError();
+    case 3:
+      kernel_slider_bm64_w8<FMT, Out, Count, 0x00800000u, LAY_MODE>
+          <<<dim3(bm64_grid), dim3(256), 8192, stream>>>(
+              input, weight, sa, sw, output, counts, rows_or_cap, experts, n, k);
+      return hipGetLastError();
+    case 4:
+      kernel_slider_adapt_w8<FMT, Out, Count, LAY_MODE>
+          <<<dim3(bm128_grid), dim3(256), 16384, stream>>>(
+              input, weight, sa, sw, output, counts, rows_or_cap, experts, n, k);
+      return hipGetLastError();
+    case 6:
+      if constexpr (LAY_MODE == 0) {
+        const int n32 = n >> 5;
+        if (rows_or_cap <= 16) {
+          dense_splitk4_w8_kernel<FMT, Out, 1>
+              <<<dim3(n32 * ((rows_or_cap + 15) >> 4)), dim3(256), 6144, stream>>>(
+                  input, weight, sa, sw, output, rows_or_cap, n, k);
+        } else if (rows_or_cap <= 32) {
+          dense_splitk4_w8_kernel<FMT, Out, 2>
+              <<<dim3(n32 * ((rows_or_cap + 31) >> 5)), dim3(256), 6144, stream>>>(
+                  input, weight, sa, sw, output, rows_or_cap, n, k);
+        } else {
+          dense_splitk4_w8_kernel<FMT, Out, 4>
+              <<<dim3(n32 * ((rows_or_cap + 63) >> 6)), dim3(256), 6144, stream>>>(
+                  input, weight, sa, sw, output, rows_or_cap, n, k);
+        }
+        return hipGetLastError();
+      }
+      break;
+    case 7:
+      kernel_slider_bm16_bn128_w8<FMT, Out, Count, LAY_MODE>
+          <<<dim3(default_grid), dim3(256), 2048, stream>>>(
+              input, weight, sa, sw, output, counts, rows_or_cap, experts, n, k);
+      return hipGetLastError();
+    case 8:
+      kernel_slider_bm32_bn128_w8<FMT, Out, Count, LAY_MODE>
+          <<<dim3(default_grid), dim3(256), 4096, stream>>>(
+              input, weight, sa, sw, output, counts, rows_or_cap, experts, n, k);
+      return hipGetLastError();
+    case 10:
+      if (m_tile_shift > 0 && n_blocks4 > 0) {
+        kernel_bm128_w8<FMT, Out, Count, 4, false, 0x0u, LAY_MODE>
+            <<<dim3(m_tile_shift * n_blocks4), dim3(256), 16384, stream>>>(
+                input, weight, sa, sw, output, counts, rows_or_cap, experts, n, k);
+      }
+      return hipGetLastError();
+    case 11:
+      if (m_tile_shift > 0 && n_blocks4 > 0) {
+        kernel_bm128_w8<FMT, Out, Count, 4, true, 0x0u, LAY_MODE>
+            <<<dim3(m_tile_shift * n_blocks4), dim3(256), 16384, stream>>>(
+                input, weight, sa, sw, output, counts, rows_or_cap, experts, n, k);
+      }
+      return hipGetLastError();
+    case 12:
+      if (m_tile_shift > 0 && n_blocks4 > 0) {
+        kernel_bm128_swizzled_w8<FMT, Out, Count, 4, 2, 0x0u, LAY_MODE>
+            <<<dim3(m_tile_shift * n_blocks4), dim3(256), 16384, stream>>>(
+                input, weight, sa, sw, output, counts, rows_or_cap, experts, n, k);
+      }
+      return hipGetLastError();
+    case 13:
+      if (m_tile_shift > 0 && n_blocks4 > 0) {
+        kernel_bm128_swizzled_w8<FMT, Out, Count, 4, 2, 0x00800000u, LAY_MODE>
+            <<<dim3(m_tile_shift * n_blocks4), dim3(256), 16384, stream>>>(
+                input, weight, sa, sw, output, counts, rows_or_cap, experts, n, k);
+      }
+      return hipGetLastError();
+    case 14:
+      if (m_tile_shift > 0 && n_blocks8 > 0) {
+        kernel_bm128_w8<FMT, Out, Count, 8, true, 0x00800000u, LAY_MODE>
+            <<<dim3(m_tile_shift * n_blocks8), dim3(512), 16384, stream>>>(
+                input, weight, sa, sw, output, counts, rows_or_cap, experts, n, k);
+      }
+      return hipGetLastError();
+    case 15:
+      if (m_tile_shift > 0 && n_blocks8 > 0) {
+        kernel_bm128_w8<FMT, Out, Count, 8, true, 0x0u, LAY_MODE>
+            <<<dim3(m_tile_shift * n_blocks8), dim3(512), 16384, stream>>>(
+                input, weight, sa, sw, output, counts, rows_or_cap, experts, n, k);
+      }
+      return hipGetLastError();
+    case 16:
+      kernel_slider_bm128_w8<FMT, Out, Count, 4, 2, 0x0u, LAY_MODE>
+          <<<dim3(bm128_grid), dim3(256), 16384, stream>>>(
+              input, weight, sa, sw, output, counts, rows_or_cap, experts, n, k);
+      return hipGetLastError();
+    case 17:
+      kernel_slider_bm128_w8<FMT, Out, Count, 8, 2, 0x0u, LAY_MODE>
+          <<<dim3(bm128_grid), dim3(512), 16384, stream>>>(
+              input, weight, sa, sw, output, counts, rows_or_cap, experts, n, k);
+      return hipGetLastError();
+    case 19:
+      if (m_tile_shift > 0 && n_blocks4 > 0) {
+        kernel_bm128_swizzled_w8<FMT, Out, Count, 4, 4, 0x0u, LAY_MODE>
+            <<<dim3(m_tile_shift * n_blocks4), dim3(256), 16384, stream>>>(
+                input, weight, sa, sw, output, counts, rows_or_cap, experts, n, k);
+      }
+      return hipGetLastError();
+    case 20:
+      if (m_tile_256 > 0 && n_blocks4 > 0) {
+        kernel_bm256_2x4_w8<FMT, Out, Count, 4, 0x0u, LAY_MODE>
+            <<<dim3(m_tile_256 * n_blocks4), dim3(512), 32768, stream>>>(
+                input, weight, sa, sw, output, counts, rows_or_cap, experts, n, k);
+      }
+      return hipGetLastError();
+    case 21:
+      kernel_slider_bm256_2x4_w8<FMT, Out, Count, 4, 0x0u, LAY_MODE>
+          <<<dim3(bm256_grid), dim3(512), 32768, stream>>>(
+              input, weight, sa, sw, output, counts, rows_or_cap, experts, n, k);
+      return hipGetLastError();
+    case 22:
+      if (m_tile_256 > 0 && n_blocks4 > 0) {
+        kernel_bm256_2x4_w8<FMT, Out, Count, 0, 0x0u, LAY_MODE>
+            <<<dim3(m_tile_256 * n_blocks4), dim3(512), 32768, stream>>>(
+                input, weight, sa, sw, output, counts, rows_or_cap, experts, n, k);
+      }
+      return hipGetLastError();
+    case 23:
+      if (m_tile_shift > 0 && n_blocks8 > 0) {
+        kernel_bm128_w8<FMT, Out, Count, 8, false, 0x0u, LAY_MODE>
+            <<<dim3(m_tile_shift * n_blocks8), dim3(512), 16384, stream>>>(
+                input, weight, sa, sw, output, counts, rows_or_cap, experts, n, k);
+      }
+      return hipGetLastError();
+    default:
+      break;
+  }
+  return hipErrorInvalidValue;
+}
+
+template <int FMT, class Out, class Count>
+int dispatch_w8(
+    const uint8_t* input, const N32Word* weight, const float* sa, const float* sw, Out* output,
+    const void* layout, const int* sorted, const int* ids, const int* padded,
+    int rows, int experts, int n, int k, int mode, int blocks, int top_k, int block_rows,
+    int sorted_capacity, hipStream_t stream) {
+  auto counts = static_cast<const Count*>(layout);
+  const int routing_mode = mode & 0xF;
+  const int sched_id = (mode >> 4) & 0xFF;
+
+  if (routing_mode == 1) {
+    const int capacity = rows / experts;
+    if (capacity <= 0) return hipSuccess;
+    if (sched_id == 5 && experts <= 64) {
+      masked_splitk4_w8_kernel<FMT, Out, Count>
+          <<<dim3(4 * (n / 32)), dim3(256), 2048, stream>>>(
+              input, weight, sa, sw, output, counts, capacity, experts, n, k);
+      return hipGetLastError();
+    }
+    const int eff = (sched_id == 5) ? 7 : sched_id;
+    if (eff != 0) {
+      return launch_mode_w8<FMT, Out, Count, 1>(
+          input, weight, sa, sw, output, layout, capacity, experts, n, k, eff, blocks, stream);
+    }
+    const int auto_sched = (capacity <= 16) ? 7 : (capacity <= 32 ? 2 : 4);
+    const int target_grid = (auto_sched == 4) ? (3 * kDefaultW8CUs) : (4 * kDefaultW8CUs);
+    const int max_tasks = experts * ((n + 127) >> 7) * ((capacity + 15) >> 4);
+    const int grid_x = max(1, min(target_grid, max_tasks));
+    return launch_mode_w8<FMT, Out, Count, 1>(
+        input, weight, sa, sw, output, layout, capacity, experts, n, k, auto_sched, grid_x, stream);
+  }
+
+  if (routing_mode == 2) {
+    if (rows <= 0) return hipSuccess;
+    if (sched_id != 0) {
+      return launch_mode_w8<FMT, Out, Count, 2>(
+          input, weight, sa, sw, output, layout, rows, experts, n, k, sched_id, blocks, stream);
+    }
+    const int auto_sched = (k > 4096 && (n & 511) == 0) ? 15 : 10;
+    return launch_mode_w8<FMT, Out, Count, 2>(
+        input, weight, sa, sw, output, layout, rows, experts, n, k, auto_sched, 0, stream);
+  }
+
+  if (routing_mode == 0) {
+    if (rows <= 0) return hipSuccess;
+    if (sched_id != 0) {
+      return launch_mode_w8<FMT, Out, int32_t, 0>(
+          input, weight, sa, sw, output, nullptr, rows, 1, n, k, sched_id, blocks, stream);
+    }
+    const int auto_sched = (rows <= 64) ? 6 : 10;
+    return launch_mode_w8<FMT, Out, int32_t, 0>(
+        input, weight, sa, sw, output, nullptr, rows, 1, n, k, auto_sched, 2 * kDefaultW8CUs, stream);
+  }
+
+  if (routing_mode == 3 && (sched_id == 30 || sched_id == 0) && (k % 64 == 0) && (n % 256 == 0) &&
+      (block_rows == 16 || block_rows == 32 || block_rows == 64 || block_rows == 128)) {
+    const int persistent_hint = (mode >> 12) & 0xFFFF;
+    const int grid_x = max(1, min(blocks * ((n + 255) >> 8),
+                                  persistent_hint > 0 ? persistent_hint : (3 * kDefaultW8CUs)));
+    if (block_rows == 16) {
+      kernel_indexed_slider_w8<FMT, Out, 1, 0x0u><<<dim3(grid_x), dim3(256), 2048, stream>>>(
+          input, weight, sa, sw, output, sorted, ids, padded, rows, experts, n, k, top_k, 16, sorted_capacity, blocks);
+    } else if (block_rows == 32) {
+      kernel_indexed_slider_w8<FMT, Out, 2, 0x0u><<<dim3(grid_x), dim3(256), 4096, stream>>>(
+          input, weight, sa, sw, output, sorted, ids, padded, rows, experts, n, k, top_k, 32, sorted_capacity, blocks);
+    } else if (block_rows == 64) {
+      kernel_indexed_slider_w8<FMT, Out, 4, 0x0u><<<dim3(grid_x), dim3(256), 8192, stream>>>(
+          input, weight, sa, sw, output, sorted, ids, padded, rows, experts, n, k, top_k, 64, sorted_capacity, blocks);
+    } else {
+      kernel_indexed_slider_w8<FMT, Out, 8, 0x0u><<<dim3(grid_x), dim3(256), 16384, stream>>>(
+          input, weight, sa, sw, output, sorted, ids, padded, rows, experts, n, k, top_k, 128, sorted_capacity, blocks);
+    }
+    return hipGetLastError();
+  }
+
+  auto fallback = (routing_mode == 3)
+      ? w8_routed_fallback<FMT, Out, Count, true>
+      : w8_routed_fallback<FMT, Out, Count, false>;
+  fallback<<<dim3((n + 127) / 128, blocks, routing_mode == 3 ? 1 : experts), dim3(256), 0, stream>>>(
+      input, weight, sa, sw, output, counts, sorted, ids, padded, rows, experts, n, k,
+      top_k, block_rows, sorted_capacity);
+  return hipGetLastError();
+}
+
+template <int FMT>
+int launch_w8_fmt(
+    const void* a, const void* w, const float* sa, const float* sw, void* o,
+    const void* counts, const int* sorted, const int* ids, const int* padded,
+    int rows, int e, int n, int k, int mode, int blocks, int top_k, int block_rows,
+    int sorted_capacity, int fp16, int wide, hipStream_t stream) {
+  auto ai = static_cast<const uint8_t*>(a);
+  auto wi = static_cast<const N32Word*>(w);
+  if (fp16) {
+    auto f = wide ? dispatch_w8<FMT, half, int64_t> : dispatch_w8<FMT, half, int32_t>;
+    return f(ai, wi, sa, sw, static_cast<half*>(o), counts, sorted, ids, padded,
+             rows, e, n, k, mode, blocks, top_k, block_rows, sorted_capacity, stream);
+  }
+  auto f = wide ? dispatch_w8<FMT, hip_bfloat16, int64_t> : dispatch_w8<FMT, hip_bfloat16, int32_t>;
+  return f(ai, wi, sa, sw, static_cast<hip_bfloat16*>(o), counts, sorted, ids, padded,
+           rows, e, n, k, mode, blocks, top_k, block_rows, sorted_capacity, stream);
+}
+
+template <int FMT, class Out, class Count>
+int dispatch_w8_compact(
+    const uint8_t* input, const N32Word* weight, const float* sa, const float* sw, Out* output,
+    const void* layout, const int* sorted, const int* ids, const int* padded,
+    int rows, int experts, int n, int k, int mode, int blocks, int top_k, int block_rows,
+    int sorted_capacity, hipStream_t stream) {
+  auto counts = static_cast<const Count*>(layout);
+  const int routing_mode = mode & 0xF;
+  const int sched_id = (mode >> 4) & 0xFF;
+
+  if (routing_mode == 0 && rows > 0 && (n % 32 == 0) && (k % 64 == 0)) {
+    const int n_blocks4 = (n + 255) >> 8;
+    const int m_tile_shift = (rows + 127) >> 7;
+    if ((sched_id == 6 || (sched_id == 0 && rows <= 64)) && rows <= 64 && (k % 256 == 0)) {
+      const int n32 = n >> 5;
+      if (rows <= 16) {
+        dense_splitk4_w8_kernel<FMT, Out, 1><<<dim3(n32 * ((rows + 15) >> 4)), dim3(256), 6144, stream>>>(
+            input, weight, sa, sw, output, rows, n, k);
+      } else if (rows <= 32) {
+        dense_splitk4_w8_kernel<FMT, Out, 2><<<dim3(n32 * ((rows + 31) >> 5)), dim3(256), 6144, stream>>>(
+            input, weight, sa, sw, output, rows, n, k);
+      } else {
+        dense_splitk4_w8_kernel<FMT, Out, 4><<<dim3(n32 * ((rows + 63) >> 6)), dim3(256), 6144, stream>>>(
+            input, weight, sa, sw, output, rows, n, k);
+      }
+      return hipGetLastError();
+    }
+    if (rows <= 64) {
+      const int grid_x = max(1, min(blocks > 0 ? blocks : (3 * kDefaultW8CUs), ((n + 127) >> 7) * ((rows + 15) >> 4)));
+      kernel_slider_bm16_bn128_w8<FMT, Out, int32_t, 0><<<dim3(grid_x), dim3(256), 2048, stream>>>(
+          input, weight, sa, sw, output, nullptr, rows, 1, n, k);
+      return hipGetLastError();
+    }
+    if (n % 256 == 0) {
+      kernel_bm128_w8<FMT, Out, int32_t, 4, false, 0x0u, 0><<<dim3(m_tile_shift * n_blocks4), dim3(256), 16384, stream>>>(
+          input, weight, sa, sw, output, nullptr, rows, 1, n, k);
+      return hipGetLastError();
+    }
+  }
+
+  if (routing_mode == 1 && rows > 0 && (n % 256 == 0) && (k % 64 == 0)) {
+    const int cap = rows / experts;
+    if (cap <= 0) return hipSuccess;
+    const int grid_x = max(1, min(blocks > 0 ? blocks : (3 * kDefaultW8CUs), experts * ((n + 255) >> 8) * ((cap + 15) >> 4)));
+    kernel_slider_adapt_w8<FMT, Out, Count, 1><<<dim3(grid_x), dim3(256), 16384, stream>>>(
+        input, weight, sa, sw, output, counts, cap, experts, n, k);
+    return hipGetLastError();
+  }
+
+  if (routing_mode == 2 && rows > 0 && (n % 256 == 0) && (k % 64 == 0)) {
+    const int grid_x = max(1, min(blocks > 0 ? blocks : (2 * kDefaultW8CUs), (experts + ((rows + 127) >> 7)) * ((n + 255) >> 8)));
+    kernel_slider_bm128_w8<FMT, Out, Count, 4, 2, 0x0u, 2><<<dim3(grid_x), dim3(256), 16384, stream>>>(
+        input, weight, sa, sw, output, counts, rows, experts, n, k);
+    return hipGetLastError();
+  }
+
+  if (routing_mode == 3 && (sched_id == 30 || sched_id == 0) && (k % 64 == 0) && (n % 256 == 0) &&
+      (block_rows == 16 || block_rows == 32 || block_rows == 64 || block_rows == 128)) {
+    const int persistent_hint = (mode >> 12) & 0xFFFF;
+    const int grid_x = max(1, min(blocks * ((n + 255) >> 8),
+                                  persistent_hint > 0 ? persistent_hint : (3 * kDefaultW8CUs)));
+    if (block_rows == 16) {
+      kernel_indexed_slider_w8<FMT, Out, 1, 0x0u><<<dim3(grid_x), dim3(256), 2048, stream>>>(
+          input, weight, sa, sw, output, sorted, ids, padded, rows, experts, n, k, top_k, 16, sorted_capacity, blocks);
+    } else if (block_rows == 32) {
+      kernel_indexed_slider_w8<FMT, Out, 2, 0x0u><<<dim3(grid_x), dim3(256), 4096, stream>>>(
+          input, weight, sa, sw, output, sorted, ids, padded, rows, experts, n, k, top_k, 32, sorted_capacity, blocks);
+    } else if (block_rows == 64) {
+      kernel_indexed_slider_w8<FMT, Out, 4, 0x0u><<<dim3(grid_x), dim3(256), 8192, stream>>>(
+          input, weight, sa, sw, output, sorted, ids, padded, rows, experts, n, k, top_k, 64, sorted_capacity, blocks);
+    } else {
+      kernel_indexed_slider_w8<FMT, Out, 8, 0x0u><<<dim3(grid_x), dim3(256), 16384, stream>>>(
+          input, weight, sa, sw, output, sorted, ids, padded, rows, experts, n, k, top_k, 128, sorted_capacity, blocks);
+    }
+    return hipGetLastError();
+  }
+
+  auto fallback = (routing_mode == 3)
+      ? w8_routed_fallback<FMT, Out, Count, true>
+      : w8_routed_fallback<FMT, Out, Count, false>;
+  fallback<<<dim3((n + 127) / 128, max(1, blocks), routing_mode == 3 ? 1 : experts), dim3(256), 0, stream>>>(
+      input, weight, sa, sw, output, counts, sorted, ids, padded, rows, experts, n, k,
+      top_k, block_rows, sorted_capacity);
+  return hipGetLastError();
+}
+
+template <int FMT>
+int launch_w8_fmt_compact(
+    const void* a, const void* w, const float* sa, const float* sw, void* o,
+    const void* counts, const int* sorted, const int* ids, const int* padded,
+    int rows, int e, int n, int k, int mode, int blocks, int top_k, int block_rows,
+    int sorted_capacity, int fp16, int wide, hipStream_t stream) {
+  auto ai = static_cast<const uint8_t*>(a);
+  auto wi = static_cast<const N32Word*>(w);
+  if (fp16) {
+    auto f = wide ? dispatch_w8_compact<FMT, half, int64_t> : dispatch_w8_compact<FMT, half, int32_t>;
+    return f(ai, wi, sa, sw, static_cast<half*>(o), counts, sorted, ids, padded,
+             rows, e, n, k, mode, blocks, top_k, block_rows, sorted_capacity, stream);
+  }
+  auto f = wide ? dispatch_w8_compact<FMT, hip_bfloat16, int64_t> : dispatch_w8_compact<FMT, hip_bfloat16, int32_t>;
+  return f(ai, wi, sa, sw, static_cast<hip_bfloat16*>(o), counts, sorted, ids, padded,
+           rows, e, n, k, mode, blocks, top_k, block_rows, sorted_capacity, stream);
+}
+
+}  // namespace humming::hip
+
+extern "C" int humming_pack_w8a8_n32(
+    const void* src, void* dst, int e, int n, int k, int xor_sign, hipStream_t stream) {
+  using namespace humming::hip;
+  if (e <= 0 || n <= 0 || k <= 0) return hipSuccess;
+  auto s_ptr = static_cast<const uint32_t*>(src);
+  auto d_ptr = static_cast<N32Word*>(dst);
+  for (int e_off = 0; e_off < e; e_off += 32768) {
+    const int chunk_e = min(32768, e - e_off);
+    if (xor_sign) {
+      pack_w8a8_n32_kernel<true><<<dim3(n / 32, k / 64, chunk_e), dim3(64), 0, stream>>>(
+          s_ptr, d_ptr, n, k, e_off);
+    } else {
+      pack_w8a8_n32_kernel<false><<<dim3(n / 32, k / 64, chunk_e), dim3(64), 0, stream>>>(
+          s_ptr, d_ptr, n, k, e_off);
+    }
+    hipError_t err = hipGetLastError();
+    if (err != hipSuccess) return err;
+  }
+  return hipSuccess;
+}
+
+extern "C" int humming_gemm_w8a8_n32(
+    const void* a, const void* w, const float* sa, const float* sw, void* o,
+    const void* counts, const int* sorted, const int* ids, const int* padded,
+    int rows, int e, int n, int k, int mode, int blocks, int top_k, int block_rows,
+    int sorted_capacity, int fp16, int wide, int fmt, hipStream_t stream) {
+  using namespace humming::hip;
+  switch (fmt) {
+    case 0:
+      return launch_w8_fmt<0>(a, w, sa, sw, o, counts, sorted, ids, padded,
+                              rows, e, n, k, mode, blocks, top_k, block_rows, sorted_capacity, fp16, wide, stream);
+#if !defined(HUMMING_TARGET_GFX936)
+    case 1:
+      return launch_w8_fmt<1>(a, w, sa, sw, o, counts, sorted, ids, padded,
+                              rows, e, n, k, mode, blocks, top_k, block_rows, sorted_capacity, fp16, wide, stream);
+    case 2:
+      return launch_w8_fmt_compact<2>(a, w, sa, sw, o, counts, sorted, ids, padded,
+                                      rows, e, n, k, mode, blocks, top_k, block_rows, sorted_capacity, fp16, wide, stream);
+    case 3:
+      return launch_w8_fmt_compact<3>(a, w, sa, sw, o, counts, sorted, ids, padded,
+                                      rows, e, n, k, mode, blocks, top_k, block_rows, sorted_capacity, fp16, wide, stream);
+    case 4:
+      return launch_w8_fmt_compact<4>(a, w, sa, sw, o, counts, sorted, ids, padded,
+                                      rows, e, n, k, mode, blocks, top_k, block_rows, sorted_capacity, fp16, wide, stream);
+#endif
+    default:
+      return hipErrorInvalidDeviceFunction;
+  }
+}
+

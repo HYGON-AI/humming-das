@@ -218,3 +218,65 @@ def test_analytical_persistent_ctas_no_double_multiply_and_calibrated_shapes():
         gemm_type="grouped_contiguous", experts=32, n=4096, k=6144, rows=65536, valid_shape_m=65536, cu_count=64
     )
     assert sid == int(W4A8ScheduleId.STATIC_BM128_NW4_GN0)
+
+
+def test_w8a8_dual_arch_heuristics_and_fp8_gating():
+    from humming.tune.hcu import W8A8ScheduleId
+
+    # Pure INT8 on gfx936; INT8 + native FP8 on gfx938
+    assert Gfx936Heuristics.supports_w8a8_n32(48, 4608, 5120, is_fp8=False)
+    assert not Gfx936Heuristics.supports_w8a8_n32(48, 4608, 5120, is_fp8=True)
+    assert Gfx938Heuristics.supports_w8a8_n32(48, 4608, 5120, is_fp8=False)
+    assert Gfx938Heuristics.supports_w8a8_n32(48, 4608, 5120, is_fp8=True)
+    # Narrow <256 N stays on panel path
+    assert not Gfx936Heuristics.supports_w8a8_n32(4, 128, 64, is_fp8=False)
+
+    # Masked unknown valid_m selects SLIDER_ADAPT
+    for cls, cus, fp8 in ((Gfx936Heuristics, 80, False), (Gfx938Heuristics, 64, False), (Gfx938Heuristics, 64, True)):
+        sid_adapt, ctas_adapt = cls.select_w8a8_n32_schedule(
+            gemm_type="grouped_masked", experts=32, n=4096, k=6144, rows=32 * 256, valid_shape_m=0, cu_count=cus, is_fp8=fp8
+        )
+        assert sid_adapt == int(W8A8ScheduleId.SLIDER_ADAPT)
+        assert ctas_adapt > 0
+
+        # Indexed selects INDEXED_SLIDER_NW4 for block_size in {16,32,64,128}
+        sid_idx, ctas_idx = cls.select_w8a8_n32_schedule(
+            gemm_type="indexed", experts=32, n=4096, k=6144, rows=2048, block_size=64, cu_count=cus, is_fp8=fp8
+        )
+        assert sid_idx == int(W8A8ScheduleId.INDEXED_SLIDER_NW4)
+        assert ctas_idx == 3 * cus
+
+    # W8A8 LayerConfig piecewise get_configs integration
+    lc_i8 = LayerConfig(
+        shape_n=4096,
+        shape_k=6144,
+        num_experts=32,
+        a_dtype=dtypes.int8,
+        b_dtype=dtypes.uint8,
+        c_dtype=dtypes.bfloat16,
+        input_scale_group_size=0,
+        as_dtype=dtypes.float32,
+        weight_scale_group_size=0,
+        bs_dtype=dtypes.float32,
+        hip_arch="gfx936",
+    )
+    cfgs_936 = Gfx936Heuristics.get_configs(lc_i8, gemm_type=GemmType.GROUPED_MASKED)
+    assert len(cfgs_936) >= 3
+    assert cfgs_936[0][0] == 0 and cfgs_936[-1][1] == 1 << 30
+
+    lc_fp8 = LayerConfig(
+        shape_n=4096,
+        shape_k=6144,
+        num_experts=32,
+        a_dtype=dtypes.float8e4m3,
+        b_dtype=dtypes.float8e4m3,
+        c_dtype=dtypes.bfloat16,
+        input_scale_group_size=0,
+        as_dtype=dtypes.float32,
+        weight_scale_group_size=0,
+        bs_dtype=dtypes.float32,
+        hip_arch="gfx938",
+    )
+    cfgs_938 = Gfx938Heuristics.get_configs(lc_fp8, gemm_type=GemmType.GROUPED_CONTIGUOUS)
+    assert len(cfgs_938) >= 3
+    assert cfgs_938[0][0] == 0 and cfgs_938[-1][1] == 1 << 30
