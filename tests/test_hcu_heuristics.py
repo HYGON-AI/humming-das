@@ -180,3 +180,41 @@ def test_gfx936_and_gfx938_dense_and_persistent_ctas():
         )
         assert sid_idx == int(W4A8ScheduleId.INDEXED_SLIDER_NW4)
         assert ctas_idx == 3 * cus
+
+
+def test_analytical_persistent_ctas_no_double_multiply_and_calibrated_shapes():
+    # Untabled shape must NOT double-multiply persistent_ctas by cu_count
+    sid_936, ctas_936 = Gfx936Heuristics.select_w4a8_n32_schedule(
+        gemm_type="grouped_masked", experts=40, n=5120, k=4096, rows=40 * 256, valid_shape_m=120, cu_count=80
+    )
+    assert sid_936 == int(W4A8ScheduleId.SLIDER_BM16_BK128)
+    assert ctas_936 == 160
+
+    sid_938, ctas_938 = Gfx938Heuristics.select_w4a8_n32_schedule(
+        gemm_type="grouped_masked", experts=40, n=5120, k=4096, rows=40 * 256, valid_shape_m=120, cu_count=64
+    )
+    assert sid_938 == int(W4A8ScheduleId.SLIDER_BM16_BK128)
+    assert ctas_938 == 256
+
+    # Calibrated MoE shapes (48x4608x5120, 48x5120x2304, 32x4096x6144, 32x6144x2048)
+    sid, ctas = Gfx936Heuristics.select_w4a8_n32_schedule(
+        gemm_type="grouped_masked", experts=48, n=4608, k=5120, rows=48 * 256, valid_shape_m=108, cu_count=80
+    )
+    assert sid == int(W4A8ScheduleId.MASKED_SPLITK4_N32)
+    assert ctas == 0
+
+    sid, ctas = Gfx938Heuristics.select_w4a8_n32_schedule(
+        gemm_type="grouped_masked", experts=16, n=4608, k=5120, rows=16 * 256, valid_shape_m=12, cu_count=64
+    )
+    assert sid == int(W4A8ScheduleId.SLIDER_BM16_BN128_BK128)
+    assert ctas == 256
+
+    sid, _ = Gfx936Heuristics.select_w4a8_n32_schedule(
+        gemm_type="dense", experts=1, n=24576, k=6144, rows=8192, cu_count=80
+    )
+    assert sid == int(W4A8ScheduleId.STATIC_BM128_NW8_GN0)
+
+    sid, _ = Gfx938Heuristics.select_w4a8_n32_schedule(
+        gemm_type="grouped_contiguous", experts=32, n=4096, k=6144, rows=65536, valid_shape_m=65536, cu_count=64
+    )
+    assert sid == int(W4A8ScheduleId.STATIC_BM128_NW4_GN0)

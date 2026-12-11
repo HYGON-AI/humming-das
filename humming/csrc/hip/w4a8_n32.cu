@@ -115,8 +115,9 @@ __global__ __launch_bounds__(256, 1) void masked_w4a8_n32(
       long first = long(e) * capacity;
       auto* act = reinterpret_cast<const AFragment*>(input + (first + min(r, live - 1)) * stride);
       I32x4 acc[2] = {};
+      int base = 0;
 #pragma clang loop unroll(disable)
-      for (int base = 0; base < chunks; base += Splits * Batch) {
+      for (; base + Splits * Batch <= chunks; base += Splits * Batch) {
         N32Word w[Batch];
         AFragment x[Batch];
 #pragma unroll
@@ -130,6 +131,16 @@ __global__ __launch_bounds__(256, 1) void masked_w4a8_n32(
 #pragma unroll
         for (int j = 0; j < Batch; j++) {
           n32_dot(x[j], w[j], acc);
+        }
+      }
+#pragma clang loop unroll(disable)
+      for (; base < chunks; base += Splits) {
+        int h = base + wave;
+        if (h < chunks) {
+          N32Word w0 = n32_weight(wb, lane * 16, weight_tile_offset(h, nt, n / 32) * 1024);
+          AFragment x0 = act[h * 4 + g];
+          wait_n32_loads<0>();
+          n32_dot(x0, w0, acc);
         }
       }
 
@@ -1211,8 +1222,9 @@ __device__ __forceinline__ void decode_resolve_tile(
   }
 }
 
-// BK=128 persistent slider for M_TILES=1 (BM=16, 2KB LDS) and M_TILES=2 (BM=32, 4KB LDS)
-template <typename Out, typename Count, int M_TILES, int LAY_MODE>
+// BK=128 persistent slider for M_TILES=1 (BM=16, 2KB LDS) and M_TILES=2 (BM=32, 4KB LDS),
+// supporting N_TILES=2 (BN=256) and narrow-column N_TILES=1 (BN=128) for low-latency Decode.
+template <typename Out, typename Count, int M_TILES, int LAY_MODE, int N_TILES = 2>
 __device__ __forceinline__ void decode_run_bk128(
     const int8_t* __restrict__ input,
     const N32Word* __restrict__ weight,
@@ -1223,6 +1235,7 @@ __device__ __forceinline__ void decode_run_bk128(
     int rows_or_cap, int experts, int n, int k,
     uint8_t* smem) {
   constexpr int BM = M_TILES * 16;
+  constexpr int BN = N_TILES * 128;
   constexpr int SHIFT = (M_TILES == 2) ? 5 : 4;
   constexpr int A_LOADS = (M_TILES == 2) ? 1 : 2;
   const int tid = threadIdx.x;
@@ -1230,7 +1243,7 @@ __device__ __forceinline__ void decode_run_bk128(
   const int lane = tid & 63;
   const int r = lane & 15;
   const int g = lane >> 4;
-  const int nblocks = n >> 8;
+  const int nblocks = (N_TILES == 1) ? (n >> 7) : (n >> 8);
   const int n32 = n >> 5;
   const int chunks = k >> 6;
   const uint32_t mask_hi = uint32_t(__builtin_amdgcn_readfirstlane(0xf0f0f0f0u));
@@ -1254,16 +1267,16 @@ __device__ __forceinline__ void decode_run_bk128(
         layout, rows_or_cap, experts, lane, lane_first_64, lane_live_64, cum_64,
         tile, expert, first_row, live, m);
 
-    const int col = (task - tile * nblocks) * 256;
+    const int col = (task - tile * nblocks) * BN;
     const int m_valid = min(BM, live - m);
     const int64_t row_base = int64_t(first_row) + m;
     const N32Word ad = prefill_rsrc_a(input + row_base * k, k, uint32_t(m_valid) * uint32_t(k));
     const N32Word bd = prefill_rsrc_b<0x00800000u>(weight + int64_t(expert) * chunks * n32 * 64);
 
     const int nt0 = (col >> 5) + wave;
-    const int nt1 = nt0 + 4;
     const int b_base0 = __builtin_amdgcn_readfirstlane(((nt0 >> 4) * 64 + (nt0 & 15)) * 1024);
-    const int b_base1 = __builtin_amdgcn_readfirstlane(((nt1 >> 4) * 64 + (nt1 & 15)) * 1024);
+    const int nt1 = nt0 + 4;
+    const int b_base1 = (N_TILES == 2) ? __builtin_amdgcn_readfirstlane(((nt1 >> 4) * 64 + (nt1 & 15)) * 1024) : 0;
 
     uint32_t av0 = 0, a_m0_base = 0, a_soff_wave = 0;
     if constexpr (M_TILES == 2) {
@@ -1298,7 +1311,7 @@ __device__ __forceinline__ void decode_run_bk128(
       __builtin_amdgcn_sched_barrier(0);
     };
 
-    I32x4 sum[2][M_TILES][2] = {};
+    I32x4 sum[N_TILES][M_TILES][2] = {};
     stage(0);
 
     auto iter = [&](int h, uint32_t k4_off, uint32_t k_sub, auto more) {
@@ -1325,25 +1338,41 @@ __device__ __forceinline__ void decode_run_bk128(
       }
       __builtin_amdgcn_sched_barrier(0);
 
-      N32Word next0 = n32_weight(bd, lane * 16, int(k4_off + k_sub) + b_base1);
-      N32Word next1 = n32_weight(bd, lane * 16, int(k4_off + k_sub + 16384u) + b_base1);
-      wait_n32_loads<3>();
-      decode_dot_n32_m<M_TILES>(x0, b0, mask_hi, sum[0]);
-      wait_n32_loads<2>();
-      decode_dot_n32_m<M_TILES>(x1, b1, mask_hi, sum[0]);
+      if constexpr (N_TILES == 2) {
+        N32Word next0 = n32_weight(bd, lane * 16, int(k4_off + k_sub) + b_base1);
+        N32Word next1 = n32_weight(bd, lane * 16, int(k4_off + k_sub + 16384u) + b_base1);
+        wait_n32_loads<3>();
+        decode_dot_n32_m<M_TILES>(x0, b0, mask_hi, sum[0]);
+        wait_n32_loads<2>();
+        decode_dot_n32_m<M_TILES>(x1, b1, mask_hi, sum[0]);
 
-      __syncthreads();
-      if constexpr (decltype(more)::value) {
-        stage(h + 2);
-        wait_n32_loads<A_LOADS + 1>();
-        decode_dot_n32_m<M_TILES>(x0, next0, mask_hi, sum[1]);
-        wait_n32_loads<A_LOADS>();
-        decode_dot_n32_m<M_TILES>(x1, next1, mask_hi, sum[1]);
+        __syncthreads();
+        if constexpr (decltype(more)::value) {
+          stage(h + 2);
+          wait_n32_loads<A_LOADS + 1>();
+          decode_dot_n32_m<M_TILES>(x0, next0, mask_hi, sum[1]);
+          wait_n32_loads<A_LOADS>();
+          decode_dot_n32_m<M_TILES>(x1, next1, mask_hi, sum[1]);
+        } else {
+          wait_n32_loads<1, true>();
+          decode_dot_n32_m<M_TILES>(x0, next0, mask_hi, sum[1]);
+          wait_n32_loads<0, true>();
+          decode_dot_n32_m<M_TILES>(x1, next1, mask_hi, sum[1]);
+        }
       } else {
-        wait_n32_loads<1, true>();
-        decode_dot_n32_m<M_TILES>(x0, next0, mask_hi, sum[1]);
-        wait_n32_loads<0, true>();
-        decode_dot_n32_m<M_TILES>(x1, next1, mask_hi, sum[1]);
+        __syncthreads();
+        if constexpr (decltype(more)::value) {
+          stage(h + 2);
+          wait_n32_loads<A_LOADS + 1>();
+          decode_dot_n32_m<M_TILES>(x0, b0, mask_hi, sum[0]);
+          wait_n32_loads<A_LOADS>();
+          decode_dot_n32_m<M_TILES>(x1, b1, mask_hi, sum[0]);
+        } else {
+          wait_n32_loads<1, true>();
+          decode_dot_n32_m<M_TILES>(x0, b0, mask_hi, sum[0]);
+          wait_n32_loads<0, true>();
+          decode_dot_n32_m<M_TILES>(x1, b1, mask_hi, sum[0]);
+        }
       }
     };
 
@@ -1356,9 +1385,9 @@ __device__ __forceinline__ void decode_run_bk128(
     iter(chunks - 2, k4_off, 32768u, std::false_type{});
 
     const float* sb_e = channel_scale + int64_t(expert) * n;
-    float bs[2][8];
+    float bs[N_TILES][8];
 #pragma unroll
-    for (int t = 0; t < 2; ++t) {
+    for (int t = 0; t < N_TILES; ++t) {
       int c = col + (t * 4 + wave) * 32 + g * 8;
 #pragma unroll
       for (int i = 0; i < 8; ++i) bs[t][i] = sb_e[c + i];
@@ -1374,7 +1403,7 @@ __device__ __forceinline__ void decode_run_bk128(
       if (r_local < m_valid) {
         const float as = token_scale[row_base + r_local] * 0.0625f;
 #pragma unroll
-        for (int t = 0; t < 2; ++t) {
+        for (int t = 0; t < N_TILES; ++t) {
           const int c = col + (t * 4 + wave) * 32 + g * 8;
                       union OutVec { U16x8 v16; uint32_t u32[4]; } out_v;
 #pragma unroll
@@ -1612,14 +1641,25 @@ __device__ __forceinline__ void decode_run_m4_bk64(
 
 // Persistent slider entrypoints (0 stack spills)
 template <typename Out, typename Count, int LAY_MODE>
-__global__ __launch_bounds__(256, 4)
+__global__ __launch_bounds__(256, 6)
 void kernel_slider_bm16_n32(
     const int8_t* __restrict__ a, const N32Word* __restrict__ b,
     const float* __restrict__ sa, const float* __restrict__ sb,
     Out* __restrict__ c, const Count* __restrict__ layout,
     int rows_or_cap, int experts, int n, int k) {
   extern __shared__ uint8_t smem[];
-  decode_run_bk128<Out, Count, 1, LAY_MODE>(a, b, sa, sb, c, layout, rows_or_cap, experts, n, k, smem);
+  decode_run_bk128<Out, Count, 1, LAY_MODE, 2>(a, b, sa, sb, c, layout, rows_or_cap, experts, n, k, smem);
+}
+
+template <typename Out, typename Count, int LAY_MODE>
+__global__ __launch_bounds__(256, 8)
+void kernel_slider_bm16_bn128_n32(
+    const int8_t* __restrict__ a, const N32Word* __restrict__ b,
+    const float* __restrict__ sa, const float* __restrict__ sb,
+    Out* __restrict__ c, const Count* __restrict__ layout,
+    int rows_or_cap, int experts, int n, int k) {
+  extern __shared__ uint8_t smem[];
+  decode_run_bk128<Out, Count, 1, LAY_MODE, 1>(a, b, sa, sb, c, layout, rows_or_cap, experts, n, k, smem);
 }
 
 template <typename Out, typename Count, int LAY_MODE>
@@ -2440,6 +2480,11 @@ int launch_mode_n32(
             <<<dim3(bm64_grid), dim3(256), 8192, stream>>>(
                 input, weight, sa, sw, output, counts, rows_or_cap, experts, n, k);
         return hipGetLastError();
+      case 7:
+        kernel_slider_bm16_bn128_n32<Out, Count, LAY_MODE>
+            <<<dim3(default_grid), dim3(256), 2048, stream>>>(
+                input, weight, sa, sw, output, counts, rows_or_cap, experts, n, k);
+        return hipGetLastError();
       case 10:
         if constexpr (LAY_MODE == 0) {
           kernel_bm128_n32<Out, Count, 4, 0, 0x0u, 0>
@@ -2480,6 +2525,17 @@ int launch_mode_n32(
                   input, weight, sa, sw, output, counts, rows_or_cap, experts, n, k);
         } else {
           kernel_bm128_static_n32<Out, Count, 8, true, 0x0u, LAY_MODE == 1>
+              <<<dim3(max(1, n_blocks8 * m_tile_shift)), dim3(512), 16384, stream>>>(
+                  input, weight, sa, sw, output, counts, rows_or_cap, experts, n, k);
+        }
+        return hipGetLastError();
+      case 23:
+        if constexpr (LAY_MODE == 0) {
+          kernel_bm128_n32<Out, Count, 8, 0, 0x0u, 0>
+              <<<dim3(max(1, n_blocks8 * m_tile_shift)), dim3(512), 16384, stream>>>(
+                  input, weight, sa, sw, output, counts, rows_or_cap, experts, n, k);
+        } else {
+          kernel_bm128_static_n32<Out, Count, 8, false, 0x0u, LAY_MODE == 1>
               <<<dim3(max(1, n_blocks8 * m_tile_shift)), dim3(512), 16384, stream>>>(
                   input, weight, sa, sw, output, counts, rows_or_cap, experts, n, k);
         }

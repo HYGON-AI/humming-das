@@ -580,7 +580,7 @@ def test_hip_w4a8_n32_all_schedules_and_modes(out_dtype):
         x = torch.randint(-64, 64, (M, K), dtype=torch.int8, device="cuda")
         sa = torch.rand((M,), dtype=torch.float32, device="cuda") * 0.02 + 0.005
         ref = hip_w4a8_gemm(x, w_packed, sa, sw, gemm_type="dense", weight_format="mmac", output_dtype=out_dtype, schedule_id=10)
-        for sid in (1, 2, 3, 4, 6, 11, 12, 13, 14, 15, 16, 17, 19, 20, 21, 22):
+        for sid in (1, 2, 3, 4, 6, 7, 11, 12, 13, 14, 15, 16, 17, 19, 20, 21, 22, 23):
             out = hip_w4a8_gemm(x, w_packed, sa, sw, gemm_type="dense", weight_format="mmac", output_dtype=out_dtype, schedule_id=sid)
             torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-2)
 
@@ -621,3 +621,25 @@ def test_hip_w4a8_n32_all_schedules_and_modes(out_dtype):
         out_i = hip_w4a8_gemm(x_i, w_e, sa_i, sw_e, gemm_type="indexed", sorted_ids=s_ids, expert_ids=e_ids, num_tokens_padded=pad, top_k=top_k, block_size=blk, weight_format="mmac", output_dtype=out_dtype, schedule_id=30)
         ref_i = hip_w4a8_gemm(x_i, w_e, sa_i, sw_e, gemm_type="indexed", sorted_ids=s_ids, expert_ids=e_ids, num_tokens_padded=pad, top_k=top_k, block_size=blk, weight_format="mmac", output_dtype=out_dtype, schedule_id=99)
         torch.testing.assert_close(out_i, ref_i, rtol=1e-2, atol=1e-2)
+
+
+def test_hip_w4a8_n32_k2304_splitk4_and_narrow_slider():
+    from humming.ops import hip_w4a8_gemm
+    from humming.ops.hip_w4a8 import _pack_layer_w4a8
+
+    torch.manual_seed(909)
+    E, N, K, cap = 8, 5120, 2304, 32
+    w_raw = torch.randint(-2**31, 2**31 - 1, (E, N, K // 8), dtype=torch.int32, device="cuda")
+    w_e = _pack_layer_w4a8(w_raw)
+    sw_e = torch.rand((E, N), dtype=torch.float32, device="cuda") * 0.02 + 0.005
+    x_m = torch.randint(-64, 64, (E, cap, K), dtype=torch.int8, device="cuda")
+    sa_m = torch.rand((E, cap), dtype=torch.float32, device="cuda") * 0.02 + 0.005
+    # Test both num_live <= 4 (Split-K=4 tail path for K=2304 -> 36 chunks) and num_live > 4
+    for counts in ([2, 0, 3, 0, 1, 0, 0, 0], [3, 5, 1, 7, 2, 4, 0, 0]):
+        cnt = torch.tensor(counts, dtype=torch.int32, device="cuda")
+        ref = hip_w4a8_gemm(x_m, w_e, sa_m, sw_e, expert_layout=cnt, gemm_type="grouped_masked", weight_format="mmac", schedule_id=1)
+        for sid in (5, 7):
+            out = hip_w4a8_gemm(x_m, w_e, sa_m, sw_e, expert_layout=cnt, gemm_type="grouped_masked", weight_format="mmac", schedule_id=sid)
+            for e, lv in enumerate(counts):
+                if lv > 0:
+                    torch.testing.assert_close(out[e, :lv], ref[e, :lv], rtol=1e-2, atol=1e-2)

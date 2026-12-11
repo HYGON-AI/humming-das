@@ -30,6 +30,7 @@ class W4A8ScheduleId(IntEnum):
     SLIDER_ADAPT = 4
     MASKED_SPLITK4_N32 = 5
     DENSE_SPLITK4_N32 = 6
+    SLIDER_BM16_BN128_BK128 = 7
     STATIC_BM128_NW4_GN0 = 10
     STATIC_BM128_NW4_GN1 = 11
     STATIC_BM128_NW4_GN2 = 12
@@ -42,6 +43,7 @@ class W4A8ScheduleId(IntEnum):
     STATIC_BM256_2X4_GN4 = 20
     SLIDER_BM256_2X4_GN4 = 21
     STATIC_BM256_2X4_GN0 = 22
+    STATIC_BM128_NW8_GN0 = 23
     INDEXED_SLIDER_NW4 = 30
 
 
@@ -134,6 +136,18 @@ W4A8_SCHEDULE_SPECS: dict[W4A8ScheduleId, W4A8ScheduleSpec] = {
         ctas_per_cu=0,
         smem_bytes=8192,
         is_split_k=True,
+        use_stream_weights=True,
+    ),
+    W4A8ScheduleId.SLIDER_BM16_BN128_BK128: W4A8ScheduleSpec(
+        schedule_id=W4A8ScheduleId.SLIDER_BM16_BN128_BK128,
+        name="slider_bm16_bn128_bk128",
+        block_m=16,
+        block_n=128,
+        block_k=128,
+        n_waves=4,
+        ctas_per_cu=3,
+        smem_bytes=2048,
+        is_persistent=True,
         use_stream_weights=True,
     ),
     W4A8ScheduleId.STATIC_BM128_NW4_GN0: W4A8ScheduleSpec(
@@ -255,6 +269,16 @@ W4A8_SCHEDULE_SPECS: dict[W4A8ScheduleId, W4A8ScheduleSpec] = {
         group_n=0,
         smem_bytes=32768,
     ),
+    W4A8ScheduleId.STATIC_BM128_NW8_GN0: W4A8ScheduleSpec(
+        schedule_id=W4A8ScheduleId.STATIC_BM128_NW8_GN0,
+        name="static_bm128_nw8_gn0",
+        block_m=128,
+        block_n=512,
+        block_k=64,
+        n_waves=8,
+        group_n=0,
+        smem_bytes=16384,
+    ),
     W4A8ScheduleId.INDEXED_SLIDER_NW4: W4A8ScheduleSpec(
         schedule_id=W4A8ScheduleId.INDEXED_SLIDER_NW4,
         name="indexed_slider_nw4",
@@ -321,6 +345,45 @@ GFX936_W4A8_CONTIGUOUS_TABLE: dict[tuple[int, int, int], W4A8PolicyBuckets] = {
         (64, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
         (_INF_M, W4A8ScheduleId.STATIC_BM128_NW8_GN1, 0),
     ),
+    (48, 4608, 5120): (
+        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 2),
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 2),
+        (128, W4A8ScheduleId.SLIDER_BM128_NW4_GN2, 3),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW8_GN1, 0),
+    ),
+    (48, 5120, 2304): (
+        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 2),
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 2),
+        (128, W4A8ScheduleId.SLIDER_BM128_NW4_GN2, 3),
+        (512, W4A8ScheduleId.STATIC_BM128_NW8_GN0, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (16, 4608, 5120): (
+        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 2),
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 2),
+        (128, W4A8ScheduleId.SLIDER_BM128_NW4_GN2, 3),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW8_GN0, 0),
+    ),
+    (16, 5120, 2304): (
+        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 2),
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 2),
+        (128, W4A8ScheduleId.SLIDER_BM128_NW4_GN2, 3),
+        (512, W4A8ScheduleId.STATIC_BM128_NW8_GN0, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (32, 4096, 6144): (
+        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 2),
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 2),
+        (128, W4A8ScheduleId.SLIDER_BM128_NW4_GN2, 3),
+        (512, W4A8ScheduleId.STATIC_BM128_NW8_GN1, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW8_GN0, 0),
+    ),
+    (32, 6144, 2048): (
+        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 2),
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 2),
+        (128, W4A8ScheduleId.SLIDER_BM128_NW4_GN2, 3),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
 }
 
 GFX936_W4A8_MASKED_TABLE: dict[tuple[int, int, int], W4A8PolicyBuckets] = {
@@ -341,6 +404,45 @@ GFX936_W4A8_MASKED_TABLE: dict[tuple[int, int, int], W4A8PolicyBuckets] = {
         (16, W4A8ScheduleId.SLIDER_BM16_BK128, 2),
         (32, W4A8ScheduleId.SLIDER_BM32_BK128, 2),
         (64, W4A8ScheduleId.STATIC_BM128_NW8_GN1, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (48, 4608, 5120): (
+        (16, W4A8ScheduleId.MASKED_SPLITK4_N32, 0),
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 2),
+        (128, W4A8ScheduleId.SLIDER_BM128_NW4_GN2, 3),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW8_GN1, 0),
+    ),
+    (48, 5120, 2304): (
+        (1, W4A8ScheduleId.MASKED_SPLITK4_N32, 0),
+        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 2),
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 2),
+        (128, W4A8ScheduleId.SLIDER_BM128_NW4_GN2, 3),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (16, 4608, 5120): (
+        (1, W4A8ScheduleId.SLIDER_BM16_BN128_BK128, 3),
+        (16, W4A8ScheduleId.MASKED_SPLITK4_N32, 0),
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 2),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW8_GN0, 0),
+    ),
+    (16, 5120, 2304): (
+        (1, W4A8ScheduleId.SLIDER_BM16_BN128_BK128, 3),
+        (4, W4A8ScheduleId.MASKED_SPLITK4_N32, 0),
+        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 2),
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 2),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (32, 4096, 6144): (
+        (1, W4A8ScheduleId.MASKED_SPLITK4_N32, 0),
+        (4, W4A8ScheduleId.SLIDER_BM16_BK128, 2),
+        (16, W4A8ScheduleId.MASKED_SPLITK4_N32, 0),
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 2),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW8_GN0, 0),
+    ),
+    (32, 6144, 2048): (
+        (1, W4A8ScheduleId.MASKED_SPLITK4_N32, 0),
+        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 2),
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 2),
         (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
     ),
 }
@@ -384,6 +486,31 @@ GFX936_W4A8_DENSE_TABLE: dict[tuple[int, int], W4A8PolicyBuckets] = {
         (2048, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
         (4096, W4A8ScheduleId.STATIC_BM128_NW8_GN1, 0),
         (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (4608, 5120): (
+        (64, W4A8ScheduleId.DENSE_SPLITK4_N32, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (5120, 2304): (
+        (64, W4A8ScheduleId.DENSE_SPLITK4_N32, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (4096, 6144): (
+        (64, W4A8ScheduleId.DENSE_SPLITK4_N32, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (6144, 2048): (
+        (64, W4A8ScheduleId.DENSE_SPLITK4_N32, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (24576, 6144): (
+        (64, W4A8ScheduleId.DENSE_SPLITK4_N32, 0),
+        (2048, W4A8ScheduleId.STATIC_BM128_NW4_GN4, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW8_GN0, 0),
+    ),
+    (6144, 12288): (
+        (64, W4A8ScheduleId.DENSE_SPLITK4_N32, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW8_GN1, 0),
     ),
 }
 
@@ -444,6 +571,48 @@ GFX938_W4A8_CONTIGUOUS_TABLE: dict[tuple[int, int, int], W4A8PolicyBuckets] = {
         (64, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
         (_INF_M, W4A8ScheduleId.STATIC_BM128_NW8_GN1, 0),
     ),
+    (48, 4608, 5120): (
+        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 4),
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 3),
+        (64, W4A8ScheduleId.SLIDER_BM64_8KB, 2),
+        (128, W4A8ScheduleId.SLIDER_BM128_NW4_GN2, 3),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (48, 5120, 2304): (
+        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 4),
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 3),
+        (64, W4A8ScheduleId.SLIDER_BM64_8KB, 2),
+        (128, W4A8ScheduleId.SLIDER_BM128_NW4_GN2, 3),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (16, 4608, 5120): (
+        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 4),
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 3),
+        (64, W4A8ScheduleId.SLIDER_BM64_8KB, 2),
+        (128, W4A8ScheduleId.SLIDER_BM128_NW4_GN2, 3),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (16, 5120, 2304): (
+        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 4),
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 3),
+        (64, W4A8ScheduleId.SLIDER_BM64_8KB, 2),
+        (128, W4A8ScheduleId.SLIDER_BM128_NW4_GN2, 3),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (32, 4096, 6144): (
+        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 4),
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 3),
+        (64, W4A8ScheduleId.SLIDER_BM64_8KB, 2),
+        (128, W4A8ScheduleId.SLIDER_BM128_NW4_GN2, 3),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (32, 6144, 2048): (
+        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 4),
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 3),
+        (64, W4A8ScheduleId.SLIDER_BM64_8KB, 2),
+        (128, W4A8ScheduleId.SLIDER_BM128_NW4_GN2, 3),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
 }
 
 GFX938_W4A8_MASKED_TABLE: dict[tuple[int, int, int], W4A8PolicyBuckets] = {
@@ -460,10 +629,45 @@ GFX938_W4A8_MASKED_TABLE: dict[tuple[int, int, int], W4A8PolicyBuckets] = {
         (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
     ),
     (32, 4096, 4096): (
-        (8, W4A8ScheduleId.MASKED_SPLITK4_N32, 0),
-        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 2),
-        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 2),
-        (64, W4A8ScheduleId.STATIC_BM128_NW8_GN1, 0),
+        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 4),
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 4),
+        (64, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (48, 4608, 5120): (
+        (1, W4A8ScheduleId.SLIDER_BM16_BK128, 6),
+        (16, W4A8ScheduleId.SLIDER_BM16_BN128_BK128, 6),
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 4),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (48, 5120, 2304): (
+        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 6),
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 4),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (16, 4608, 5120): (
+        (1, W4A8ScheduleId.SLIDER_BM16_BN128_BK128, 4),
+        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 6),
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 4),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (16, 5120, 2304): (
+        (1, W4A8ScheduleId.SLIDER_BM16_BN128_BK128, 4),
+        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 6),
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 4),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (32, 4096, 6144): (
+        (1, W4A8ScheduleId.SLIDER_BM16_BK128, 6),
+        (4, W4A8ScheduleId.SLIDER_BM16_BN128_BK128, 6),
+        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 4),
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 4),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (32, 6144, 2048): (
+        (1, W4A8ScheduleId.SLIDER_BM16_BK128, 6),
+        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 4),
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 4),
         (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
     ),
 }
@@ -506,6 +710,30 @@ GFX938_W4A8_DENSE_TABLE: dict[tuple[int, int], W4A8PolicyBuckets] = {
         (1024, W4A8ScheduleId.STATIC_BM128_NW4_GN4, 0),
         (2048, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
         (4096, W4A8ScheduleId.STATIC_BM128_NW8_GN1, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (4608, 5120): (
+        (64, W4A8ScheduleId.DENSE_SPLITK4_N32, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (5120, 2304): (
+        (64, W4A8ScheduleId.DENSE_SPLITK4_N32, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (4096, 6144): (
+        (64, W4A8ScheduleId.DENSE_SPLITK4_N32, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (6144, 2048): (
+        (64, W4A8ScheduleId.DENSE_SPLITK4_N32, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (24576, 6144): (
+        (64, W4A8ScheduleId.DENSE_SPLITK4_N32, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN4, 0),
+    ),
+    (6144, 12288): (
+        (64, W4A8ScheduleId.DENSE_SPLITK4_N32, 0),
         (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
     ),
 }
@@ -761,49 +989,55 @@ class HCUHeuristics(DeviceHeuristics):
         block_size: int,
         cu_count: int,
     ) -> tuple[W4A8ScheduleId, int]:
+        """Return ``(schedule_id, ctas_per_cu)``; caller clamps persistent CTAs once."""
         if gemm_type == "indexed":
             if block_size in (16, 32, 64, 128) and k % 256 == 0:
-                return W4A8ScheduleId.INDEXED_SLIDER_NW4, 3 * cu_count
+                return W4A8ScheduleId.INDEXED_SLIDER_NW4, 3
             return W4A8ScheduleId.AUTO, 0
 
         if gemm_type == "dense" and m_per_expert <= 64:
             return W4A8ScheduleId.DENSE_SPLITK4_N32, 0
 
-        if gemm_type == "grouped_masked" and m_per_expert <= 16 and experts <= 64 and n == 4096 and k >= 2048:
-            return W4A8ScheduleId.MASKED_SPLITK4_N32, 0
+        is_gfx938 = cls.hip_arch == "gfx938"
+        if gemm_type == "grouped_masked" and m_per_expert <= 16:
+            if is_gfx938:
+                if m_per_expert == 1 and experts * (n // 256) < 4 * cu_count:
+                    return W4A8ScheduleId.SLIDER_BM16_BN128_BK128, 4
+                return W4A8ScheduleId.SLIDER_BM16_BK128, 4
+            if experts <= 64 and k >= 2048:
+                if experts <= 16 and m_per_expert == 1:
+                    return W4A8ScheduleId.SLIDER_BM16_BN128_BK128, 3
+                if n <= 4608 or m_per_expert <= 1:
+                    return W4A8ScheduleId.MASKED_SPLITK4_N32, 0
+            return W4A8ScheduleId.SLIDER_BM16_BK128, 2
 
         if m_per_expert <= 16:
-            return W4A8ScheduleId.SLIDER_BM16_BK128, _clamp_persistent_ctas(
-                W4A8ScheduleId.SLIDER_BM16_BK128, 2, cu_count, experts, n, m_per_expert
-            )
+            return W4A8ScheduleId.SLIDER_BM16_BK128, 4 if is_gfx938 else 2
         if m_per_expert <= 32:
-            return W4A8ScheduleId.SLIDER_BM32_BK128, _clamp_persistent_ctas(
-                W4A8ScheduleId.SLIDER_BM32_BK128, 2, cu_count, experts, n, m_per_expert
-            )
+            return W4A8ScheduleId.SLIDER_BM32_BK128, 3 if is_gfx938 else 2
         if m_per_expert <= 64:
-            if k > 4096 and n <= 4096:
+            if not is_gfx938 and k > 4096 and n <= 4096:
                 return W4A8ScheduleId.STATIC_BM128_NW8_GN1_STREAM, 0
-            return W4A8ScheduleId.SLIDER_BM64_8KB, _clamp_persistent_ctas(
-                W4A8ScheduleId.SLIDER_BM64_8KB, 2, cu_count, experts, n, m_per_expert
-            )
+            return W4A8ScheduleId.SLIDER_BM64_8KB, 2
         if m_per_expert <= 128:
             if gemm_type == "grouped_contiguous" and experts * (n // 256) <= 12 * cu_count:
-                return W4A8ScheduleId.SLIDER_BM128_NW4_GN2, _clamp_persistent_ctas(
-                    W4A8ScheduleId.SLIDER_BM128_NW4_GN2, 3, cu_count, experts, n, m_per_expert
-                )
-            if k > 4096:
+                return W4A8ScheduleId.SLIDER_BM128_NW4_GN2, 3
+            if not is_gfx938 and k > 4096:
                 return W4A8ScheduleId.STATIC_BM128_NW8_GN1_STREAM, 0
-            return W4A8ScheduleId.SLIDER_BM64_8KB, _clamp_persistent_ctas(
-                W4A8ScheduleId.SLIDER_BM64_8KB, 3, cu_count, experts, n, m_per_expert
-            )
+            return W4A8ScheduleId.SLIDER_BM64_8KB, 3
 
         if gemm_type == "dense":
+            if not is_gfx938 and n >= 16384 and k > 4096 and m_per_expert >= 4096:
+                return W4A8ScheduleId.STATIC_BM128_NW8_GN0, 0
             if k >= 8192 and m_per_expert >= 4096 and n <= 4096:
                 return W4A8ScheduleId.STATIC_BM256_2X4_GN0, 0
             if k >= 7168 and m_per_expert >= 1024:
                 return W4A8ScheduleId.STATIC_BM128_NW8_GN1, 0
             if n >= 8192 and m_per_expert >= 2048:
                 return W4A8ScheduleId.STATIC_BM128_NW4_GN4, 0
+            return W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0
+
+        if is_gfx938:
             return W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0
 
         if k > 4096:
@@ -842,11 +1076,12 @@ class HCUHeuristics(DeviceHeuristics):
 
         if gemm_type == "grouped_masked" and valid_shape_m <= 0:
             capacity = max(1, rows // max(1, experts))
-            if capacity <= 8 and experts <= 64 and n == 4096 and k >= 2048:
+            if cls.hip_arch != "gfx938" and capacity <= 8 and experts <= 64 and n <= 4608 and k >= 2048:
                 return int(W4A8ScheduleId.MASKED_SPLITK4_N32), 0
             if capacity <= 16:
+                mult = 4 if cls.hip_arch == "gfx938" else 2
                 return int(W4A8ScheduleId.SLIDER_BM16_BK128), _clamp_persistent_ctas(
-                    W4A8ScheduleId.SLIDER_BM16_BK128, 2, cu_count, experts, n, capacity
+                    W4A8ScheduleId.SLIDER_BM16_BK128, mult, cu_count, experts, n, capacity
                 )
             if capacity <= 32:
                 return int(W4A8ScheduleId.SLIDER_BM32_BK128), _clamp_persistent_ctas(
@@ -1246,7 +1481,16 @@ class Gfx938Heuristics(HCUHeuristics):
 
     hip_arch = "gfx938"
     default_cu_count = 64
-    l2_cache_size_mb = 8.0
+    l2_cache_size_mb = 32.0
+    hbm_bandwidth_gbps = 1354.0
+    mmac_tops = {
+        "int8": 665.2,
+        "int4": 1330.4,
+        "float8e4m3": 664.8,
+        "float8e5m2": 664.8,
+        "float16": 331.4,
+        "bfloat16": 331.4,
+    }
     b8_allowed_dtypes = [dtypes.int8, dtypes.float8e4m3, dtypes.float8e5m2]
     masked_w4a8_shapes = frozenset({(4096, 4096), (4096, 2048)})
 
