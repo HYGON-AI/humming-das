@@ -62,6 +62,8 @@ Run the HCU kernel correctness tests from the checkout.
 python -m pytest -q tests/kernels/humming/test_hip_w4a8.py tests/kernels/humming/test_hip_mixed.py tests/kernels/humming/test_hip_mxfp8.py
 ```
 
+For pull requests targeting `main`, a collaborator reviews the current commit and adds `ready-hcu` to start the HCU wheel build. After a new push, review the new commit, remove the existing label, and add it again.
+
 ## Upstream Attribution
 
 | Item | Upstream baseline |
