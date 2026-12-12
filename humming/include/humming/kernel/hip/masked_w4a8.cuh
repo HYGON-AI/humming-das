@@ -9,7 +9,11 @@ using U32x4 = unsigned __attribute__((ext_vector_type(4)));
 extern "C" __device__ U32x4 load_packed_w4(U32x4 resource, int offset, int scalar_offset, int cache_policy)
     __asm("llvm.amdgcn.raw.buffer.load.v4i32");
 
-constexpr int kMaskedWorkgroups = 800; // Tuned for the X3 projections on gfx936.
+#if defined(__gfx938__)
+constexpr int kMaskedWorkgroups = 640; // 10 workgroups/CU on 64-CU gfx938.
+#else
+constexpr int kMaskedWorkgroups = 800; // 10 workgroups/CU on 80-CU gfx936.
+#endif
 
 // Gate + Up has twice the K depth of Down. Partition it across eight wave64s
 // with a smaller prefetch batch; keep four waves for the shorter projection.

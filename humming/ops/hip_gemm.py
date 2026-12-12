@@ -47,6 +47,63 @@ def use_w4a8_layout(c):
     )
 
 
+def use_w8a8_n32_layout(c):
+    from humming.tune.hcu import hcu_heuristics_map
+
+    policy = hcu_heuristics_map.get(c.hip_arch or "")
+    if policy is None or not hasattr(policy, "supports_w8a8_n32"):
+        return False
+    n, k = c.shape_n - c.pad_shape_n, c.shape_k - c.pad_shape_k
+    is_i8 = c.a_dtype == dtypes.int8 and c.b_dtype == dtypes.uint8
+    is_fp8 = c.a_dtype in (dtypes.float8e4m3, dtypes.float8e5m2) and c.b_dtype in (
+        dtypes.float8e4m3,
+        dtypes.float8e5m2,
+    )
+    if not (is_i8 or is_fp8):
+        return False
+    return (
+        c.is_token_input_scale
+        and c.is_channel_weight_scale
+        and not c.weight_scale_group_size
+        and c.as_dtype == dtypes.float32
+        and not c.has_zero_point
+        and not c.has_bias
+        and not c.has_input_scale_2
+        and not (c.is_tensor_weight_scale_2 or c.is_channel_weight_scale_2)
+        and not c.use_int_weight_scale
+        and not c.use_fused_e8m0_scale
+        and (c.weight_scale_group_size_n or 1) == 1
+        and 0 < k < 131072
+        and policy.supports_w8a8_n32(c.num_experts or 1, n, k, is_fp8=is_fp8)
+    )
+
+
+def use_w4a16_n32_layout(c):
+    from humming.tune.hcu import hcu_heuristics_map
+
+    policy = hcu_heuristics_map.get(c.hip_arch or "")
+    if policy is None or not hasattr(policy, "supports_w4a16_n32"):
+        return False
+    n, k = c.shape_n - c.pad_shape_n, c.shape_k - c.pad_shape_k
+    return (
+        c.a_dtype == c.c_dtype
+        and c.a_dtype in (dtypes.bfloat16, dtypes.float16)
+        and c.b_dtype in (dtypes.uint4, dtypes.float4e0m3)
+        and not c.has_input_scale
+        and not c.has_input_scale_2
+        and (c.is_group_weight_scale or c.is_channel_weight_scale)
+        and c.bs_dtype in (dtypes.float32, dtypes.bfloat16, dtypes.float16)
+        and not c.has_zero_point
+        and not c.has_bias
+        and not (c.is_tensor_weight_scale_2 or c.is_channel_weight_scale_2)
+        and not c.use_int_weight_scale
+        and not c.use_fused_e8m0_scale
+        and (c.weight_scale_group_size_n or 1) == 1
+        and 0 < k < 131072
+        and policy.supports_w4a16_n32(c.num_experts or 1, n, k, group_size=c.weight_scale_group_size or 0)
+    )
+
+
 @functools.lru_cache(maxsize=512)
 def _fp8_panel_layout(c):
     from humming.tune.hcu import hcu_heuristics_map
@@ -170,6 +227,7 @@ def prepare_weights(config, tensors):
         )
         tensors["weight_scale"] = scale.view(torch.int16)
     shape = _integer_panel_layout(config)
+    is_w4a16_n32 = use_w4a16_n32_layout(config)
     prepared = {"weight": tensors["weight"].contiguous()}
     for name in ("weight_scale", "weight_scale_2", "zero_point", "bias"):
         tensor = tensors.get(name)
@@ -181,7 +239,9 @@ def prepare_weights(config, tensors):
         if name == "weight_scale" and config.bs_dtype == dtypes.float8e5m3:
             tensor = decode_e5m3_scale(tensor)
         keep_scale_dtype = (
-            shape is not None and config.a_dtype == config.c_dtype and config.bs_dtype == config.c_dtype
+            (shape is not None or is_w4a16_n32)
+            and config.a_dtype == config.c_dtype
+            and config.bs_dtype == config.c_dtype
             and tensor.dtype == dtypes.torch_dtype_map[config.c_dtype]
         )
         if name == "weight_scale" and (keep_scale_dtype or config.use_int_weight_scale or config.use_fused_e8m0_scale):
@@ -201,6 +261,35 @@ def prepare_weights(config, tensors):
         if config.b_dtype == dtypes.float4e0m3:
             weight = ops.convert_weight(weight, "float4e0m3", "uint4")
         prepared["weight"] = _pack_layer_w4a8(weight)
+    elif use_w8a8_n32_layout(config):
+        from humming.ops.hip_w8a8 import _pack_layer_w8a8
+
+        weight = prepared["weight"]
+        if config.b_dtype == dtypes.uint8:
+            prepared["weight"] = _pack_layer_w8a8(weight, canonical_offset_binary=True)
+        else:
+            prefix = (config.num_experts,) if config.num_experts else ()
+            n = config.shape_n - config.pad_shape_n
+            k = config.shape_k - config.pad_shape_k
+            raw_fp8 = weight.view(dtypes.torch_dtype_map[config.b_dtype]).view(*prefix, n, k)
+            prepared["weight"] = _pack_layer_w8a8(raw_fp8, canonical_offset_binary=False)
+    elif is_w4a16_n32:
+        from humming.ops.hip_w4a16 import _pack_layer_w4a16
+
+        weight = prepared["weight"]
+        if config.b_dtype == dtypes.float4e0m3:
+            weight = ops.convert_weight(weight, "float4e0m3", "uint4")
+        n = config.shape_n - config.pad_shape_n
+        k = config.shape_k - config.pad_shape_k
+        prepared["weight"], prepared["weight_scale"] = _pack_layer_w4a16(
+            weight,
+            prepared["weight_scale"],
+            experts=config.num_experts or 0,
+            n=n,
+            k=k,
+            group_size=config.weight_scale_group_size or 0,
+            act_dtype=dtypes.torch_dtype_map[config.c_dtype],
+        )
     elif shape is not None:
         _pack_integer_panel(config, prepared, shape)
     else:
@@ -323,8 +412,22 @@ def _mixed_out(
         raise ValueError("invalid packed weight dimensions")
     prefix = (experts,) if c.num_experts else ()
     packed_shape = (*prefix, n, k * w.num_bits // 32)
-    if weight.ndim == 7 and c.num_experts and use_w4a8_layout(c):
-        packed_shape = (experts, k // 256, n // 512, 4, 16, 64, 4)
+    if ((weight.ndim == 7 and c.num_experts) or (weight.ndim == 6 and not c.num_experts)) and use_w4a8_layout(c):
+        packed_shape = (*prefix, k // 256, n // 512, 4, 16, 64, 4)
+    w8a8_n32 = (
+        ((weight.ndim == 6 and c.num_experts) or (weight.ndim == 5 and not c.num_experts))
+        and use_w8a8_n32_layout(c)
+        and tuple(weight.shape) == (*prefix, k // 64, n // 32, 2, 64, 4)
+    )
+    if w8a8_n32:
+        packed_shape = (*prefix, k // 64, n // 32, 2, 64, 4)
+    w4a16_n32 = (
+        ((weight.ndim == 5 and c.num_experts) or (weight.ndim == 4 and not c.num_experts))
+        and use_w4a16_n32_layout(c)
+        and tuple(weight.shape) == (*prefix, k // 64, n // 32, 64, 4)
+    )
+    if w4a16_n32:
+        packed_shape = (*prefix, k // 64, n // 32, 64, 4)
     panel = weight.ndim > len(prefix) + 2 and tuple(weight.shape) == _integer_panel_layout(c)
     fp8_panel = weight.ndim > len(prefix) + 2 and tuple(weight.shape) == _fp8_panel_layout(c)
     if panel or fp8_panel:
@@ -390,7 +493,7 @@ def _mixed_out(
         encoding = 0
     ws_dtype = (torch.float32, torch.int16, torch.uint8, torch.uint8)[encoding]
     compact_scale = (
-        panel and a == c.c_dtype and c.bs_dtype == c.c_dtype
+        (panel or w4a16_n32) and a == c.c_dtype and c.bs_dtype == c.c_dtype
         and weight_scale is not None and weight_scale.dtype == outputs.dtype
     )
     if compact_scale:
@@ -445,6 +548,54 @@ def _mixed_out(
     )
     if any(t is not None and (not t.is_contiguous() or t.device != inputs.device) for t in tensors):
         raise ValueError("GEMM tensors must be contiguous and on the same device")
+    if w4a16_n32:
+        from humming.ops.hip_w4a16 import hip_w4a16_gemm
+
+        hip_w4a16_gemm(
+            inputs,
+            weight,
+            weight_scale,
+            group_size=c.weight_scale_group_size or 0,
+            outputs=outputs,
+            expert_layout=expert_layout,
+            gemm_type=ROUTING[mode],
+            sorted_ids=sorted_ids,
+            expert_ids=expert_ids,
+            num_tokens_padded=num_tokens_padded,
+            top_k=top_k,
+            block_size=route_block if mode == 3 else None,
+            output_dtype=outputs.dtype,
+            weight_format="mmac",
+            valid_shape_m=valid_shape_m,
+            schedule_id=int(tuning.get("hcu_w4a8_schedule", 0) or 0),
+            persistent_ctas=int(tuning.get("hcu_persistent_ctas", 0) or 0),
+        )
+        return
+    if w8a8_n32:
+        from humming.ops.hip_w8a8 import hip_w8a8_gemm
+
+        b_torch = torch.int8 if w == dtypes.uint8 else dtypes.torch_dtype_map[w]
+        hip_w8a8_gemm(
+            inputs,
+            weight,
+            input_scale.reshape(rows),
+            weight_scale,
+            outputs=outputs,
+            expert_layout=expert_layout,
+            gemm_type=ROUTING[mode],
+            sorted_ids=sorted_ids,
+            expert_ids=expert_ids,
+            num_tokens_padded=num_tokens_padded,
+            top_k=top_k,
+            block_size=route_block if mode == 3 else None,
+            output_dtype=outputs.dtype,
+            weight_format="mmac",
+            weight_dtype=b_torch,
+            valid_shape_m=valid_shape_m,
+            schedule_id=int(tuning.get("hcu_w4a8_schedule", 0) or 0),
+            persistent_ctas=int(tuning.get("hcu_persistent_ctas", 0) or 0),
+        )
+        return
     if use_w4a8_layout(c):
         from humming.ops.hip_w4a8 import hip_w4a8_gemm
 
@@ -465,6 +616,9 @@ def _mixed_out(
             output_dtype=outputs.dtype,
             weight_format="mmac",
             use_gate_lds=use_gate_lds,
+            valid_shape_m=valid_shape_m,
+            schedule_id=int(tuning.get("hcu_w4a8_schedule", 0) or 0),
+            persistent_ctas=int(tuning.get("hcu_persistent_ctas", 0) or 0),
         )
         return
     if not rows or not blocks:

@@ -14,8 +14,8 @@ The PPU and HCU device policies both implement `DeviceHeuristics`. HCU selects i
 policy by the HIP architecture name in `humming/tune/hcu.py`. Mixed-precision
 layers use the shared `HummingKernel.prepare_kernels` and `ops.launch_kernel`
 entry points, including under `torch.compile`. The HCU launcher invokes a HIP
-specialization on the current PyTorch stream. The packed X3 W4A8 layer keeps
-its specialized wave64 entry point.
+specialization on the current PyTorch stream. The packed per-channel W4A8 layer keeps
+its specialized wave64 entry point (`w4a8_n32` / `w4a8`).
 
 ## Kernel implementation
 
@@ -66,10 +66,10 @@ layer.transform()
 output = layer(x_int8, input_scale=token_scales_fp32)
 ```
 
-The X3 W4A8 path supports symmetric, per-output-channel INT4 weights, prequantized
+The native W4A8 path supports symmetric, per-output-channel INT4 weights, prequantized
 signed INT8 activations with per-token FP32 scales, and BF16 or FP16 outputs.
 It supports Humming and channel-wise INT4 pack-quantized compressed-tensors
-checkpoints. The original FP32 channel scales from X3 are preserved on load.
+checkpoints. The original FP32 channel scales from checkpoints are preserved on load.
 
 ## Masked expert inference
 
@@ -108,8 +108,8 @@ read the device counts on every graph replay and accept arbitrary valid counts.
 | `humming` | `int32[E,N,K/8]`, 8 offset-binary nibbles per word, even K in the low nibble | Original scale |
 | `spark` | `int8/uint8[E,N,K/2]`, two signed two's-complement nibbles per byte, even K in the high nibble | Original scale before HIPC divides by 16 |
 
-For dense weights, omit E and the expert counts. The X3 compressed-tensors
-checkpoint uses the `humming` layout. The `spark` layout is the framework input
+For dense weights, omit E and the expert counts. Standard compressed-tensors
+checkpoints use the `humming` layout. The `spark` layout is the framework input
 to the HIPC repacker. An already-tiled HIPC weight buffer has a different
 physical layout. FP16 output requires `output_dtype=torch.float16`.
 
@@ -147,3 +147,11 @@ canonical encodings then run the same native INT8 MMAC kernel.
 ## MXFP8 GEMM
 
 Both `gfx936` and `gfx938` support OCP MXFP8 (`float8e4m3` activations and weights, `group_size=32`, 1-byte `float8e8m0` scales on both operands, `bfloat16` or `float16` outputs) across dense, grouped-masked, grouped-contiguous, and indexed routing, as well as `ModelOpt` `mxfp8` checkpoints. Architecture-specific instructions (`V_MMAC_F32_16X16X32_FP8_FP8` and `V_CVT_PK_FP8_F32` on `gfx938`, bitwise `FP8 -> FP16` unpack with `V_MMAC_F32_16X16X16_F16` on `gfx936`) are selected inside unified HIP kernels via `#if defined(__gfx938__)` / `#elif defined(__gfx936__)`.
+
+## W4A8 schedules and tuning tables
+
+Both `gfx936` (80 CUs) and `gfx938` (64 CUs) compile `w4a8` and `w4a8_n32` with `aicc -mllvm -support-768-vgprs=true` (`0` VGPR spills) and select runtime schedules via `humming/tune/hcu.py`:
+
+- **Small-M Split-K**: `DENSE_SPLITK4_N32` (`schedule_id=6`, `BM=16/32/64, BN=32`, 4-wave in-CTA exact INT32 reduction) for `dense` (`M <= 64`), `MASKED_SPLITK4_N32` (`schedule_id=5`) for low-latency `grouped_masked`, and `w4a8_dense_splitk4_k32` for non-512 `N % 64 == 0, K % 32 == 0` shapes.
+- **Persistent sliders**: `SLIDER_BM16_BK128` (`1`), `SLIDER_BM32_BK128` (`2`), `SLIDER_BM64_8KB` (`3`), `SLIDER_ADAPT` (`4`, dynamic per-expert `BM` selection for arbitrary `capacity > 128`), `SLIDER_BM128_NW4_GN2` (`16`), `SLIDER_BM128_NW8_GN2` (`17`), `SLIDER_BM256_2X4_GN4` (`21`), and `INDEXED_SLIDER_NW4` (`30`, direct Global-to-LDS DMA, 2D L2 swizzling, and dynamic padding trim).
+- **Large-M static tiles**: `STATIC_BM128_NW4_GN0/GN1/GN2/GN4` (`10/11/12/19`), `STATIC_BM128_NW8_GN1` (`15`, L2-cached `128x512`), and `STATIC_BM256_2X4_GN4/GN0` (`20/22`, `2x4` 2D-wave `256x256`, 32 KB double-buffered A LDS).

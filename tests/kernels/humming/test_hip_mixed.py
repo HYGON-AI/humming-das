@@ -176,7 +176,7 @@ def test_fused_int8_mxfp4_scale(group_size):
     assert KernelTestRunner(case).run(shape_ms=[1, 17, 63])
 
 
-@pytest.mark.parametrize("arch, uses_split_k", [("gfx936", True), ("gfx938", False)])
+@pytest.mark.parametrize("arch, uses_split_k", [("gfx936", True), ("gfx938", True)])
 def test_hcu_masked_w4a8_policy(monkeypatch, arch, uses_split_k):
     from humming import tune
 
