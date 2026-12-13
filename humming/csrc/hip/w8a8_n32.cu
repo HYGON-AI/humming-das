@@ -1567,6 +1567,298 @@ void masked_splitk4_w8_kernel(
       input, weight, token_scale, channel_scale, output, counts, capacity, experts, n, k, smem);
 }
 
+template <int FMT, typename Out, typename Count>
+__global__ __launch_bounds__(256, 4)
+void kernel_masked_hybrid_w8(
+    const uint8_t* __restrict__ input,
+    const N32Word* __restrict__ weight,
+    const float* __restrict__ token_scale,
+    const float* __restrict__ channel_scale,
+    Out* __restrict__ output,
+    const Count* __restrict__ counts,
+    int capacity, int experts, int n, int k) {
+  using Trait = W8Fmt<FMT>;
+  using Acc = typename Trait::Acc;
+  extern __shared__ uint8_t smem[];
+  const int tid = int(threadIdx.x);
+  const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
+  const int lane = tid & 63;
+  const int r = lane & 15;
+  const int g = lane >> 4;
+  const int n32 = n >> 5;
+  const int chunks = k >> 6;
+  const int nblocks = (n + 127) >> 7;
+
+  // 8KB dynamic LDS partition:
+  //   [0..4095]   : compute_w8a8_tile (M_TILES in {1, 2}, N_PER_WAVE=1 => BN=128)
+  //   [0..6143]   : Split-K4 red_lds (live <= 16)
+  //   [6144..7167]: live_lds[256]
+  //   [7168..8191]: hot_prefix_lds[256]
+  int32_t* __restrict__ live_lds = reinterpret_cast<int32_t*>(smem + 6144);
+  int32_t* __restrict__ hot_prefix_lds = reinterpret_cast<int32_t*>(smem + 7168);
+  if (tid < 256) {
+    const int lv = (tid < experts)
+        ? int(min(int64_t(capacity), max(int64_t{0}, int64_t(counts[tid]))))
+        : 0;
+    live_lds[tid] = lv;
+  }
+  __syncthreads();
+
+  uint64_t hot_masks[4];
+  uint64_t cold_masks[4];
+  int total_cold_experts = 0;
+  bool any_hot = false;
+#pragma unroll
+  for (int w = 0; w < 4; ++w) {
+    const int lv = live_lds[w * 64 + lane];
+    hot_masks[w] = __ballot(lv > 16);
+    cold_masks[w] = __ballot(lv > 0 && lv <= 16);
+    any_hot |= (hot_masks[w] != 0ULL);
+    total_cold_experts += __popcll(cold_masks[w]);
+  }
+  if (!any_hot && total_cold_experts == 0) return;
+
+  const int active_grid = int(gridDim.x);
+  const int bx_cta = int(blockIdx.x);
+  const uint64_t lower = (uint64_t(1) << lane) - 1;
+
+  // Pure-cold regime (!any_hot): run full BN=128 waves, and decompose any small
+  // wave tail (1..40 BN=128 tasks, including bs=1) 1-to-4 into BN=32 Split-K4.
+  if (!any_hot) {
+    int cold_cum_w[4];
+    int acc_c = 0;
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+      acc_c += __popcll(cold_masks[w]);
+      cold_cum_w[w] = acc_c;
+    }
+    const int total_cold_tasks = total_cold_experts * nblocks;
+    const int rem_tasks = total_cold_tasks % active_grid;
+    const bool split_tail = (k >= 2048) && (rem_tasks > 0) && (rem_tasks <= 40);
+    const int bulk_cold_tasks = split_tail ? (total_cold_tasks - rem_tasks) : total_cold_tasks;
+
+    for (int ctask = bx_cta; ctask < bulk_cold_tasks; ctask += active_grid) {
+      const int tile = ctask / nblocks;
+      const int bx = ctask - tile * nblocks;
+      int w_idx = 0;
+      int prev_c = 0;
+      if (tile >= cold_cum_w[0]) {
+        if (tile < cold_cum_w[1]) { w_idx = 1; prev_c = cold_cum_w[0]; }
+        else if (tile < cold_cum_w[2]) { w_idx = 2; prev_c = cold_cum_w[1]; }
+        else { w_idx = 3; prev_c = cold_cum_w[2]; }
+      }
+      const uint64_t cm = cold_masks[w_idx];
+      const int rem = tile - prev_c;
+      const int pos = __popcll(cm & lower);
+      const uint64_t hit = __ballot(pos == rem && ((cm >> lane) & 1ULL));
+      const int expert = w_idx * 64 + (__ffsll(static_cast<unsigned long long>(hit)) - 1);
+      const int m_valid = __builtin_amdgcn_readfirstlane(live_lds[expert]);
+
+      compute_w8a8_tile<FMT, Out, 4, 1, 1, 0x00800000u>(
+          input, weight, token_scale, channel_scale, output,
+          expert, expert * capacity, m_valid, bx, n, k, smem);
+      w8_sync_cta();
+    }
+
+    if (split_tail) {
+      const int rem_sk_tasks = rem_tasks * 4;
+      const uint32_t b_lane = uint32_t(lane * 16);
+      const uint32_t b_k_stride = uint32_t(__builtin_amdgcn_readfirstlane(uint32_t(n32 * 2048)));
+      N32Word* __restrict__ red_lds = reinterpret_cast<N32Word*>(smem);
+
+      for (int stask = bx_cta; stask < rem_sk_tasks; stask += active_grid) {
+        const int ctask = bulk_cold_tasks + (stask >> 2);
+        const int tile = ctask / nblocks;
+        const int nt = (ctask - tile * nblocks) * 4 + (stask & 3);
+        if (nt >= n32) continue;
+
+        int w_idx = 0;
+        int prev_c = 0;
+        if (tile >= cold_cum_w[0]) {
+          if (tile < cold_cum_w[1]) { w_idx = 1; prev_c = cold_cum_w[0]; }
+          else if (tile < cold_cum_w[2]) { w_idx = 2; prev_c = cold_cum_w[1]; }
+          else { w_idx = 3; prev_c = cold_cum_w[2]; }
+        }
+        const uint64_t cm = cold_masks[w_idx];
+        const int rem = tile - prev_c;
+        const int pos = __popcll(cm & lower);
+        const uint64_t hit = __ballot(pos == rem && ((cm >> lane) & 1ULL));
+        const int expert = w_idx * 64 + (__ffsll(static_cast<unsigned long long>(hit)) - 1);
+        const int live = __builtin_amdgcn_readfirstlane(live_lds[expert]);
+
+        const uint32_t b_nt_bytes = uint32_t(__builtin_amdgcn_readfirstlane(uint32_t(nt * 2048)));
+        N32Word br = w8_rsrc_b<0x00800000u>(weight + int64_t(expert) * chunks * n32 * 128);
+        const int64_t first = int64_t(expert) * capacity;
+        const auto* act = reinterpret_cast<const W8Reg16*>(input + (first + min(r, live - 1)) * int64_t(k)) + g;
+        Acc acc[2] = {Trait::zero(), Trait::zero()};
+
+        constexpr int Splits = 4, Batch = 2;
+        int base = 0;
+#pragma clang loop unroll(disable)
+        for (; base + Splits * Batch <= chunks; base += Splits * Batch) {
+          W8Reg16 wv[Batch][2];
+          W8Reg16 xv[Batch];
+#pragma unroll
+          for (int j = 0; j < Batch; ++j) {
+            const int h = base + j * Splits + wave;
+            w8_load_b<1>(wv[j], b_lane, br, b_nt_bytes + uint32_t(h) * b_k_stride);
+            xv[j] = act[h * 4];
+          }
+          wait_w8_loads<0>();
+#pragma unroll
+          for (int j = 0; j < Batch; ++j) {
+            acc[0] = Trait::mma(xv[j].half[0], wv[j][0].half[0], acc[0]);
+            acc[1] = Trait::mma(xv[j].half[0], wv[j][0].half[1], acc[1]);
+            acc[0] = Trait::mma(xv[j].half[1], wv[j][1].half[0], acc[0]);
+            acc[1] = Trait::mma(xv[j].half[1], wv[j][1].half[1], acc[1]);
+          }
+        }
+#pragma clang loop unroll(disable)
+        for (; base < chunks; base += Splits) {
+          const int h = base + wave;
+          if (h < chunks) {
+            W8Reg16 wv[2];
+            w8_load_b<1>(wv, b_lane, br, b_nt_bytes + uint32_t(h) * b_k_stride);
+            W8Reg16 xv = act[h * 4];
+            wait_w8_loads<0>();
+            acc[0] = Trait::mma(xv.half[0], wv[0].half[0], acc[0]);
+            acc[1] = Trait::mma(xv.half[0], wv[0].half[1], acc[1]);
+            acc[0] = Trait::mma(xv.half[1], wv[1].half[0], acc[0]);
+            acc[1] = Trait::mma(xv.half[1], wv[1].half[1], acc[1]);
+          }
+        }
+
+        if (wave && r < live) {
+#pragma unroll
+          for (int p = 0; p < 2; ++p) {
+            red_lds[((wave - 1) * 2 + p) * 64 + g * 16 + r] = __builtin_bit_cast(N32Word, acc[p]);
+          }
+        }
+        __syncthreads();
+        if (!wave && r < live) {
+#pragma unroll
+          for (int q = 1; q < Splits; ++q) {
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+              acc[p] += __builtin_bit_cast(Acc, red_lds[((q - 1) * 2 + p) * 64 + g * 16 + r]);
+            }
+          }
+          const int col = nt * 32 + g * 8;
+          const float sx = token_scale[first + r];
+          const float* sb_e = channel_scale + int64_t(expert) * n + col;
+          union OutVec { U16x8 v16; uint32_t u32[4]; } out_v;
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            float v0 = float(acc[0][j]) * sx * sb_e[2 * j + 0];
+            float v1 = float(acc[1][j]) * sx * sb_e[2 * j + 1];
+            out_v.u32[j] = pack_out_pair_w8<Out>(v0, v1);
+          }
+          Out* dst = output + (first + r) * n + col;
+          if ((reinterpret_cast<uintptr_t>(output) & 15) == 0) {
+            *reinterpret_cast<U16x8*>(dst) = out_v.v16;
+          } else {
+            const Out* elems = reinterpret_cast<const Out*>(&out_v);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) dst[j] = elems[j];
+          }
+        }
+        if (stask + active_grid < rem_sk_tasks) {
+          __syncthreads();
+        }
+      }
+    }
+    return;
+  }
+
+  int total_hot_tasks = 0;
+
+  // Phase 1: Hot experts (live > 16) run 100% branch-free BM=32 BN=128.
+  {
+    int hot_cum_w[4];
+    int base_tiles = 0;
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+      const int lv = live_lds[w * 64 + lane];
+      int t_cnt = (lv > 16) ? ((lv + 31) >> 5) : 0;
+#pragma unroll
+      for (int shift = 1; shift < 64; shift <<= 1) {
+        const int other = __shfl_up(t_cnt, shift, 64);
+        if (lane >= shift) t_cnt += other;
+      }
+      if (wave == 0) {
+        hot_prefix_lds[w * 64 + lane] = base_tiles + t_cnt;
+      }
+      base_tiles += __builtin_amdgcn_readfirstlane(__shfl(t_cnt, 63, 64));
+      hot_cum_w[w] = base_tiles;
+    }
+    __syncthreads();
+    total_hot_tasks = base_tiles * nblocks;
+
+    for (int task = bx_cta; task < total_hot_tasks; task += active_grid) {
+      const int tile = task / nblocks;
+      const int bx = task - tile * nblocks;
+      int w_idx = 0;
+      if (tile >= hot_cum_w[0]) {
+        if (tile < hot_cum_w[1]) w_idx = 1;
+        else if (tile < hot_cum_w[2]) w_idx = 2;
+        else w_idx = 3;
+      }
+      const int pfx = hot_prefix_lds[w_idx * 64 + lane];
+      const uint64_t mask = __ballot(pfx > tile);
+      const int idx = __ffsll(static_cast<unsigned long long>(mask)) - 1;
+      const int expert = w_idx * 64 + idx;
+      const int live = __builtin_amdgcn_readfirstlane(live_lds[expert]);
+      const int first_tile = __builtin_amdgcn_readfirstlane(hot_prefix_lds[expert]) - ((live + 31) >> 5);
+      const int m = __builtin_amdgcn_readfirstlane((tile - first_tile) * 32);
+      const int m_valid = __builtin_amdgcn_readfirstlane(min(32, live - m));
+
+      compute_w8a8_tile<FMT, Out, 4, 2, 1, 0x00800000u>(
+          input, weight, token_scale, channel_scale, output,
+          expert, expert * capacity + m, m_valid, bx, n, k, smem);
+      w8_sync_cta();
+    }
+  }
+
+  // Phase 2: Cold experts (1 <= live <= 16) run 100% branch-free BM=16 BN=128
+  // via zero-bubble persistent work-continuation across all CTAs.
+  if (total_cold_experts > 0) {
+    int cold_cum_w[4];
+    int acc_c = 0;
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+      acc_c += __popcll(cold_masks[w]);
+      cold_cum_w[w] = acc_c;
+    }
+    const int total_cold_tasks = total_cold_experts * nblocks;
+    const int first_cold = (bx_cta >= total_hot_tasks)
+        ? (bx_cta - total_hot_tasks)
+        : (bx_cta + ((total_hot_tasks - bx_cta + active_grid - 1) / active_grid) * active_grid - total_hot_tasks);
+
+    for (int ctask = first_cold; ctask < total_cold_tasks; ctask += active_grid) {
+      const int tile = ctask / nblocks;
+      const int bx = ctask - tile * nblocks;
+      int w_idx = 0;
+      int prev_c = 0;
+      if (tile >= cold_cum_w[0]) {
+        if (tile < cold_cum_w[1]) { w_idx = 1; prev_c = cold_cum_w[0]; }
+        else if (tile < cold_cum_w[2]) { w_idx = 2; prev_c = cold_cum_w[1]; }
+        else { w_idx = 3; prev_c = cold_cum_w[2]; }
+      }
+      const uint64_t cm = cold_masks[w_idx];
+      const int rem = tile - prev_c;
+      const int pos = __popcll(cm & lower);
+      const uint64_t hit = __ballot(pos == rem && ((cm >> lane) & 1ULL));
+      const int expert = w_idx * 64 + (__ffsll(static_cast<unsigned long long>(hit)) - 1);
+      const int m_valid = __builtin_amdgcn_readfirstlane(live_lds[expert]);
+
+      compute_w8a8_tile<FMT, Out, 4, 1, 1, 0x00800000u>(
+          input, weight, token_scale, channel_scale, output,
+          expert, expert * capacity, m_valid, bx, n, k, smem);
+      w8_sync_cta();
+    }
+  }
+}
+
 // ============================================================================
 // 7. Indexed Top-K MoE Persistent Double-Buffered Slider (sched=30) + Fallback
 // ============================================================================
@@ -2118,9 +2410,10 @@ int dispatch_w8(
   if (routing_mode == 1) {
     const int capacity = rows / experts;
     if (capacity <= 0) return hipSuccess;
-    if (sched_id == 5 && experts <= 64) {
-      masked_splitk4_w8_kernel<FMT, Out, Count>
-          <<<dim3(4 * (n / 32)), dim3(256), 2048, stream>>>(
+    if (sched_id == 5 && experts <= 256 && (n % 32 == 0) && (k % 64 == 0)) {
+      const int grid_x = (blocks > 1) ? blocks : (2 * kDefaultW8CUs);
+      kernel_masked_hybrid_w8<FMT, Out, Count>
+          <<<dim3(grid_x), dim3(256), 8192, stream>>>(
               input, weight, sa, sw, output, counts, capacity, experts, n, k);
       return hipGetLastError();
     }
