@@ -26,7 +26,7 @@ __device__ __forceinline__ float to_float<half>(half v) {
 __device__ __forceinline__ float fast_silu_mul(float gate, float up) {
   constexpr float kLog2e = 1.44269504088896340736f;
   const float e = __builtin_amdgcn_exp2f(-gate * kLog2e);
-  return gate * __builtin_amdgcn_rcpf(1.0f + e) * up;
+  return __fdividef(gate, 1.0f + e) * up;
 }
 
 template <bool HasClamp>
@@ -75,10 +75,167 @@ __device__ __forceinline__ float block_reduce_max(float val, float* smem) {
   }
 }
 
-// Single-pass register-resident vectorized kernel for d % 8 == 0 && d <= 8192.
-// Each thread loads 8x fp16/bf16 gate + 8x fp16/bf16 up via 128-bit uint4 loads,
-// keeps activated fp32 values in registers, reduces row absmax via wave64 shuffles,
-// quantizes to 8x int8, and writes back via a single 64-bit uint2 store.
+template <class CountT>
+__device__ __forceinline__ void masked_row_offsets(
+    const CountT* __restrict__ counts,
+    int experts,
+    int capacity,
+    int* row_offsets) {
+  constexpr int kWave = 64;
+  if (threadIdx.x < kWave) {
+    const int lane = threadIdx.x;
+    if (lane == 0) row_offsets[0] = 0;
+    int carry = 0;
+    for (int base = 0; base < experts; base += kWave) {
+      const int e = base + lane;
+      int cnt = 0;
+      if (e < experts) {
+        int64_t raw = static_cast<int64_t>(counts[e]);
+        raw = raw < 0 ? 0 : (raw > capacity ? capacity : raw);
+        cnt = static_cast<int>(raw);
+      }
+#pragma unroll
+      for (int delta = 1; delta < kWave; delta <<= 1) {
+        const int up = __shfl_up(cnt, delta, kWave);
+        if (lane >= delta) cnt += up;
+      }
+      if (e < experts) row_offsets[e + 1] = carry + cnt;
+      carry += __shfl(cnt, kWave - 1, kWave);
+    }
+  }
+  __syncthreads();
+}
+
+template <class T, int RowsPerBlock, int Segments, bool VectorAligned, bool HasClamp, class CountT>
+__global__ __launch_bounds__(RowsPerBlock * 64) void silu_mul_token_i8_ep_compact_kernel(
+    const T* __restrict__ x,
+    int8_t* __restrict__ q,
+    float* __restrict__ scales,
+    const CountT* __restrict__ counts,
+    int experts,
+    int capacity,
+    int d,
+    float limit) {
+  constexpr int kWave = 64;
+  constexpr int kVec = 8;
+  const int wave_id = threadIdx.x >> 6;
+  const int lane = threadIdx.x & 63;
+
+  extern __shared__ int row_offsets[];
+  masked_row_offsets<CountT>(counts, experts, capacity, row_offsets);
+  const int total_rows = row_offsets[experts];
+  if (total_rows <= 0) return;
+
+  for (int task = blockIdx.x * RowsPerBlock + wave_id;
+       task < total_rows;
+       task += gridDim.x * RowsPerBlock) {
+    int expert = -1;
+    for (int base = 0; base < experts; base += kWave) {
+      const int e = base + lane;
+      const uint64_t below = __ballot(e < experts && row_offsets[e] <= task);
+      expert += __popcll(below);
+      if (~below != 0ULL) break;
+    }
+    const int64_t row = static_cast<int64_t>(expert) * capacity + (task - row_offsets[expert]);
+    const T* row_in = x + row * (static_cast<int64_t>(d) * 2);
+
+    float act[Segments][kVec];
+    float local_max = 0.0f;
+
+#pragma unroll
+    for (int s = 0; s < Segments; ++s) {
+      const int col = (lane + s * kWave) * kVec;
+      if (col < d) {
+        if constexpr (VectorAligned) {
+          const uint4 gate_u4 = *reinterpret_cast<const uint4*>(row_in + col);
+          const uint4 up_u4 = *reinterpret_cast<const uint4*>(row_in + d + col);
+          const T* gate_v = reinterpret_cast<const T*>(&gate_u4);
+          const T* up_v = reinterpret_cast<const T*>(&up_u4);
+#pragma unroll
+          for (int i = 0; i < kVec; ++i) {
+            const float v = apply_silu_mul<HasClamp>(to_float(gate_v[i]), to_float(up_v[i]), limit);
+            act[s][i] = v;
+            local_max = fmaxf(local_max, fabsf(v));
+          }
+        } else {
+#pragma unroll
+          for (int i = 0; i < kVec; ++i) {
+            if (col + i < d) {
+              const float v = apply_silu_mul<HasClamp>(
+                  to_float(row_in[col + i]), to_float(row_in[d + col + i]), limit);
+              act[s][i] = v;
+              local_max = fmaxf(local_max, fabsf(v));
+            } else {
+              act[s][i] = 0.0f;
+            }
+          }
+        }
+      }
+    }
+
+    local_max = fmaxf(local_max, __shfl_xor(local_max, 32, 64));
+    local_max = fmaxf(local_max, __shfl_xor(local_max, 16, 64));
+    local_max = fmaxf(local_max, __shfl_xor(local_max, 8, 64));
+    local_max = fmaxf(local_max, __shfl_xor(local_max, 4, 64));
+    local_max = fmaxf(local_max, __shfl_xor(local_max, 2, 64));
+    local_max = fmaxf(local_max, __shfl_xor(local_max, 1, 64));
+
+    const float scale = fmaxf(local_max * (1.0f / 127.0f), 1.0e-30f);
+    if (lane == 0) {
+      scales[row] = scale;
+    }
+    const float inv_scale = (local_max > 1.27e-28f) ? (127.0f / local_max) : 0.0f;
+    int8_t* row_out = q + row * d;
+
+#pragma unroll
+    for (int s = 0; s < Segments; ++s) {
+      const int col = (lane + s * kWave) * kVec;
+      if (col < d) {
+        int8_t qv[kVec];
+#pragma unroll
+        for (int i = 0; i < kVec; ++i) {
+          qv[i] = quant_int8_rn(act[s][i] * inv_scale);
+        }
+        if constexpr (VectorAligned) {
+          *reinterpret_cast<uint2*>(row_out + col) = *reinterpret_cast<const uint2*>(qv);
+        } else {
+#pragma unroll
+          for (int i = 0; i < kVec; ++i) {
+            if (col + i < d) row_out[col + i] = qv[i];
+          }
+        }
+      }
+    }
+  }
+}
+
+template <class T, int RowsPerBlock, int Segments, bool HasClamp, class CountT>
+static void launch_ep_compact_vec(
+    const T* x_ptr,
+    int8_t* q,
+    float* scales,
+    const CountT* c_ptr,
+    int experts,
+    int capacity,
+    int d,
+    float limit,
+    hipStream_t stream) {
+  constexpr int kPersistentBlocks = 320;
+  const int64_t max_blocks = (static_cast<int64_t>(experts) * capacity + RowsPerBlock - 1) / RowsPerBlock;
+  const dim3 grid(static_cast<uint32_t>(std::max<int64_t>(1, std::min<int64_t>(max_blocks, kPersistentBlocks))));
+  const dim3 block(static_cast<uint32_t>(RowsPerBlock * 64));
+  const size_t smem = static_cast<size_t>(experts + 1) * sizeof(int);
+  if ((d & 7) == 0) {
+    hipLaunchKernelGGL(
+        (silu_mul_token_i8_ep_compact_kernel<T, RowsPerBlock, Segments, true, HasClamp, CountT>),
+        grid, block, smem, stream, x_ptr, q, scales, c_ptr, experts, capacity, d, limit);
+  } else {
+    hipLaunchKernelGGL(
+        (silu_mul_token_i8_ep_compact_kernel<T, RowsPerBlock, Segments, false, HasClamp, CountT>),
+        grid, block, smem, stream, x_ptr, q, scales, c_ptr, experts, capacity, d, limit);
+  }
+}
+
 template <class T, int BlockSize, bool Masked, bool HasClamp, bool ZeroInvalid, class CountT>
 __global__ __launch_bounds__(BlockSize) void silu_mul_token_i8_vec8_kernel(
     const T* __restrict__ x,
@@ -171,7 +328,113 @@ __global__ __launch_bounds__(BlockSize) void silu_mul_token_i8_vec8_kernel(
   }
 }
 
-// General 2-pass fallback kernel for arbitrary d > 8192 or d % 8 != 0.
+template <class T, int BlockSize, int NVecPerThread, bool Masked, bool HasClamp, bool ZeroInvalid, class CountT>
+__global__ __launch_bounds__(BlockSize) void silu_mul_token_i8_vec8_multi_kernel(
+    const T* __restrict__ x,
+    int8_t* __restrict__ q,
+    float* __restrict__ scales,
+    const CountT* __restrict__ counts,
+    int64_t rows,
+    int capacity,
+    int d,
+    float limit) {
+  int64_t row_start, row_end, row_stride, valid_end;
+  if constexpr (Masked) {
+    const int64_t expert = blockIdx.x;
+    int64_t valid = static_cast<int64_t>(counts[expert]);
+    valid = valid < 0 ? 0 : (valid > capacity ? capacity : valid);
+    const int64_t base = expert * capacity;
+    const int64_t tok0 = (blockIdx.y + expert) % gridDim.y;
+    row_start = base + tok0;
+    valid_end = base + valid;
+    row_end = ZeroInvalid ? (base + capacity) : valid_end;
+    row_stride = gridDim.y;
+  } else {
+    int64_t valid = rows;
+    if (counts != nullptr) {
+      valid = static_cast<int64_t>(counts[0]);
+      valid = valid < 0 ? 0 : (valid > rows ? rows : valid);
+    }
+    row_start = blockIdx.x;
+    valid_end = valid;
+    row_end = ZeroInvalid ? rows : valid_end;
+    row_stride = gridDim.x;
+  }
+
+  if (row_start >= row_end) return;
+
+  constexpr int kWaves = BlockSize / 64;
+  __shared__ float smem[kWaves > 1 ? kWaves : 1];
+
+  const int n_vec = d >> 3;
+  const int tid = threadIdx.x;
+
+  for (int64_t row = row_start; row < row_end; row += row_stride) {
+    if constexpr (ZeroInvalid) {
+      if (row >= valid_end) {
+        uint2* out_vec = reinterpret_cast<uint2*>(q + row * d);
+#pragma unroll
+        for (int j = 0; j < NVecPerThread; ++j) {
+          const int idx = tid + j * BlockSize;
+          if (idx < n_vec) {
+            out_vec[idx] = make_uint2(0u, 0u);
+          }
+        }
+        if (tid == 0) scales[row] = 0.0f;
+        continue;
+      }
+    }
+
+    float act[NVecPerThread][8];
+    float local_max = 0.0f;
+    const T* row_in = x + row * (int64_t(d) * 2);
+    const uint4* gate_vec = reinterpret_cast<const uint4*>(row_in);
+    const uint4* up_vec = reinterpret_cast<const uint4*>(row_in + d);
+
+#pragma unroll
+    for (int j = 0; j < NVecPerThread; ++j) {
+      const int idx = tid + j * BlockSize;
+      if (idx < n_vec) {
+        const uint4 gate_u4 = gate_vec[idx];
+        const uint4 up_u4 = up_vec[idx];
+        const T* gate_v = reinterpret_cast<const T*>(&gate_u4);
+        const T* up_v = reinterpret_cast<const T*>(&up_u4);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const float v = apply_silu_mul<HasClamp>(to_float(gate_v[i]), to_float(up_v[i]), limit);
+          act[j][i] = v;
+          local_max = fmaxf(local_max, fabsf(v));
+        }
+      }
+    }
+
+    const float row_max = block_reduce_max<BlockSize>(local_max, smem);
+    const float scale = fmaxf(row_max * (1.0f / 127.0f), 1.0e-30f);
+    if (tid == 0) {
+      scales[row] = scale;
+    }
+
+    const float inv_scale = (row_max > 1.27e-28f) ? __fdividef(127.0f, row_max) : 0.0f;
+    uint2* out_vec = reinterpret_cast<uint2*>(q + row * d);
+#pragma unroll
+    for (int j = 0; j < NVecPerThread; ++j) {
+      const int idx = tid + j * BlockSize;
+      if (idx < n_vec) {
+        int8_t qv[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          qv[i] = quant_int8_rn(act[j][i] * inv_scale);
+        }
+        out_vec[idx] = *reinterpret_cast<const uint2*>(qv);
+      }
+    }
+
+    if (row + row_stride < row_end) {
+      __syncthreads();
+    }
+  }
+}
+
 template <class T, bool Masked, bool HasClamp, bool ZeroInvalid, class CountT>
 __global__ __launch_bounds__(256) void silu_mul_token_i8_generic_kernel(
     const T* __restrict__ x,
@@ -260,6 +523,36 @@ int dispatch_silu_mul_i8(
     int d,
     float limit,
     hipStream_t stream) {
+  const auto* x_ptr = static_cast<const T*>(x);
+  const auto* c_ptr = static_cast<const CountT*>(counts);
+
+  if constexpr (Masked && !ZeroInvalid) {
+    if (c_ptr != nullptr && experts >= 1 && experts <= 4096 && capacity > 0 && d >= 1 && d <= 8192) {
+      if (d <= 512) {
+        launch_ep_compact_vec<T, 4, 1, HasClamp, CountT>(x_ptr, q, scales, c_ptr, experts, capacity, d, limit, stream);
+      } else if (d <= 1024) {
+        launch_ep_compact_vec<T, 4, 2, HasClamp, CountT>(x_ptr, q, scales, c_ptr, experts, capacity, d, limit, stream);
+      } else if (d <= 1536) {
+        launch_ep_compact_vec<T, 4, 3, HasClamp, CountT>(x_ptr, q, scales, c_ptr, experts, capacity, d, limit, stream);
+      } else if (d <= 2048) {
+        launch_ep_compact_vec<T, 4, 4, HasClamp, CountT>(x_ptr, q, scales, c_ptr, experts, capacity, d, limit, stream);
+      } else if (d <= 2560) {
+        launch_ep_compact_vec<T, 4, 5, HasClamp, CountT>(x_ptr, q, scales, c_ptr, experts, capacity, d, limit, stream);
+      } else if (d <= 3072) {
+        launch_ep_compact_vec<T, 4, 6, HasClamp, CountT>(x_ptr, q, scales, c_ptr, experts, capacity, d, limit, stream);
+      } else if (d <= 3584) {
+        launch_ep_compact_vec<T, 4, 7, HasClamp, CountT>(x_ptr, q, scales, c_ptr, experts, capacity, d, limit, stream);
+      } else if (d <= 4096) {
+        launch_ep_compact_vec<T, 4, 8, HasClamp, CountT>(x_ptr, q, scales, c_ptr, experts, capacity, d, limit, stream);
+      } else if (d <= 6144) {
+        launch_ep_compact_vec<T, 2, 12, HasClamp, CountT>(x_ptr, q, scales, c_ptr, experts, capacity, d, limit, stream);
+      } else {
+        launch_ep_compact_vec<T, 2, 16, HasClamp, CountT>(x_ptr, q, scales, c_ptr, experts, capacity, d, limit, stream);
+      }
+      return hipGetLastError() == hipSuccess ? 0 : 1;
+    }
+  }
+
   dim3 grid;
   if constexpr (Masked) {
     const int grid_y = std::max(1, std::min(capacity, 16));
@@ -269,10 +562,8 @@ int dispatch_silu_mul_i8(
     grid = dim3(grid_x);
   }
 
-  const auto* x_ptr = static_cast<const T*>(x);
-  const auto* c_ptr = static_cast<const CountT*>(counts);
-
-  if ((d & 7) == 0 && d <= 8192) {
+  const bool vec_aligned = ((reinterpret_cast<uintptr_t>(x_ptr) & 15) == 0) && ((reinterpret_cast<uintptr_t>(q) & 7) == 0);
+  if (vec_aligned && (d & 7) == 0 && d <= 8192) {
     const int n_vec = d >> 3;
     auto run = [&](auto block_tag) {
       constexpr int B = decltype(block_tag)::value;
@@ -301,6 +592,10 @@ int dispatch_silu_mul_i8(
     } else {
       run(std::integral_constant<int, 1024>{});
     }
+  } else if (vec_aligned && (d & 7) == 0 && d <= 16384) {
+    hipLaunchKernelGGL(
+        (silu_mul_token_i8_vec8_multi_kernel<T, 512, 4, Masked, HasClamp, ZeroInvalid, CountT>),
+        grid, dim3(512), 0, stream, x_ptr, q, scales, c_ptr, rows, capacity, d, limit);
   } else {
     hipLaunchKernelGGL(
         (silu_mul_token_i8_generic_kernel<T, Masked, HasClamp, ZeroInvalid, CountT>),
