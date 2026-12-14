@@ -650,6 +650,19 @@ class HummingLayer(torch.nn.Module):
             ):
                 if self.shape_k % 8 or self.shape_k <= 0 or self.shape_n <= 0:
                     raise ValueError("Humming INT4 requires positive N and K, with K divisible by eight")
+                device = next((param.device for param in self.parameters() if param.is_cuda), None)
+                self.humming_config = prepare_layer_config(
+                    shape_n=self.shape_n,
+                    shape_k=self.shape_k,
+                    weight_schema=self.weight_schema.to_humming_schema(self.torch_dtype),
+                    input_schema=self.input_schema.to_humming_schema(self.torch_dtype),
+                    num_experts=self.num_experts,
+                    pad_n_to_multiple=self.pad_n_to_multiple,
+                    pad_k_to_multiple=self.pad_k_to_multiple,
+                    has_bias=self.has_bias,
+                    torch_dtype=self.torch_dtype,
+                    device=device,
+                )
                 self._hip_weight_name = weight_name
                 self._refresh_hip_weight(self, None)
                 return
@@ -792,15 +805,20 @@ class HummingLayer(torch.nn.Module):
             block_size = None
             masked = gemm_type == "grouped_masked" or (gemm_type is None and expert_layout is not None)
             use_gate_lds = False
-            if (gemm_type == "indexed" or masked) and tuning:
+            schedule_id = 0
+            persistent_ctas = 0
+            if tuning:
                 if isinstance(tuning, list):
                     m = valid_shape_m or inputs.numel() // inputs.shape[-1]
                     choices = (cfg for lo, hi, cfg in tuning if lo < max(1, m) and (hi <= 0 or m <= hi))
-                    tuning = next(choices, {}) if masked else next(choices)
-                if masked:
-                    use_gate_lds = tuning.get("use_gate_lds", False)
-                else:
-                    block_size = tuning.get("block_shape", [None])[0]
+                    tuning = next(choices, {}) if (masked or gemm_type != "indexed") else next(choices)
+                if isinstance(tuning, dict):
+                    if masked:
+                        use_gate_lds = tuning.get("use_gate_lds", False)
+                    if gemm_type == "indexed":
+                        block_size = tuning.get("block_shape", [None])[0]
+                    schedule_id = int(tuning.get("hcu_w4a8_schedule", 0) or 0)
+                    persistent_ctas = int(tuning.get("hcu_persistent_ctas", 0) or 0)
             return hip_w4a8_gemm(
                 inputs,
                 self._hip_mmac_weight
@@ -813,12 +831,15 @@ class HummingLayer(torch.nn.Module):
                 sorted_ids=sorted_ids,
                 expert_ids=expert_ids,
                 num_tokens_padded=num_tokens_padded,
-                top_k=1 if expert_layout is not None else top_k,
+                top_k=(top_k or 1) if gemm_type == "indexed" else (1 if (expert_layout is not None or top_k == 0) else top_k),
                 block_size=block_size,
                 outputs=outputs,
                 output_dtype=self.torch_dtype,
                 weight_format="mmac" if self._hip_mmac_weight is not None else "humming",
                 use_gate_lds=use_gate_lds,
+                valid_shape_m=valid_shape_m,
+                schedule_id=schedule_id,
+                persistent_ctas=persistent_ctas,
             )
 
         assert self.humming_config is not None, "call transform() before forward()"

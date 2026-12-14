@@ -187,6 +187,7 @@ __device__ __forceinline__ void w4a8_lookup_tile(
   m_start = __builtin_amdgcn_readfirstlane(found_start);
   m_valid = __builtin_amdgcn_readfirstlane(found_valid);
   bx = __builtin_amdgcn_readfirstlane(found_bx);
+  return;
 }
 
 template <typename Out, int M_TILES>
@@ -343,11 +344,127 @@ void w4a8_tiled_k32(
   }
 }
 
+
+template <typename Out, int M_TILES>
+__global__ __launch_bounds__(256, 4)
+void w4a8_dense_splitk4_k32(
+    const int8_t *__restrict__ a, const U32x4 *__restrict__ b,
+    const float *__restrict__ sa, const float *__restrict__ sb,
+    Out *__restrict__ c, int rows, int n, int k) {
+  constexpr int Splits = 4;
+  constexpr int BM = M_TILES * 16;
+  const int tile_n = int(blockIdx.x);
+  const int m_base = int(blockIdx.y) * BM;
+  const int m_valid = min(BM, rows - m_base);
+  if (m_valid <= 0) return;
+
+  const int wave = threadIdx.x >> 6;
+  const int lane = threadIdx.x & 63;
+  const int row = lane & 15;
+  const int cg = lane >> 4;
+  const int stages = k >> 5;
+  extern __shared__ I32x4 k32_red_lds[];
+
+  const U32x4 *bp = b + int64_t(tile_n) * stages * 64 + lane;
+  const I32x2 *ap[M_TILES];
+#pragma unroll
+  for (int mi = 0; mi < M_TILES; ++mi) {
+    const int rc = min(mi * 16 + row, m_valid - 1);
+    ap[mi] = reinterpret_cast<const I32x2 *>(a + int64_t(m_base + rc) * k) + cg;
+  }
+
+  I32x4 acc[M_TILES][4];
+#pragma unroll
+  for (int mi = 0; mi < M_TILES; ++mi) {
+#pragma unroll
+    for (int t = 0; t < 4; ++t) acc[mi][t] = I32x4{0, 0, 0, 0};
+  }
+
+  for (int s = wave; s < stages; s += Splits) {
+    const U32x4 p = bp[s * 64];
+    I32x2 av[M_TILES];
+#pragma unroll
+    for (int mi = 0; mi < M_TILES; ++mi) {
+      av[mi] = ap[mi][s * 4];
+    }
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+      const I32x2 bv = {static_cast<int>(p[t] & 0xf0f0f0f0u), static_cast<int>((p[t] << 4) & 0xf0f0f0f0u)};
+#pragma unroll
+      for (int mi = 0; mi < M_TILES; ++mi) {
+        acc[mi][t] = mmac_i8(av[mi], bv, acc[mi][t]);
+      }
+    }
+  }
+
+  float bs[4][4];
+  if (wave == 0) {
+    const float *sb_e = sb + tile_n * 64;
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+#pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        bs[t][r] = sb_e[t * 16 + cg + 4 * r];
+      }
+    }
+  }
+
+#pragma unroll
+  for (int mi = 0; mi < M_TILES; ++mi) {
+    if (wave > 0) {
+#pragma unroll
+      for (int t = 0; t < 4; ++t) {
+        k32_red_lds[((wave - 1) * 4 + t) * 64 + lane] = acc[mi][t];
+      }
+    }
+    __syncthreads();
+    if (wave == 0 && (mi * 16 + row) < m_valid) {
+#pragma unroll
+      for (int q = 0; q < Splits - 1; ++q) {
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+          acc[mi][t] += k32_red_lds[(q * 4 + t) * 64 + lane];
+        }
+      }
+      const int64_t out_row = int64_t(m_base) + mi * 16 + row;
+      const float as = sa[out_row] * 0.0625f;
+      Out *dst_row = c + out_row * n + tile_n * 64;
+#pragma unroll
+      for (int t = 0; t < 4; ++t) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+          float value = static_cast<float>(acc[mi][t][r]) * as * bs[t][r];
+          dst_row[t * 16 + cg + 4 * r] = w4a8_cvt_out<Out>(value);
+        }
+      }
+    }
+    if constexpr (M_TILES > 1) {
+      if (mi + 1 < M_TILES) __syncthreads();
+    }
+  }
+}
+
 template <typename Out, typename Count>
 hipError_t launch(const int8_t *a, const U32x4 *b, const float *sa, const float *sb, Out *c,
     Routes routes, Routing mode, int blocks, int n, int k, hipStream_t stream) {
   const int n_blocks = (n + 255) >> 8;
   const auto *layout = static_cast<const Count *>(routes.layout);
+  if (mode == Routing::Dense && routes.input_rows > 0 && routes.input_rows <= 64 && (k % 128 == 0) &&
+      (n_blocks * ((routes.input_rows + 127) >> 7) < 64)) {
+    const int tile_count = n >> 6;
+    if (routes.input_rows <= 16) {
+      hipLaunchKernelGGL((w4a8_dense_splitk4_k32<Out, 1>), dim3(tile_count, 1), dim3(256), 12288,
+          stream, a, b, sa, sb, c, routes.input_rows, n, k);
+    } else if (routes.input_rows <= 32) {
+      hipLaunchKernelGGL((w4a8_dense_splitk4_k32<Out, 2>), dim3(tile_count, 1), dim3(256), 12288,
+          stream, a, b, sa, sb, c, routes.input_rows, n, k);
+    } else {
+      const int m_blocks = (routes.input_rows + 63) >> 6;
+      hipLaunchKernelGGL((w4a8_dense_splitk4_k32<Out, 4>), dim3(tile_count, m_blocks), dim3(256), 12288,
+          stream, a, b, sa, sb, c, routes.input_rows, n, k);
+    }
+    return hipGetLastError();
+  }
   if (mode == Routing::Dense && routes.input_rows >= 32) {
     const int m_tiles = (routes.input_rows + 127) >> 7;
     hipLaunchKernelGGL((w4a8_tiled_k32<Routing::Dense, Out, Count>), dim3(n_blocks * m_tiles), dim3(256), 8192,

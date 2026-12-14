@@ -134,7 +134,7 @@ def build_hip(output_dir: str | Path | None, targets: tuple[str, ...]) -> Path:
         try:
             artifacts = [
                 compile_library(unit, arch)
-                for unit in ("w4a8", "w4a8_n32", "panel_gemm", "mxfp8", "tops")
+                for unit in ("w4a8", "w4a8_n32", "w8a8_n32", "w4a16_n32", "panel_gemm", "mxfp8", "tops")
             ]
             kernels = [
                 DequantKernel(),

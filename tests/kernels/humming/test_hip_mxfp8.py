@@ -357,7 +357,7 @@ def test_modelopt_mxfp8_safetensors_checkpoint(tmp_path):
 
 def test_mxfp8_real_world_verify_and_large_m_schedules():
     torch.manual_seed(20261207)
-    # 1. X3-VERIFY-BS4 style sparse MoE (E=64, cap=16, 40 active experts, total live rows=120 > 64)
+    # 1. Verify-BS4 style sparse MoE (E=64, cap=16, 40 active experts, total live rows=120 > 64)
     E, cap, N, K = 64, 16, 256, 256
     moe_layer = HummingLayer(
         N,

@@ -97,13 +97,15 @@ def pack_mmac_w4a8(weight: torch.Tensor) -> torch.Tensor:
 
 def _pack_layer_w4a8(weight: torch.Tensor) -> torch.Tensor:
     arch = device_arch(weight.device)
-    if weight.ndim == 3:
-        e, n, words = weight.shape
-        if hcu_heuristics_map[arch].supports_w4a8_n32(e, n, words * 8):
+    if weight.ndim in (2, 3):
+        n, words = weight.shape[-2:]
+        experts = weight.size(0) if weight.ndim == 3 else 1
+        if hcu_heuristics_map[arch].supports_w4a8_n32(experts, n, words * 8):
             # Shape tags the physical layout, so persisted legacy MMAC weights
             # retain their meaning and all routes can consume this single buffer.
-            result = weight.new_empty((e, words // 32, n // 512, 4, 16, 64, 4))
-            launch("w4a8_n32", "humming_pack_n32", "ppiii", weight.device, weight, result, e, n, words * 8)
+            prefix = (experts,) if weight.ndim == 3 else ()
+            result = weight.new_empty((*prefix, words // 32, n // 512, 4, 16, 64, 4))
+            launch("w4a8_n32", "humming_pack_n32", "ppiii", weight.device, weight, result, experts, n, words * 8)
             return result
     return pack_mmac_w4a8(weight)
 
@@ -125,6 +127,9 @@ def hip_w4a8_gemm(
     output_dtype: torch.dtype = torch.bfloat16,
     weight_format: str = "humming",
     use_gate_lds: bool = False,
+    valid_shape_m: int = 0,
+    schedule_id: int = 0,
+    persistent_ctas: int = 0,
 ) -> torch.Tensor:
     """Quantized GEMM. Masked counts, contiguous offsets and indexed routes are device data.
 
@@ -134,11 +139,12 @@ def hip_w4a8_gemm(
     Only valid output rows are written. Supply outputs to preserve padding.
     use_gate_lds selects shared activation loads for supported masked Gate + Up shapes.
     """
-    if weight_format == "mmac" and weight.ndim == 7:
-        e, k_panels, n_panels, *tile = weight.shape
+    if weight_format == "mmac" and weight.ndim in (6, 7):
+        k_panels, n_panels, *tile = weight.shape[-6:]
         if tuple(tile) != (4, 16, 64, 4) or k_panels * 256 != inputs.size(-1):
             raise ValueError("invalid HCU N32/K64 packed weights")
-        weight = weight.view(e, n_panels * 512, k_panels * 32)
+        prefix = (weight.shape[0],) if weight.ndim == 7 else ()
+        weight = weight.view(*prefix, n_panels * 512, k_panels * 32)
         weight_format = "mmac_n32"
     if torch.compiler.is_compiling() or isinstance(inputs, FakeTensor):
         if outputs is None:
@@ -163,6 +169,9 @@ def hip_w4a8_gemm(
             block_size,
             weight_format,
             use_gate_lds,
+            valid_shape_m,
+            schedule_id,
+            persistent_ctas,
         )
         return outputs
     if not inputs.is_cuda or torch.version.hip is None:
@@ -266,20 +275,55 @@ def hip_w4a8_gemm(
             if weight.data_ptr() % 16:
                 weight = weight.clone()
             if weight_format == "mmac_n32":
-                if not grouped or not hcu_heuristics_map[arch].supports_w4a8_n32(experts, n, k):
+                policy = hcu_heuristics_map[arch]
+                if not policy.supports_w4a8_n32(experts, n, k):
                     raise ValueError("unsupported shape or architecture for HCU N32/K64")
                 if contiguous:
                     blocks = max(1, min(1024, triton.cdiv(rows, 16 * experts)))
+                resolved_schedule = schedule_id
+                resolved_ctas = persistent_ctas
+                if resolved_schedule == 0 and hasattr(policy, "select_w4a8_n32_schedule"):
+                    from humming.jit.hip import device_cu_count
+
+                    resolved_schedule, auto_ctas = policy.select_w4a8_n32_schedule(
+                        gemm_type=gemm_type,
+                        experts=experts,
+                        n=n,
+                        k=k,
+                        rows=rows,
+                        valid_shape_m=valid_shape_m,
+                        block_size=block_size or 1,
+                        cu_count=device_cu_count(inputs.device),
+                    )
+                    if resolved_ctas <= 0 and auto_ctas > 0:
+                        resolved_ctas = auto_ctas
+                elif resolved_schedule != 0 and resolved_ctas <= 0 and hasattr(policy, "resolve_w4a8_persistent_ctas"):
+                    from humming.jit.hip import device_cu_count
+
+                    resolved_ctas = policy.resolve_w4a8_persistent_ctas(
+                        resolved_schedule,
+                        gemm_type=gemm_type,
+                        experts=experts,
+                        n=n,
+                        rows=rows,
+                        valid_shape_m=valid_shape_m,
+                        cu_count=device_cu_count(inputs.device),
+                    )
+                packed_mode = modes.index(gemm_type) | ((resolved_schedule & 0xFF) << 4)
+                if indexed and resolved_ctas > 0:
+                    packed_mode |= (resolved_ctas & 0xFFFF) << 12
+                elif not indexed and resolved_ctas > 0:
+                    blocks = resolved_ctas
                 launch(
                     "w4a8_n32", "humming_gemm_n32", "p" * 9 + "i" * 11, inputs.device,
                     inputs, weight, input_scale, weight_scale, outputs, expert_layout, *routing,
-                    rows, experts, n, k, modes.index(gemm_type), blocks, top_k, block_size or 1,
+                    rows, experts, n, k, packed_mode, blocks, top_k, block_size or 1,
                     sorted_ids.numel() if indexed else 0, int(output_dtype == torch.float16),
                     int(expert_layout is not None and expert_layout.dtype == torch.int64),
                 )
                 return outputs
             if masked and hcu_heuristics_map[arch].supports_masked_w4a8_split_k(experts, n, k):
-                gate_lds = use_gate_lds and arch == "gfx936" and k == 4096 and inputs.data_ptr() % 16 == 0
+                gate_lds = use_gate_lds and arch in ("gfx936", "gfx938") and k == 4096 and inputs.data_ptr() % 16 == 0
                 launch(
                     "w4a8",
                     "humming_masked_w4a8_gate_lds" if gate_lds else "humming_masked_w4a8_split_k",
@@ -362,6 +406,9 @@ def _w4a8_out(
     block_size: int | None,
     weight_format: str,
     use_gate_lds: bool = False,
+    valid_shape_m: int = 0,
+    schedule_id: int = 0,
+    persistent_ctas: int = 0,
 ) -> None:
     if isinstance(inputs, FakeTensor):
         return
@@ -379,6 +426,9 @@ def _w4a8_out(
         block_size=block_size,
         weight_format=weight_format,
         use_gate_lds=use_gate_lds,
+        valid_shape_m=valid_shape_m,
+        schedule_id=schedule_id,
+        persistent_ctas=persistent_ctas,
         outputs=outputs,
         output_dtype=outputs.dtype,
     )

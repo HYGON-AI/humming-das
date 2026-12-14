@@ -195,7 +195,7 @@ def main():
         "int8",
         "int4",
     ]
-    scale_dtypes = ["float16", "bfloat16", "float8e4m3", "float8e5m2", "float8e8m0"]
+    scale_dtypes = ["float32", "float16", "bfloat16", "float8e4m3", "float8e5m2", "float8e8m0"]
     f16_dtypes = ["float16", "bfloat16"]
     parser.add_argument("--a_dtype", type=str, choices=activation_dtypes, required=True)
     parser.add_argument("--b_dtype", type=str, required=True)

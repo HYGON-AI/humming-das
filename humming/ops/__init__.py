@@ -46,4 +46,12 @@ def __getattr__(name: str):
         from humming.ops.hip_w4a8 import hip_w4a8_gemm
 
         return hip_w4a8_gemm
+    if name == "hip_w8a8_gemm" and torch.version.hip:
+        from humming.ops.hip_w8a8 import hip_w8a8_gemm
+
+        return hip_w8a8_gemm
+    if name == "hip_w4a16_gemm" and torch.version.hip:
+        from humming.ops.hip_w4a16 import hip_w4a16_gemm
+
+        return hip_w4a16_gemm
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

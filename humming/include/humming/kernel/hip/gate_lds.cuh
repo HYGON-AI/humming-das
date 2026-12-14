@@ -41,7 +41,7 @@ __global__ __launch_bounds__(512) void gate_lds(const int8_t *__restrict__ input
           steps * 64 * sizeof(U32x4), 0x00020000u};
       I32x4 acc[4] = {};
       // Preserve the K-stage loop. Flattening the single stage changes DTK instruction
-      // scheduling on gfx936 and increases latency on the X3 Gate + Up shape.
+      // scheduling on gfx936 and increases latency on wide Gate + Up shapes.
 #pragma clang loop unroll(disable)
       for (int block_k = 0; block_k < steps; block_k += steps) {
         uintptr_t input_base = reinterpret_cast<uintptr_t>(inputs + first_row * k);
