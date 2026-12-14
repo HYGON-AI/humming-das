@@ -594,17 +594,11 @@ GFX938_W4A8_CONTIGUOUS_TABLE: dict[tuple[int, int, int], W4A8PolicyBuckets] = {
         (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
     ),
     (32, 4096, 6144): (
-        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 4),
-        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 3),
-        (64, W4A8ScheduleId.SLIDER_BM64_8KB, 2),
-        (128, W4A8ScheduleId.SLIDER_BM128_NW4_GN2, 3),
+        (24, W4A8ScheduleId.SLIDER_BM32_BK128, 4),
         (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
     ),
     (32, 6144, 2048): (
-        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 4),
-        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 3),
-        (64, W4A8ScheduleId.SLIDER_BM64_8KB, 2),
-        (128, W4A8ScheduleId.SLIDER_BM128_NW4_GN2, 3),
+        (24, W4A8ScheduleId.SLIDER_BM32_BK128, 4),
         (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
     ),
 }

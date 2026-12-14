@@ -245,6 +245,32 @@ def test_analytical_persistent_ctas_no_double_multiply_and_calibrated_shapes():
         assert sid == int(expected_sid)
         assert ctas == expected_ctas
 
+    # Calibrated gfx938 grouped_contiguous buckets for 32x4096x6144 and 32x6144x2048
+    gfx938_contiguous_cases = (
+        (4096, 6144, 512, W4A8ScheduleId.SLIDER_BM32_BK128, 256),
+        (4096, 6144, 768, W4A8ScheduleId.SLIDER_BM32_BK128, 256),
+        (4096, 6144, 1024, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+        (4096, 6144, 2048, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+        (4096, 6144, 4096, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+        (6144, 2048, 512, W4A8ScheduleId.SLIDER_BM32_BK128, 256),
+        (6144, 2048, 768, W4A8ScheduleId.SLIDER_BM32_BK128, 256),
+        (6144, 2048, 1024, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+        (6144, 2048, 2048, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+        (6144, 2048, 65536, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    )
+    for n, k, valid_m, expected_sid, expected_ctas in gfx938_contiguous_cases:
+        sid, ctas = Gfx938Heuristics.select_w4a8_n32_schedule(
+            gemm_type="grouped_contiguous",
+            experts=32,
+            n=n,
+            k=k,
+            rows=valid_m,
+            valid_shape_m=valid_m,
+            cu_count=64,
+        )
+        assert sid == int(expected_sid)
+        assert ctas == expected_ctas
+
 
 def test_w8a8_dual_arch_heuristics_and_fp8_gating():
     from humming.tune.hcu import W8A8ScheduleId
