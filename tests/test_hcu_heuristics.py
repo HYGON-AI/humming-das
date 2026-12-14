@@ -67,8 +67,8 @@ def test_gfx936_calibrated_schedule_selection():
     sid_mid, ctas_mid = Gfx936Heuristics.select_w4a8_n32_schedule(
         gemm_type="grouped_contiguous", experts=64, n=4096, k=4096, rows=200640, valid_shape_m=96 * 64, cu_count=80
     )
-    assert sid_mid == int(W4A8ScheduleId.SLIDER_BM128_NW4_GN2)
-    assert ctas_mid == 240
+    assert sid_mid == int(W4A8ScheduleId.SLIDER_BM64_8KB)
+    assert ctas_mid == 320
 
     sid_large, ctas_large = Gfx936Heuristics.select_w4a8_n32_schedule(
         gemm_type="grouped_contiguous", experts=64, n=4096, k=4096, rows=200640, valid_shape_m=384 * 64, cu_count=80
@@ -187,7 +187,7 @@ def test_analytical_persistent_ctas_no_double_multiply_and_calibrated_shapes():
     sid_936, ctas_936 = Gfx936Heuristics.select_w4a8_n32_schedule(
         gemm_type="grouped_masked", experts=40, n=5120, k=4096, rows=40 * 256, valid_shape_m=120, cu_count=80
     )
-    assert sid_936 == int(W4A8ScheduleId.SLIDER_BM16_BK128)
+    assert sid_936 == int(W4A8ScheduleId.MASKED_SPLITK4_N32)
     assert ctas_936 == 160
 
     sid_938, ctas_938 = Gfx938Heuristics.select_w4a8_n32_schedule(
@@ -201,7 +201,7 @@ def test_analytical_persistent_ctas_no_double_multiply_and_calibrated_shapes():
         gemm_type="grouped_masked", experts=48, n=4608, k=5120, rows=48 * 256, valid_shape_m=108, cu_count=80
     )
     assert sid == int(W4A8ScheduleId.MASKED_SPLITK4_N32)
-    assert ctas == 0
+    assert ctas == 160
 
     sid, ctas = Gfx938Heuristics.select_w4a8_n32_schedule(
         gemm_type="grouped_masked", experts=16, n=4608, k=5120, rows=16 * 256, valid_shape_m=12, cu_count=64
@@ -218,6 +218,32 @@ def test_analytical_persistent_ctas_no_double_multiply_and_calibrated_shapes():
         gemm_type="grouped_contiguous", experts=32, n=4096, k=6144, rows=65536, valid_shape_m=65536, cu_count=64
     )
     assert sid == int(W4A8ScheduleId.STATIC_BM128_NW4_GN0)
+
+    # Calibrated gfx938 grouped_masked buckets for 32x4096x6144 and 32x6144x2048
+    gfx938_masked_cases = (
+        (4096, 6144, 28, W4A8ScheduleId.MASKED_SPLITK4_N32, 384),
+        (4096, 6144, 91, W4A8ScheduleId.MASKED_SPLITK4_N32, 384),
+        (4096, 6144, 180, W4A8ScheduleId.MASKED_SPLITK4_N32, 256),
+        (4096, 6144, 32 * 24, W4A8ScheduleId.SLIDER_BM32_BK128, 256),
+        (4096, 6144, 32 * 64, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+        (6144, 2048, 28, W4A8ScheduleId.MASKED_SPLITK4_N32, 256),
+        (6144, 2048, 91, W4A8ScheduleId.SLIDER_BM16_BN128_BK128, 384),
+        (6144, 2048, 180, W4A8ScheduleId.MASKED_SPLITK4_N32, 256),
+        (6144, 2048, 32 * 24, W4A8ScheduleId.SLIDER_BM32_BK128, 256),
+        (6144, 2048, 32 * 64, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    )
+    for n, k, valid_m, expected_sid, expected_ctas in gfx938_masked_cases:
+        sid, ctas = Gfx938Heuristics.select_w4a8_n32_schedule(
+            gemm_type="grouped_masked",
+            experts=32,
+            n=n,
+            k=k,
+            rows=32 * 256,
+            valid_shape_m=valid_m,
+            cu_count=64,
+        )
+        assert sid == int(expected_sid)
+        assert ctas == expected_ctas
 
 
 def test_w8a8_dual_arch_heuristics_and_fp8_gating():
