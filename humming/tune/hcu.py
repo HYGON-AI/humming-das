@@ -45,7 +45,15 @@ class W4A8ScheduleId(IntEnum):
     SLIDER_BM256_2X4_GN4 = 21
     STATIC_BM256_2X4_GN0 = 22
     STATIC_BM128_NW8_GN0 = 23
+    W8_PROJECT = 24
+    W8_PROJECT_SPLITK = 25
+    W8_PROJECT_NARROW = 26
+    W8_PROJECT_ROWS = 27
+    W8_PROJECT_WIDE = 28
+    W8_PROJECT_PERSISTENT = 29
     INDEXED_SLIDER_NW4 = 30
+    W8_PROJECT_VOCAB = 31
+    W8_PROJECT_SHORT_K = 32
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -291,6 +299,31 @@ W4A8_SCHEDULE_SPECS: dict[W4A8ScheduleId, W4A8ScheduleSpec] = {
         n_waves=8,
         group_n=0,
         smem_bytes=16384,
+    ),
+    W4A8ScheduleId.W8_PROJECT: W4A8ScheduleSpec(
+        W4A8ScheduleId.W8_PROJECT, "w8_project", 128, 256, 64, group_n=8, use_stream_weights=True,
+    ),
+    W4A8ScheduleId.W8_PROJECT_SPLITK: W4A8ScheduleSpec(
+        W4A8ScheduleId.W8_PROJECT_SPLITK, "w8_project_splitk", 48, 32, 64, smem_bytes=18432, is_split_k=True,
+    ),
+    W4A8ScheduleId.W8_PROJECT_NARROW: W4A8ScheduleSpec(
+        W4A8ScheduleId.W8_PROJECT_NARROW, "w8_project_narrow", 128, 128, 64, use_stream_weights=True,
+    ),
+    W4A8ScheduleId.W8_PROJECT_ROWS: W4A8ScheduleSpec(
+        W4A8ScheduleId.W8_PROJECT_ROWS, "w8_project_rows", 16, 128, 64, smem_bytes=2048, use_stream_weights=True,
+    ),
+    W4A8ScheduleId.W8_PROJECT_WIDE: W4A8ScheduleSpec(
+        W4A8ScheduleId.W8_PROJECT_WIDE, "w8_project_wide", 128, 512, 64, n_waves=8,
+    ),
+    W4A8ScheduleId.W8_PROJECT_PERSISTENT: W4A8ScheduleSpec(
+        W4A8ScheduleId.W8_PROJECT_PERSISTENT, "w8_project_persistent", 128, 512, 64,
+        n_waves=8, group_n=2, ctas_per_cu=2, is_persistent=True,
+    ),
+    W4A8ScheduleId.W8_PROJECT_VOCAB: W4A8ScheduleSpec(
+        W4A8ScheduleId.W8_PROJECT_VOCAB, "w8_project_vocab", 128, 256, 64, group_n=4, use_stream_weights=True,
+    ),
+    W4A8ScheduleId.W8_PROJECT_SHORT_K: W4A8ScheduleSpec(
+        W4A8ScheduleId.W8_PROJECT_SHORT_K, "w8_project_short_k", 16, 32, 64, n_waves=1, smem_bytes=0,
     ),
     W4A8ScheduleId.INDEXED_SLIDER_NW4: W4A8ScheduleSpec(
         schedule_id=W4A8ScheduleId.INDEXED_SLIDER_NW4,
@@ -737,6 +770,36 @@ W8A8ScheduleId = W4A8ScheduleId
 W8A8ScheduleSpec = W4A8ScheduleSpec
 W8A8_SCHEDULE_SPECS = W4A8_SCHEDULE_SPECS
 W8A8PolicyBuckets = W4A8PolicyBuckets
+
+# Per-rank (N, K) of gfx936 INT8 projections. M is the runtime token count.
+_GFX936_W8_PROJECTIONS = frozenset({
+    (1280, 4096), (512, 4096), (1792, 4096), (32768, 1280), (4096, 8192),
+    (20480, 6144), (16384, 4096), (131072, 4096), (28672, 4096), (4096, 14336),
+    (4096, 4096), (4096, 2048),
+})
+
+# DeepSeek V4.1 Flash. Only these dense shapes need the non-BN256 layout exception.
+_GFX936_W8_PARTIAL_N = frozenset({(16160, 5120), (16160, 256), (128, 512)})
+_GFX936_W8_FLASH = _GFX936_W8_PARTIAL_N | {
+    (1280, 5120), (512, 5120), (1792, 5120), (5120, 8192), (4608, 5120),
+    (2304, 5120), (5120, 2304), (25600, 6144), (4096, 1280),
+}
+_GFX936_W8_DENSE = _GFX936_W8_PROJECTIONS | _GFX936_W8_FLASH
+
+
+def _n32_schedule_spec(schedule_id: W4A8ScheduleId, m: int, n: int, k: int) -> W4A8ScheduleSpec:
+    """Describe the actual launch tile for adaptive INT8 projection schedules."""
+    spec = W4A8_SCHEDULE_SPECS[schedule_id]
+    if schedule_id == W8A8ScheduleId.W8_PROJECT_SPLITK:
+        tiles = min(3, max(1, (m + 15) // 16))
+        waves = 8 if tiles == 1 and n <= 2048 else 4
+        return dataclasses.replace(spec, block_m=16 * tiles, n_waves=waves, smem_bytes=2048 * tiles * (waves - 1))
+    if schedule_id == W8A8ScheduleId.W8_PROJECT_VOCAB and k == 256:
+        return dataclasses.replace(spec, group_n=(n + 255) // 256, use_stream_weights=False)
+    if schedule_id == W8A8ScheduleId.W8_PROJECT_ROWS and n >= 16160:
+        return dataclasses.replace(spec, block_m=64, smem_bytes=8192)
+    return spec
+
 
 # 80-CU W8A8 (pure INT8) calibrated strategy tables for gfx936.
 GFX936_W8A8_CONTIGUOUS_TABLE: dict[tuple[int, int, int], W8A8PolicyBuckets] = {
@@ -1554,6 +1617,8 @@ class HCUHeuristics(DeviceHeuristics):
     def supports_w8a8_n32(cls, experts: int, n: int, k: int, *, is_fp8: bool = False) -> bool:
         if is_fp8 and dtypes.float8e4m3 not in cls.b8_allowed_dtypes:
             return False
+        if cls.hip_arch == "gfx936" and not is_fp8 and experts == 1 and (n, k) in _GFX936_W8_PARTIAL_N:
+            return True
         return experts >= 1 and n >= 256 and n % 256 == 0 and k >= 64 and k % 64 == 0
 
     @classmethod
@@ -2022,12 +2087,40 @@ class HCUHeuristics(DeviceHeuristics):
         block_size: int = 1,
         cu_count: int = 80,
         is_fp8: bool = False,
+        bf16_output: bool = True,
     ) -> tuple[int, int]:
         """Select ``(schedule_id, persistent_ctas)`` for HCU N32 W8A8 kernels."""
         if not cls.supports_w8a8_n32(experts, n, k, is_fp8=is_fp8):
             return int(W8A8ScheduleId.AUTO), 0
 
         cu_count = max(1, cu_count or cls.default_cu_count)
+        dense = gemm_type == "dense"
+        projection = gemm_type == "grouped_strided" or (dense and (n, k) in _GFX936_W8_DENSE)
+        if projection and cls.hip_arch == "gfx936" and bf16_output and not is_fp8:
+            m = rows if dense else rows // experts
+            if dense and (n, k) in _GFX936_W8_PARTIAL_N:
+                if k == 5120 or (k == 256 and m > 96):
+                    return int(W8A8ScheduleId.W8_PROJECT_VOCAB), 0
+                if k == 256 and 32 < m <= 96:
+                    return int(W8A8ScheduleId.W8_PROJECT_ROWS), 0
+                return int(W8A8ScheduleId.W8_PROJECT_SHORT_K), 0
+            # Narrow Flash Q/KV projections need multiple CTA rows even at M=96.
+            split_limit = 96 if dense and k == 5120 and n <= 1792 else 48
+            if m <= split_limit and n < 16384:
+                return int(W8A8ScheduleId.W8_PROJECT_SPLITK), 0
+            if m <= 96:
+                if dense and m > 64 and n >= 16384:
+                    return int(W8A8ScheduleId.W8_PROJECT_WIDE), 0
+                return int(W8A8ScheduleId.W8_PROJECT_ROWS), 0
+            if dense and (n, k) == (4608, 5120):
+                return int(W8A8ScheduleId.W8_PROJECT_WIDE), 0
+            if dense and n in (20480, 25600) and k == 6144:
+                sched = W8A8ScheduleId.W8_PROJECT_PERSISTENT
+                return int(sched), _clamp_persistent_ctas(sched, 2, cu_count, 1, n, m)
+            if dense and n <= 512:
+                return int(W8A8ScheduleId.W8_PROJECT_NARROW), 0
+            return int(W8A8ScheduleId.W8_PROJECT), 0
+
         if gemm_type == "indexed":
             sched_id, ctas = cls._lookup_w8a8_indexed_policy(experts, n, k, rows, block_size, cu_count)
             return int(sched_id), ctas
@@ -2285,6 +2378,8 @@ class HCUHeuristics(DeviceHeuristics):
             return []
         if gemm_type == GemmType.DENSE:
             raw_bounds = [16, 32, 64, 128, 512, 2048]
+            if is_w8 and cls.hip_arch == "gfx936" and (n, k) in _GFX936_W8_DENSE:
+                raw_bounds.extend((48, 96))
         else:
             raw_bounds = [m * experts for m in (4, 8, 16, 24, 32, 64, 96, 128, 192, 256, 448)]
         if limit > 0:
@@ -2369,6 +2464,7 @@ class HCUHeuristics(DeviceHeuristics):
                     block_size=block_size,
                     cu_count=cus,
                     is_fp8=w8_fp8,
+                    bf16_output=layer_config.c_dtype == dtypes.bfloat16,
                 )
             elif is_w4a16_n32:
                 sched_id, persistent_ctas = cls.select_w4a16_n32_schedule(
@@ -2393,7 +2489,7 @@ class HCUHeuristics(DeviceHeuristics):
                     block_size=block_size,
                     cu_count=cus,
                 )
-            spec = W4A8_SCHEDULE_SPECS.get(W4A8ScheduleId(sched_id), W4A8_SCHEDULE_SPECS[W4A8ScheduleId.AUTO])
+            spec = _n32_schedule_spec(W4A8ScheduleId(sched_id), effective_m, n, k)
             is_indexed_unknown = resolved_gemm == GemmType.INDEXED or (gemm_type is None and experts > 1)
             block_m = 16 if is_indexed_unknown else spec.block_m
             block_n = 64 if is_indexed_unknown else spec.block_n
@@ -2490,7 +2586,10 @@ class HCUHeuristics(DeviceHeuristics):
             use_m_major_input_scale=use_m_major_input_scale,
         )
         sched_id = W4A8ScheduleId(cfg.get("hcu_w4a8_schedule", 0))
-        spec = W4A8_SCHEDULE_SPECS.get(sched_id, W4A8_SCHEDULE_SPECS[W4A8ScheduleId.AUTO])
+        spec = _n32_schedule_spec(
+            sched_id, shape_m, layer_config.shape_n - layer_config.pad_shape_n,
+            layer_config.shape_k - layer_config.pad_shape_k,
+        )
         candidate_id = (
             f"{cls.hip_arch}_{resolved_gemm.value}_{spec.name}"
             if sched_id != W4A8ScheduleId.AUTO
@@ -2527,6 +2626,9 @@ class HCUHeuristics(DeviceHeuristics):
             waves=max(1, (num_tiles + cus * cta_limit - 1) // (cus * cta_limit)),
         )
         family = "hcu_w4a8_n32" if sched_id != W4A8ScheduleId.AUTO else "hcu_mmac"
+        is_w8_projection = W8A8ScheduleId.W8_PROJECT <= sched_id <= W8A8ScheduleId.W8_PROJECT_PERSISTENT
+        if is_w8_projection or sched_id in (W8A8ScheduleId.W8_PROJECT_VOCAB, W8A8ScheduleId.W8_PROJECT_SHORT_K):
+            family = "hcu_w8a8_n32"
         reason = (
             f"arch={problem.device.name} cus={cus} gemm={resolved_gemm.value} "
             f"m={shape_m} sched={spec.name}(id={int(sched_id)}, ctas={cfg.get('hcu_persistent_ctas', 0)})"

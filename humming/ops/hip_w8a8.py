@@ -10,12 +10,12 @@ from torch._subclasses.fake_tensor import FakeTensor
 
 from humming.jit.hip import device_arch, device_cu_count, launch
 from humming.ops.utils import register_op
-from humming.tune.hcu import hcu_heuristics_map
+from humming.tune.hcu import W8A8ScheduleId, hcu_heuristics_map
 
 _FP8_E4M3 = torch.float8_e4m3fn
 _FP8_E5M2 = torch.float8_e5m2
 _FP8_DTYPES = (_FP8_E4M3, _FP8_E5M2)
-_MODES = ("dense", "grouped_masked", "grouped_contiguous", "indexed")
+_MODES = ("dense", "grouped_masked", "grouped_contiguous", "indexed", "grouped_strided")
 
 
 def _normalize_b_dtype(
@@ -237,7 +237,11 @@ def hip_w8a8_gemm(
     schedule_id: int = 0,
     persistent_ctas: int = 0,
 ) -> torch.Tensor:
-    """W8A8 GEMM/MoE (INT8 on gfx936/gfx938, FP8 on gfx938) across dense, masked, contiguous, indexed."""
+    """W8A8 GEMM/MoE (INT8 on gfx936/gfx938, FP8 on gfx938).
+
+    grouped_strided directly projects [M,G,K] onto [M,G,N] with packed
+    [G,N,K] weights and scales [M,G] and [G,N], without a transpose.
+    """
     is_packed_nd = weight_format in ("mmac", "mmac_n32") and weight.ndim in (5, 6) and weight.dtype == torch.int32
     if is_packed_nd:
         k_tiles, n_tiles, *tile = weight.shape[-5:]
@@ -295,13 +299,14 @@ def hip_w8a8_gemm(
     masked = gemm_type == "grouped_masked"
     contiguous = gemm_type == "grouped_contiguous"
     indexed = gemm_type == "indexed"
+    strided = gemm_type == "grouped_strided"
     grouped = gemm_type != "dense"
 
     if top_k < 1 or (not indexed and top_k != 1):
         raise ValueError("top_k applies only to indexed routing")
     if inputs.dtype not in (torch.int8, *_FP8_DTYPES) or inputs.ndim not in (2, 3):
         raise ValueError("expected int8 or fp8 inputs [M,K] or [E,capacity,K]")
-    if weight_flat.ndim != (3 if grouped else 2) or (inputs.ndim == 3 and not masked):
+    if weight_flat.ndim != (3 if grouped else 2) or (inputs.ndim == 3 and not (masked or strided)):
         raise ValueError("expected [N,K] dense or [E,N,K] grouped weights")
 
     b_dtype = _normalize_b_dtype(inputs.dtype, weight_flat, weight_dtype)
@@ -322,6 +327,20 @@ def hip_w8a8_gemm(
     if fmt == 0 and k > (2**31 - 1) // 16384:
         raise ValueError("K exceeds the safe INT32 accumulation range for W8A8")
 
+    if strided:
+        if inputs.ndim != 3 or inputs.size(1) != experts:
+            raise ValueError("grouped_strided expects inputs [M,G,K] and weights [G,N,K]")
+        if arch != "gfx936" or fmt != 0 or output_dtype != torch.bfloat16:
+            raise ValueError("grouped_strided requires gfx936 INT8 with BF16 output")
+        # The A buffer descriptor spans up to 128 interleaved rows in 32 bits.
+        if (experts > 65535 or n % 256 or k % 256 or 128 * experts * k >= 2**32
+                or experts * n >= 2**31 or n * k >= 2**31):
+            raise ValueError("unsupported grouped_strided projection dimensions")
+        if schedule_id not in (
+            W8A8ScheduleId.AUTO, W8A8ScheduleId.W8_PROJECT,
+            W8A8ScheduleId.W8_PROJECT_SPLITK, W8A8ScheduleId.W8_PROJECT_ROWS,
+        ):
+            raise ValueError("unsupported grouped_strided schedule")
     rows = inputs.numel() // k
     if masked and (rows % experts or (inputs.ndim == 3 and inputs.shape[0] != experts)):
         raise ValueError("masked inputs must have equal physical capacity per expert")
@@ -354,6 +373,8 @@ def hip_w8a8_gemm(
     row_shapes = {(rows,), (rows, 1)}
     if masked:
         row_shapes.update({(experts, capacity), (experts, capacity, 1)})
+    if strided:
+        row_shapes.update({(inputs.size(0), experts), (inputs.size(0), experts, 1)})
     channel_shape = weight_flat.shape[:-1]
     if input_scale.shape not in row_shapes or weight_scale.shape not in (channel_shape, (*channel_shape, 1)):
         raise ValueError("expected one scale per physical input row and per expert output channel")
@@ -435,6 +456,7 @@ def hip_w8a8_gemm(
             block_size=block_size or 1,
             cu_count=cu_cnt,
             is_fp8=is_fp8,
+            bf16_output=output_dtype == torch.bfloat16,
         )
         if resolved_ctas <= 0 and auto_ctas > 0:
             resolved_ctas = auto_ctas
