@@ -243,6 +243,47 @@ def test_hip_w8a8_humming_layer_end_to_end():
     assert _cosine(out, ref) > 0.9998
 
 
+@pytest.mark.parametrize("m,k", [(9, 256), (73, 256), (99, 256), (131, 5120)])
+def test_gfx936_w8a8_odd_panel(m, k):
+    if _arch() != "gfx936":
+        pytest.skip("gfx936 projection schedule")
+    # TP8 vocab has 505 N32 panels. Distinguish the last two panels even
+    # when a clamped two-panel read would otherwise yield plausible logits.
+    n = 505 * 32
+    gen = torch.Generator(device="cuda").manual_seed(41)
+    a = torch.randint(-128, 128, (m, k), device="cuda", dtype=torch.int8, generator=gen)
+    w = torch.randint(-128, 128, (n, k), device="cuda", dtype=torch.int8, generator=gen)
+    w[-64:-32].zero_()
+    sa = torch.rand((m, 1), device="cuda", generator=gen) * 0.01
+    sb = torch.rand(n, device="cuda", generator=gen) * 0.01
+    acc = torch._int_mm(F.pad(a, (0, 0, 0, -m % 32)), w.t())[:m]
+    ref = (acc.float() * (sa * sb)).bfloat16()
+    guard = -1000
+    buf = torch.full((m * n + 2,), guard, device="cuda", dtype=torch.bfloat16)
+    out = buf[1:-1].view(m, n)
+    for weight in (w, pack_w8a8_n32(w)):
+        out.fill_(float("nan"))
+        hip_w8a8_gemm(a, weight, sa, sb, outputs=out)
+        assert torch.equal(out.view(torch.int16), ref.view(torch.int16))
+        assert buf[0].item() == buf[-1].item() == guard
+
+    if m == 73:
+        # An explicit legacy schedule must also preserve the odd N32 panel.
+        half_scales = torch.full_like(sa, 1 / 128)
+        channels = torch.full_like(sb, 1 / 128)
+        for dtype in (torch.float16, torch.bfloat16):
+            legacy = hip_w8a8_gemm(a, pack_w8a8_n32(w), half_scales, channels, output_dtype=dtype, schedule_id=10)
+            assert torch.equal(legacy, (acc.float() / 16384).to(dtype))
+
+    layer = HummingLayer(
+        n, k, {"dtype": "int8", "scale_dtype": "float32"}, {"dtype": "int8"}, torch_dtype=torch.bfloat16,
+    ).cuda()
+    layer.load_from_tensors({"weight": _pack_canonical_u8(w), "weight_scale": sb.unsqueeze(-1)})
+    layer.transform()
+    result = layer(a, input_scale=sa)
+    assert torch.equal(result.view(torch.int16), ref.view(torch.int16))
+
+
 def test_hip_w8a8_fp8_arch_behavior():
     arch = _arch()
     if arch == "gfx936":
