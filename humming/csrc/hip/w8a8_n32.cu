@@ -655,6 +655,108 @@ __device__ __forceinline__ void w8_mma_half(
   }
 }
 
+template <int MI_PAIR, int BUF, int BUF_BYTES>
+__device__ __forceinline__ void w8_read_a_lds_pair(
+    W8Reg16 (&dst)[2], uint32_t lds_base, int row, int cg) {
+  const uint32_t off = lds_base + uint32_t(BUF * BUF_BYTES + row * 64 + ((cg ^ ((row >> 1) & 3)) * 16));
+  if constexpr (MI_PAIR == 0) {
+    asm volatile("ds_read_b128 %0, %2 offset:0\n\t"
+                 "ds_read_b128 %1, %2 offset:1024\n"
+                 : "=&v"(dst[0].u4), "=&v"(dst[1].u4) : "v"(off) : "memory");
+  } else if constexpr (MI_PAIR == 1) {
+    asm volatile("ds_read_b128 %0, %2 offset:2048\n\t"
+                 "ds_read_b128 %1, %2 offset:3072\n"
+                 : "=&v"(dst[0].u4), "=&v"(dst[1].u4) : "v"(off) : "memory");
+  } else if constexpr (MI_PAIR == 2) {
+    asm volatile("ds_read_b128 %0, %2 offset:4096\n\t"
+                 "ds_read_b128 %1, %2 offset:5120\n"
+                 : "=&v"(dst[0].u4), "=&v"(dst[1].u4) : "v"(off) : "memory");
+  } else {
+    static_assert(MI_PAIR == 3);
+    asm volatile("ds_read_b128 %0, %2 offset:6144\n\t"
+                 "ds_read_b128 %1, %2 offset:7168\n"
+                 : "=&v"(dst[0].u4), "=&v"(dst[1].u4) : "v"(off) : "memory");
+  }
+  __builtin_amdgcn_sched_barrier(0);
+}
+
+template <int MI_PAIR, int SUB_HALF>
+__device__ __forceinline__ void w8_read_a_lds_pair_off(
+    W8Reg16 (&dst)[2], uint32_t cur_a_off) {
+  static_assert(SUB_HALF == 0 || SUB_HALF == 1);
+  if constexpr (SUB_HALF == 0) {
+    if constexpr (MI_PAIR == 0) {
+      asm volatile("ds_read_b128 %0, %2 offset:0\n\t"
+                   "ds_read_b128 %1, %2 offset:1024\n"
+                   : "=&v"(dst[0].u4), "=&v"(dst[1].u4) : "v"(cur_a_off) : "memory");
+    } else if constexpr (MI_PAIR == 1) {
+      asm volatile("ds_read_b128 %0, %2 offset:2048\n\t"
+                   "ds_read_b128 %1, %2 offset:3072\n"
+                   : "=&v"(dst[0].u4), "=&v"(dst[1].u4) : "v"(cur_a_off) : "memory");
+    } else if constexpr (MI_PAIR == 2) {
+      asm volatile("ds_read_b128 %0, %2 offset:4096\n\t"
+                   "ds_read_b128 %1, %2 offset:5120\n"
+                   : "=&v"(dst[0].u4), "=&v"(dst[1].u4) : "v"(cur_a_off) : "memory");
+    } else {
+      static_assert(MI_PAIR == 3);
+      asm volatile("ds_read_b128 %0, %2 offset:6144\n\t"
+                   "ds_read_b128 %1, %2 offset:7168\n"
+                   : "=&v"(dst[0].u4), "=&v"(dst[1].u4) : "v"(cur_a_off) : "memory");
+    }
+  } else {
+    if constexpr (MI_PAIR == 0) {
+      asm volatile("ds_read_b128 %0, %2 offset:8192\n\t"
+                   "ds_read_b128 %1, %2 offset:9216\n"
+                   : "=&v"(dst[0].u4), "=&v"(dst[1].u4) : "v"(cur_a_off) : "memory");
+    } else if constexpr (MI_PAIR == 1) {
+      asm volatile("ds_read_b128 %0, %2 offset:10240\n\t"
+                   "ds_read_b128 %1, %2 offset:11264\n"
+                   : "=&v"(dst[0].u4), "=&v"(dst[1].u4) : "v"(cur_a_off) : "memory");
+    } else if constexpr (MI_PAIR == 2) {
+      asm volatile("ds_read_b128 %0, %2 offset:12288\n\t"
+                   "ds_read_b128 %1, %2 offset:13312\n"
+                   : "=&v"(dst[0].u4), "=&v"(dst[1].u4) : "v"(cur_a_off) : "memory");
+    } else {
+      static_assert(MI_PAIR == 3);
+      asm volatile("ds_read_b128 %0, %2 offset:14336\n\t"
+                   "ds_read_b128 %1, %2 offset:15360\n"
+                   : "=&v"(dst[0].u4), "=&v"(dst[1].u4) : "v"(cur_a_off) : "memory");
+    }
+  }
+  __builtin_amdgcn_sched_barrier(0);
+}
+
+template <int FMT, int MI_BASE, bool FIRST>
+__device__ __forceinline__ void w8_mma_pair(
+    const W8Reg16 (&a_pair)[2], const W8Reg16* r,
+    typename W8Fmt<FMT>::Acc (&acc)[8][4]) {
+  using Trait = W8Fmt<FMT>;
+#pragma unroll
+  for (int ng = 0; ng < 2; ++ng) {
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+#pragma unroll
+      for (int mi = MI_BASE; mi < MI_BASE + 2; ++mi) {
+        if constexpr (FIRST) {
+          acc[mi][ng * 2 + p] = Trait::mma(a_pair[mi - MI_BASE].half[0], r[ng * 2].half[p], Trait::zero());
+        } else {
+          acc[mi][ng * 2 + p] = Trait::mma(a_pair[mi - MI_BASE].half[0], r[ng * 2].half[p], acc[mi][ng * 2 + p]);
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int ng = 0; ng < 2; ++ng) {
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+#pragma unroll
+      for (int mi = MI_BASE; mi < MI_BASE + 2; ++mi) {
+        acc[mi][ng * 2 + p] = Trait::mma(a_pair[mi - MI_BASE].half[1], r[ng * 2 + 1].half[p], acc[mi][ng * 2 + p]);
+      }
+    }
+  }
+}
+
 template <int FMT, int N_WAVES, int M_TILES, int N_PER_WAVE, int CUR, bool FIRST>
 __device__ __forceinline__ void w8_k_step(
     int s, int stages, uint32_t next_b_soff,
@@ -729,6 +831,276 @@ __device__ __forceinline__ void w8_k_step(
   }
 }
 
+template <int FMT, int N_WAVES, int CUR, bool FIRST>
+__device__ __forceinline__ void w8_k_step_m8_fast(
+    int s, int stages, uint32_t next_b_soff, uint32_t lds_base, int wave, int row, int cg,
+    uint32_t av0, uint32_t av1, N32Word ar, uint32_t b_lane, N32Word br,
+    W8Reg16 (&a_buf)[2][2], W8Reg16 (&packed)[2][4],
+    typename W8Fmt<FMT>::Acc (&acc)[8][4]) {
+  constexpr int NXT = CUR ^ 1;
+  constexpr int A_LDS_LOADS = N_WAVES == 8 ? 1 : 2;
+  static_assert(N_WAVES == 4 || N_WAVES == 8);
+
+  w8_read_a_lds_pair<0, CUR, 8192>(a_buf[0], lds_base, row, cg);
+  w8_read_a_lds_pair<1, CUR, 8192>(a_buf[1], lds_base, row, cg);
+  W8Reg16* r = packed[CUR];
+  if (s + 1 < stages) {
+    const uint32_t soff_a = uint32_t((s + 1) * 64);
+    const uint32_t buf_base = lds_base + uint32_t(NXT * 8192);
+    const uint32_t m0_0 = buf_base + uint32_t(wave * 1024);
+    asm volatile("s_mov_b32 m0, %1\n\tbuffer_load_dwordx4 %0, %2, %3 offen lds\n"
+                 : : "v"(av0), "s"(m0_0), "s"(ar), "s"(soff_a) : "memory");
+    if constexpr (N_WAVES == 4) {
+      const uint32_t m0_1 = buf_base + uint32_t((wave + 4) * 1024);
+      asm volatile("s_mov_b32 m0, %1\n\tbuffer_load_dwordx4 %0, %2, %3 offen lds\n"
+                   : : "v"(av1), "s"(m0_1), "s"(ar), "s"(soff_a) : "memory");
+    }
+    __builtin_amdgcn_sched_barrier(0);
+    w8_load_b<2>(packed[NXT], b_lane, br, next_b_soff);
+    if constexpr (A_LDS_LOADS + 4 == 6) {
+      asm volatile("s_waitcnt vmcnt(6)\n" ::: "memory");
+    } else {
+      asm volatile("s_waitcnt vmcnt(5)\n" ::: "memory");
+    }
+  } else {
+    asm volatile("s_waitcnt vmcnt(0)\n" ::: "memory");
+  }
+  asm volatile("" : "+v"(r[0].u4), "+v"(r[1].u4), "+v"(r[2].u4), "+v"(r[3].u4) :: "memory");
+  __builtin_amdgcn_sched_barrier(0);
+
+  asm volatile("s_waitcnt lgkmcnt(2)\n" ::: "memory");
+  __builtin_amdgcn_sched_barrier(0);
+  w8_mma_pair<FMT, 0, FIRST>(a_buf[0], r, acc);
+  w8_read_a_lds_pair<2, CUR, 8192>(a_buf[0], lds_base, row, cg);
+  asm volatile("s_waitcnt lgkmcnt(2)\n" ::: "memory");
+  __builtin_amdgcn_sched_barrier(0);
+  w8_mma_pair<FMT, 2, FIRST>(a_buf[1], r, acc);
+  w8_read_a_lds_pair<3, CUR, 8192>(a_buf[1], lds_base, row, cg);
+  asm volatile("s_waitcnt lgkmcnt(2)\n" ::: "memory");
+  __builtin_amdgcn_sched_barrier(0);
+  w8_mma_pair<FMT, 4, FIRST>(a_buf[0], r, acc);
+  asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+  __builtin_amdgcn_sched_barrier(0);
+  w8_mma_pair<FMT, 6, FIRST>(a_buf[1], r, acc);
+
+  if (s + 1 < stages) {
+    asm volatile("s_waitcnt vmcnt(4)\n" ::: "memory");
+    w8_sync_cta();
+  }
+}
+
+template <int FMT, bool FIRST>
+__device__ __forceinline__ void w8_k_step_nw8_bk128(
+    int s, int stages128, uint32_t b_soff_sub1, uint32_t b_soff_next0,
+    uint32_t lds_base, uint32_t cur_lds_off, int wave, int row, int cg, uint32_t av0, N32Word ar,
+    uint32_t b_lane, N32Word br, W8Reg16 (&a_buf)[2][2],
+    W8Reg16 (&packed)[2][4], typename W8Fmt<FMT>::Acc (&acc)[8][4]) {
+  const uint32_t cur_a_off = lds_base + cur_lds_off + uint32_t(row * 64 + ((cg ^ ((row >> 1) & 3)) * 16));
+
+  w8_read_a_lds_pair_off<0, 0>(a_buf[0], cur_a_off);
+  w8_read_a_lds_pair_off<1, 0>(a_buf[1], cur_a_off);
+  w8_load_b<2>(packed[1], b_lane, br, b_soff_sub1);
+  asm volatile("s_waitcnt vmcnt(4)\n"
+               : "+v"(packed[0][0].u4), "+v"(packed[0][1].u4),
+                 "+v"(packed[0][2].u4), "+v"(packed[0][3].u4) :: "memory");
+  __builtin_amdgcn_sched_barrier(0);
+
+  asm volatile("s_waitcnt lgkmcnt(2)\n" ::: "memory");
+  __builtin_amdgcn_sched_barrier(0);
+  w8_mma_pair<FMT, 0, FIRST>(a_buf[0], packed[0], acc);
+  w8_read_a_lds_pair_off<2, 0>(a_buf[0], cur_a_off);
+  asm volatile("s_waitcnt lgkmcnt(2)\n" ::: "memory");
+  __builtin_amdgcn_sched_barrier(0);
+  w8_mma_pair<FMT, 2, FIRST>(a_buf[1], packed[0], acc);
+  w8_read_a_lds_pair_off<3, 0>(a_buf[1], cur_a_off);
+  asm volatile("s_waitcnt lgkmcnt(2)\n" ::: "memory");
+  __builtin_amdgcn_sched_barrier(0);
+  w8_mma_pair<FMT, 4, FIRST>(a_buf[0], packed[0], acc);
+  asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+  __builtin_amdgcn_sched_barrier(0);
+  w8_mma_pair<FMT, 6, FIRST>(a_buf[1], packed[0], acc);
+
+  w8_read_a_lds_pair_off<0, 1>(a_buf[0], cur_a_off);
+  w8_read_a_lds_pair_off<1, 1>(a_buf[1], cur_a_off);
+  if (s + 1 < stages128) {
+    const uint32_t nxt_base = lds_base + (cur_lds_off ^ 16384u);
+    const uint32_t soff_a0 = uint32_t((s + 1) * 128);
+    const uint32_t soff_a1 = soff_a0 + 64u;
+    const uint32_t m0_0 = nxt_base + uint32_t(wave * 1024);
+    const uint32_t m0_1 = nxt_base + 8192u + uint32_t(wave * 1024);
+    asm volatile("s_mov_b32 m0, %1\n\tbuffer_load_dwordx4 %0, %2, %3 offen lds\n"
+                 : : "v"(av0), "s"(m0_0), "s"(ar), "s"(soff_a0) : "memory");
+    asm volatile("s_mov_b32 m0, %1\n\tbuffer_load_dwordx4 %0, %2, %3 offen lds\n"
+                 : : "v"(av0), "s"(m0_1), "s"(ar), "s"(soff_a1) : "memory");
+    __builtin_amdgcn_sched_barrier(0);
+    w8_load_b<2>(packed[0], b_lane, br, b_soff_next0);
+    asm volatile("s_waitcnt vmcnt(6)\n" ::: "memory");
+  } else {
+    asm volatile("s_waitcnt vmcnt(0)\n"
+                 : "=v"(packed[0][0].u4), "=v"(packed[0][1].u4),
+                   "=v"(packed[0][2].u4), "=v"(packed[0][3].u4)
+                 :: "memory");
+  }
+  asm volatile("" : "+v"(packed[1][0].u4), "+v"(packed[1][1].u4),
+               "+v"(packed[1][2].u4), "+v"(packed[1][3].u4) :: "memory");
+  __builtin_amdgcn_sched_barrier(0);
+
+  asm volatile("s_waitcnt lgkmcnt(2)\n" ::: "memory");
+  __builtin_amdgcn_sched_barrier(0);
+  w8_mma_pair<FMT, 0, false>(a_buf[0], packed[1], acc);
+  w8_read_a_lds_pair_off<2, 1>(a_buf[0], cur_a_off);
+  asm volatile("s_waitcnt lgkmcnt(2)\n" ::: "memory");
+  __builtin_amdgcn_sched_barrier(0);
+  w8_mma_pair<FMT, 2, false>(a_buf[1], packed[1], acc);
+  w8_read_a_lds_pair_off<3, 1>(a_buf[1], cur_a_off);
+  asm volatile("s_waitcnt lgkmcnt(2)\n" ::: "memory");
+  __builtin_amdgcn_sched_barrier(0);
+  w8_mma_pair<FMT, 4, false>(a_buf[0], packed[1], acc);
+  asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+  __builtin_amdgcn_sched_barrier(0);
+  w8_mma_pair<FMT, 6, false>(a_buf[1], packed[1], acc);
+
+  if (s + 1 < stages128) {
+    asm volatile("s_waitcnt vmcnt(4)\n" ::: "memory");
+    w8_sync_cta();
+  }
+}
+
+template <int FMT, typename Out, uint32_t B_FLAGS>
+__device__ __forceinline__ void compute_w8a8_nw8_bk128(
+    const uint8_t* __restrict__ a_ptr,
+    const N32Word* __restrict__ b_ptr,
+    const float* __restrict__ sa_ptr,
+    const float* __restrict__ sb_ptr,
+    Out* __restrict__ c_ptr,
+    int expert, int m_start, int m_valid, int bx, int n, int k, uint8_t* smem) {
+  if (m_valid <= 0) return;
+  const int stages = k >> 6;
+  const int stages128 = k >> 7;
+  if (stages128 <= 0) return;
+  constexpr int BN = 512;
+  const int tid = int(threadIdx.x);
+  const int lane = tid & 63;
+  const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
+  const int row = lane & 15;
+  const int cg = lane >> 4;
+  const uint32_t lds_base = uint32_t(reinterpret_cast<uintptr_t>(smem));
+
+  N32Word ar = w8_rsrc_a(a_ptr + int64_t(m_start) * k, k, uint32_t(m_valid) * uint32_t(k));
+  const int r0 = tid >> 2;
+  const int cr0 = r0 < m_valid ? r0 : (m_valid - 1);
+  const uint32_t av0 = uint32_t(cr0) * uint32_t(k) + uint32_t(((tid & 3) ^ ((r0 >> 1) & 3)) * 16);
+
+  const int n32 = n >> 5;
+  const N32Word* be = b_ptr + int64_t(expert) * stages * n32 * 128;
+  N32Word br = w8_rsrc_b<B_FLAGS>(be);
+  const uint32_t b_lane = uint32_t(lane * 16);
+  const int raw_nt = bx * 16 + wave * 2;
+  const int safe_nt = min(raw_nt, max(0, n32 - 2));
+  const uint32_t b_n_base_bytes = uint32_t(__builtin_amdgcn_readfirstlane(uint32_t(safe_nt * 2048)));
+  const uint32_t b_k_stride_bytes = uint32_t(__builtin_amdgcn_readfirstlane(uint32_t(n32 * 2048)));
+
+  typename W8Fmt<FMT>::Acc acc[8][4];
+  W8Reg16 packed[2][4];
+  W8Reg16 a_buf[2][2];
+
+  const uint32_t m0_0 = lds_base + uint32_t(wave * 1024);
+  const uint32_t m0_1 = lds_base + 8192u + uint32_t(wave * 1024);
+  asm volatile("s_mov_b32 m0, %1\n\tbuffer_load_dwordx4 %0, %2, 0 offen lds\n"
+               : : "v"(av0), "s"(m0_0), "s"(ar) : "memory");
+  asm volatile("s_mov_b32 m0, %1\n\tbuffer_load_dwordx4 %0, %2, %3 offen lds\n"
+               : : "v"(av0), "s"(m0_1), "s"(ar), "s"(uint32_t(64)) : "memory");
+  __builtin_amdgcn_sched_barrier(0);
+  w8_load_b<2>(packed[0], b_lane, br, b_n_base_bytes);
+  asm volatile("s_waitcnt vmcnt(4)\n" ::: "memory");
+  w8_sync_cta();
+
+  const uint32_t b_k128_stride = b_k_stride_bytes * 2u;
+  w8_k_step_nw8_bk128<FMT, true>(
+      0, stages128, b_n_base_bytes + b_k_stride_bytes, b_n_base_bytes + b_k128_stride,
+      lds_base, 0u, wave, row, cg, av0, ar, b_lane, br, a_buf, packed, acc);
+  uint32_t cur_lds_off = 16384u;
+  uint32_t b_soff_sub1 = b_n_base_bytes + b_k_stride_bytes * 3u;
+#pragma unroll 1
+  for (int s = 1; s < stages128; ++s) {
+    const uint32_t b_soff_next0 = b_soff_sub1 + b_k_stride_bytes;
+    w8_k_step_nw8_bk128<FMT, false>(
+        s, stages128, b_soff_sub1, b_soff_next0,
+        lds_base, cur_lds_off, wave, row, cg, av0, ar, b_lane, br, a_buf, packed, acc);
+    cur_lds_off ^= 16384u;
+    b_soff_sub1 += b_k128_stride;
+  }
+
+  const int col_base = bx * BN + wave * 64;
+  if (col_base >= n) return;
+  const float* sb_e = sb_ptr + int64_t(expert) * n + col_base;
+  float bs[2][8];
+  const bool is_sb_aligned = (reinterpret_cast<uintptr_t>(sb_e) & 15) == 0;
+#pragma unroll
+  for (int nh = 0; nh < 2; ++nh) {
+    const int c = nh * 32 + cg * 8;
+    if (col_base + nh * 32 < n) {
+      if (is_sb_aligned) {
+        const float4* sb_vec = reinterpret_cast<const float4*>(sb_e + c);
+        const float4 lo = sb_vec[0];
+        const float4 hi = sb_vec[1];
+        bs[nh][0] = lo.x;
+        bs[nh][1] = lo.y;
+        bs[nh][2] = lo.z;
+        bs[nh][3] = lo.w;
+        bs[nh][4] = hi.x;
+        bs[nh][5] = hi.y;
+        bs[nh][6] = hi.z;
+        bs[nh][7] = hi.w;
+      } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) bs[nh][i] = sb_e[c + i];
+      }
+    }
+  }
+
+  const uint64_t c_span = uint64_t(m_valid) * uint64_t(n) * sizeof(Out);
+  const bool use_buf = (c_span <= 0xffffffffull) && ((reinterpret_cast<uintptr_t>(c_ptr) & 15) == 0);
+  N32Word cr = w8_rsrc_c(c_ptr + int64_t(m_start) * n, uint32_t(c_span));
+  float as_reg[8];
+#pragma unroll
+  for (int mi = 0; mi < 8; ++mi) {
+    const int r_local = mi * 16 + row;
+    as_reg[mi] = (r_local < m_valid) ? sa_ptr[int64_t(m_start) + r_local] : 0.0f;
+  }
+
+#pragma unroll
+  for (int mi = 0; mi < 8; ++mi) {
+    const int r_local = mi * 16 + row;
+    if (r_local < m_valid) {
+      const float as = as_reg[mi];
+#pragma unroll
+      for (int nh = 0; nh < 2; ++nh) {
+        const int c = col_base + nh * 32 + cg * 8;
+        if (c < n) {
+          union OutVec { U16x8 v16; uint32_t u32[4]; } out_v;
+#pragma unroll
+          for (int rr = 0; rr < 4; ++rr) {
+            float v0 = float(acc[mi][nh * 2 + 0][rr]) * as * bs[nh][2 * rr + 0];
+            float v1 = float(acc[mi][nh * 2 + 1][rr]) * as * bs[nh][2 * rr + 1];
+            out_v.u32[rr] = pack_out_pair_w8<Out>(v0, v1);
+          }
+          if (use_buf) {
+            const uint32_t c_off = (uint32_t(r_local) * uint32_t(n) + uint32_t(c)) * uint32_t(sizeof(Out));
+            asm volatile("buffer_store_dwordx4 %0, %1, %2, 0 offen slc\n"
+                         : : "v"(out_v.v16), "v"(c_off), "s"(cr) : "memory");
+          } else {
+            Out* dst = c_ptr + (int64_t(m_start) + r_local) * n + c;
+            const Out* elems = reinterpret_cast<const Out*>(&out_v);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) dst[i] = elems[i];
+          }
+        }
+      }
+    }
+  }
+}
+
 template <int FMT, typename Out, int N_WAVES, int M_TILES, int N_PER_WAVE, uint32_t B_FLAGS>
 __device__ __forceinline__ void compute_w8a8_tile(
     const uint8_t* __restrict__ a_ptr,
@@ -780,94 +1152,190 @@ __device__ __forceinline__ void compute_w8a8_tile(
 
   typename W8Fmt<FMT>::Acc acc[M_TILES][2 * N_PER_WAVE];
   W8Reg16 packed[2][2 * N_PER_WAVE];
-  W8Reg16 a_reg[M_TILES];
 
   // Stage 0 preload
   if constexpr (N_WAVES == 8) {
-    if (wave < M_TILES) {
+    if constexpr (M_TILES == 8) {
+      const uint32_t m0 = lds_base + uint32_t(wave * 1024);
+      asm volatile("s_mov_b32 m0, %1\n\tbuffer_load_dwordx4 %0, %2, 0 offen lds\n"
+                   : : "v"(av0), "s"(m0), "s"(ar) : "memory");
+    } else if (wave < M_TILES) {
       const uint32_t m0 = lds_base + uint32_t(wave * 1024);
       asm volatile("s_mov_b32 m0, %1\n\tbuffer_load_dwordx4 %0, %2, 0 offen lds\n"
                    : : "v"(av0), "s"(m0), "s"(ar) : "memory");
     }
   } else {
-    if (wave < M_TILES) {
+    if constexpr (M_TILES == 8) {
       const uint32_t m0 = lds_base + uint32_t(wave * 1024);
       asm volatile("s_mov_b32 m0, %1\n\tbuffer_load_dwordx4 %0, %2, 0 offen lds\n"
                    : : "v"(av0), "s"(m0), "s"(ar) : "memory");
-    }
-    if constexpr (M_TILES > 4) {
-      if (wave + 4 < M_TILES) {
-        const uint32_t m0 = lds_base + uint32_t((wave + 4) * 1024);
+      const uint32_t m0_1 = lds_base + uint32_t((wave + 4) * 1024);
+      asm volatile("s_mov_b32 m0, %1\n\tbuffer_load_dwordx4 %0, %2, 0 offen lds\n"
+                   : : "v"(av1), "s"(m0_1), "s"(ar) : "memory");
+    } else {
+      if (wave < M_TILES) {
+        const uint32_t m0 = lds_base + uint32_t(wave * 1024);
         asm volatile("s_mov_b32 m0, %1\n\tbuffer_load_dwordx4 %0, %2, 0 offen lds\n"
-                     : : "v"(av1), "s"(m0), "s"(ar) : "memory");
+                     : : "v"(av0), "s"(m0), "s"(ar) : "memory");
       }
     }
   }
   __builtin_amdgcn_sched_barrier(0);
   w8_load_b<N_PER_WAVE>(packed[0], b_lane, br, b_n_base_bytes);
-  asm volatile("s_waitcnt vmcnt(0)\n" ::: "memory");
+  if constexpr (M_TILES == 8 && N_PER_WAVE == 2) {
+    asm volatile("s_waitcnt vmcnt(4)\n" ::: "memory");
+  } else {
+    asm volatile("s_waitcnt vmcnt(0)\n" ::: "memory");
+  }
   w8_sync_cta();
 
-  uint32_t k_soff = b_n_base_bytes + b_k_stride_bytes;
-  w8_k_step<FMT, N_WAVES, M_TILES, N_PER_WAVE, 0, true>(
-      0, stages, k_soff, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, a_reg, packed, acc);
-  int s = 1;
+  if constexpr (M_TILES == 8 && N_PER_WAVE == 2) {
+    W8Reg16 a_buf[2][2];
+    uint32_t k_soff = b_n_base_bytes + b_k_stride_bytes;
+    w8_k_step_m8_fast<FMT, N_WAVES, 0, true>(
+        0, stages, k_soff, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, a_buf, packed, acc);
+    int s = 1;
 #pragma unroll 1
-  for (; s + 1 < stages; s += 2) {
-    k_soff += b_k_stride_bytes;
-    w8_k_step<FMT, N_WAVES, M_TILES, N_PER_WAVE, 1, false>(
-        s, stages, k_soff, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, a_reg, packed, acc);
-    k_soff += b_k_stride_bytes;
-    w8_k_step<FMT, N_WAVES, M_TILES, N_PER_WAVE, 0, false>(
-        s + 1, stages, k_soff, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, a_reg, packed, acc);
-  }
-  if (s < stages) {
-    w8_k_step<FMT, N_WAVES, M_TILES, N_PER_WAVE, 1, false>(
-        s, stages, 0u, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, a_reg, packed, acc);
+    for (; s + 1 < stages; s += 2) {
+      k_soff += b_k_stride_bytes;
+      w8_k_step_m8_fast<FMT, N_WAVES, 1, false>(
+          s, stages, k_soff, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, a_buf, packed, acc);
+      k_soff += b_k_stride_bytes;
+      w8_k_step_m8_fast<FMT, N_WAVES, 0, false>(
+          s + 1, stages, k_soff, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, a_buf, packed, acc);
+    }
+    if (s < stages) {
+      w8_k_step_m8_fast<FMT, N_WAVES, 1, false>(
+          s, stages, 0u, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, a_buf, packed, acc);
+    }
+  } else {
+    W8Reg16 a_reg[M_TILES];
+    uint32_t k_soff = b_n_base_bytes + b_k_stride_bytes;
+    w8_k_step<FMT, N_WAVES, M_TILES, N_PER_WAVE, 0, true>(
+        0, stages, k_soff, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, a_reg, packed, acc);
+    int s = 1;
+#pragma unroll 1
+    for (; s + 1 < stages; s += 2) {
+      k_soff += b_k_stride_bytes;
+      w8_k_step<FMT, N_WAVES, M_TILES, N_PER_WAVE, 1, false>(
+          s, stages, k_soff, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, a_reg, packed, acc);
+      k_soff += b_k_stride_bytes;
+      w8_k_step<FMT, N_WAVES, M_TILES, N_PER_WAVE, 0, false>(
+          s + 1, stages, k_soff, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, a_reg, packed, acc);
+    }
+    if (s < stages) {
+      w8_k_step<FMT, N_WAVES, M_TILES, N_PER_WAVE, 1, false>(
+          s, stages, 0u, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, a_reg, packed, acc);
+    }
   }
 
   const int col_base = bx * BN + wave * (N_PER_WAVE * 32);
   if (col_base >= n) return;
   const float* sb_e = sb_ptr + int64_t(expert) * n + col_base;
   float bs[N_PER_WAVE][8];
+  if constexpr (M_TILES == 8 && N_PER_WAVE == 2) {
+    const bool is_sb_aligned = (reinterpret_cast<uintptr_t>(sb_e) & 15) == 0;
 #pragma unroll
-  for (int nh = 0; nh < N_PER_WAVE; ++nh) {
-    const int c = nh * 32 + cg * 8;
-    if (col_base + nh * 32 < n) {
+    for (int nh = 0; nh < N_PER_WAVE; ++nh) {
+      const int c = nh * 32 + cg * 8;
+      if (col_base + nh * 32 < n) {
+        if (is_sb_aligned) {
+          const float4* sb_vec = reinterpret_cast<const float4*>(sb_e + c);
+          const float4 lo = sb_vec[0];
+          const float4 hi = sb_vec[1];
+          bs[nh][0] = lo.x;
+          bs[nh][1] = lo.y;
+          bs[nh][2] = lo.z;
+          bs[nh][3] = lo.w;
+          bs[nh][4] = hi.x;
+          bs[nh][5] = hi.y;
+          bs[nh][6] = hi.z;
+          bs[nh][7] = hi.w;
+        } else {
 #pragma unroll
-      for (int i = 0; i < 8; ++i) bs[nh][i] = sb_e[c + i];
+          for (int i = 0; i < 8; ++i) bs[nh][i] = sb_e[c + i];
+        }
+      }
+    }
+  } else {
+#pragma unroll
+    for (int nh = 0; nh < N_PER_WAVE; ++nh) {
+      const int c = nh * 32 + cg * 8;
+      if (col_base + nh * 32 < n) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) bs[nh][i] = sb_e[c + i];
+      }
     }
   }
 
   const uint64_t c_span = uint64_t(m_valid) * uint64_t(n) * sizeof(Out);
   const bool use_buf = (c_span <= 0xffffffffull) && ((reinterpret_cast<uintptr_t>(c_ptr) & 15) == 0);
   N32Word cr = w8_rsrc_c(c_ptr + int64_t(m_start) * n, uint32_t(c_span));
+  if constexpr (M_TILES == 8 && N_PER_WAVE == 2) {
+    float as_reg[M_TILES];
+#pragma unroll
+    for (int mi = 0; mi < M_TILES; ++mi) {
+      const int r_local = mi * 16 + row;
+      as_reg[mi] = (r_local < m_valid) ? sa_ptr[int64_t(m_start) + r_local] : 0.0f;
+    }
 
 #pragma unroll
-  for (int mi = 0; mi < M_TILES; ++mi) {
-    const int r_local = mi * 16 + row;
-    if (r_local < m_valid) {
-      const float as = sa_ptr[int64_t(m_start) + r_local];
+    for (int mi = 0; mi < M_TILES; ++mi) {
+      const int r_local = mi * 16 + row;
+      if (r_local < m_valid) {
+        const float as = as_reg[mi];
 #pragma unroll
-      for (int nh = 0; nh < N_PER_WAVE; ++nh) {
-        const int c = col_base + nh * 32 + cg * 8;
-        if (c < n) {
-          union OutVec { U16x8 v16; uint32_t u32[4]; } out_v;
+        for (int nh = 0; nh < N_PER_WAVE; ++nh) {
+          const int c = col_base + nh * 32 + cg * 8;
+          if (c < n) {
+            union OutVec { U16x8 v16; uint32_t u32[4]; } out_v;
 #pragma unroll
-          for (int rr = 0; rr < 4; ++rr) {
-            float v0 = float(acc[mi][nh * 2 + 0][rr]) * as * bs[nh][2 * rr + 0];
-            float v1 = float(acc[mi][nh * 2 + 1][rr]) * as * bs[nh][2 * rr + 1];
-            out_v.u32[rr] = pack_out_pair_w8<Out>(v0, v1);
+            for (int rr = 0; rr < 4; ++rr) {
+              float v0 = float(acc[mi][nh * 2 + 0][rr]) * as * bs[nh][2 * rr + 0];
+              float v1 = float(acc[mi][nh * 2 + 1][rr]) * as * bs[nh][2 * rr + 1];
+              out_v.u32[rr] = pack_out_pair_w8<Out>(v0, v1);
+            }
+            if (use_buf) {
+              const uint32_t c_off = (uint32_t(r_local) * uint32_t(n) + uint32_t(c)) * uint32_t(sizeof(Out));
+              asm volatile("buffer_store_dwordx4 %0, %1, %2, 0 offen slc\n"
+                           : : "v"(out_v.v16), "v"(c_off), "s"(cr) : "memory");
+            } else {
+              Out* dst = c_ptr + (int64_t(m_start) + r_local) * n + c;
+              const Out* elems = reinterpret_cast<const Out*>(&out_v);
+#pragma unroll
+              for (int i = 0; i < 8; ++i) dst[i] = elems[i];
+            }
           }
-          if (use_buf) {
-            const uint32_t c_off = (uint32_t(r_local) * uint32_t(n) + uint32_t(c)) * uint32_t(sizeof(Out));
-            asm volatile("buffer_store_dwordx4 %0, %1, %2, 0 offen slc\n"
-                         : : "v"(out_v.v16), "v"(c_off), "s"(cr) : "memory");
-          } else {
-            Out* dst = c_ptr + (int64_t(m_start) + r_local) * n + c;
-            const Out* elems = reinterpret_cast<const Out*>(&out_v);
+        }
+      }
+    }
+  } else {
 #pragma unroll
-            for (int i = 0; i < 8; ++i) dst[i] = elems[i];
+    for (int mi = 0; mi < M_TILES; ++mi) {
+      const int r_local = mi * 16 + row;
+      if (r_local < m_valid) {
+        const float as = sa_ptr[int64_t(m_start) + r_local];
+#pragma unroll
+        for (int nh = 0; nh < N_PER_WAVE; ++nh) {
+          const int c = col_base + nh * 32 + cg * 8;
+          if (c < n) {
+            union OutVec { U16x8 v16; uint32_t u32[4]; } out_v;
+#pragma unroll
+            for (int rr = 0; rr < 4; ++rr) {
+              float v0 = float(acc[mi][nh * 2 + 0][rr]) * as * bs[nh][2 * rr + 0];
+              float v1 = float(acc[mi][nh * 2 + 1][rr]) * as * bs[nh][2 * rr + 1];
+              out_v.u32[rr] = pack_out_pair_w8<Out>(v0, v1);
+            }
+            if (use_buf) {
+              const uint32_t c_off = (uint32_t(r_local) * uint32_t(n) + uint32_t(c)) * uint32_t(sizeof(Out));
+              asm volatile("buffer_store_dwordx4 %0, %1, %2, 0 offen slc\n"
+                           : : "v"(out_v.v16), "v"(c_off), "s"(cr) : "memory");
+            } else {
+              Out* dst = c_ptr + (int64_t(m_start) + r_local) * n + c;
+              const Out* elems = reinterpret_cast<const Out*>(&out_v);
+#pragma unroll
+              for (int i = 0; i < 8; ++i) dst[i] = elems[i];
+            }
           }
         }
       }
@@ -880,21 +1348,16 @@ __device__ __forceinline__ void compute_w8a8_tile(
 //    Raises CTA arithmetic intensity to 256 OPS/Byte for large W8A8 GEMM/MoE.
 // ============================================================================
 template <int FMT, int CUR, bool FIRST>
-__device__ __forceinline__ void w8_bm256_k_step(
-    int s, int stages, uint32_t next_b_soff,
-    uint32_t lds_base, uint32_t wave_lds_off, int wave, int row, int cg,
-    uint32_t av0, uint32_t av1, N32Word ar,
-    uint32_t b_lane, N32Word br,
-    W8Reg16 (&a_reg)[8],
-    W8Reg16 (&packed)[2][4],
-    typename W8Fmt<FMT>::Acc (&acc)[8][4]) {
+__device__ __forceinline__ void w8_bm256_k_step_fast(
+    int s, int stages, uint32_t next_b_soff, uint32_t lds_base, uint32_t wave_lds_off,
+    int wave, int row, int cg, uint32_t av0, uint32_t av1, N32Word ar,
+    uint32_t b_lane, N32Word br, W8Reg16 (&a_buf)[2][2],
+    W8Reg16 (&packed)[2][4], typename W8Fmt<FMT>::Acc (&acc)[8][4]) {
   constexpr int NXT = CUR ^ 1;
-
-  w8_read_a_lds<8, 0, 8192>(a_reg, lds_base + uint32_t(CUR * 16384) + wave_lds_off, row, cg);
+  const uint32_t cur_lds = lds_base + uint32_t(CUR * 16384) + wave_lds_off;
+  w8_read_a_lds_pair<0, 0, 8192>(a_buf[0], cur_lds, row, cg);
+  w8_read_a_lds_pair<1, 0, 8192>(a_buf[1], cur_lds, row, cg);
   W8Reg16* r = packed[CUR];
-  asm volatile("s_waitcnt vmcnt(0)\n" : "+v"(r[0].u4), "+v"(r[1].u4), "+v"(r[2].u4), "+v"(r[3].u4) :: "memory");
-  __builtin_amdgcn_sched_barrier(0);
-
   if (s + 1 < stages) {
     const uint32_t soff_a = uint32_t((s + 1) * 64);
     const uint32_t buf_base = lds_base + uint32_t(NXT * 16384);
@@ -906,17 +1369,27 @@ __device__ __forceinline__ void w8_bm256_k_step(
                  : : "v"(av1), "s"(m0_1), "s"(ar), "s"(soff_a) : "memory");
     __builtin_amdgcn_sched_barrier(0);
     w8_load_b<2>(packed[NXT], b_lane, br, next_b_soff);
+    asm volatile("s_waitcnt vmcnt(6)\n" ::: "memory");
+  } else {
+    asm volatile("s_waitcnt vmcnt(0)\n" ::: "memory");
   }
-
-  asm volatile("s_waitcnt lgkmcnt(4)\n" ::: "memory");
+  asm volatile("" : "+v"(r[0].u4), "+v"(r[1].u4), "+v"(r[2].u4), "+v"(r[3].u4) :: "memory");
   __builtin_amdgcn_sched_barrier(0);
-  w8_mma_half<FMT, 8, 2, 0, 0, FIRST>(a_reg, r[0], r[1], acc);
+
+  asm volatile("s_waitcnt lgkmcnt(2)\n" ::: "memory");
+  __builtin_amdgcn_sched_barrier(0);
+  w8_mma_pair<FMT, 0, FIRST>(a_buf[0], r, acc);
+  w8_read_a_lds_pair<2, 0, 8192>(a_buf[0], cur_lds, row, cg);
+  asm volatile("s_waitcnt lgkmcnt(2)\n" ::: "memory");
+  __builtin_amdgcn_sched_barrier(0);
+  w8_mma_pair<FMT, 2, FIRST>(a_buf[1], r, acc);
+  w8_read_a_lds_pair<3, 0, 8192>(a_buf[1], cur_lds, row, cg);
+  asm volatile("s_waitcnt lgkmcnt(2)\n" ::: "memory");
+  __builtin_amdgcn_sched_barrier(0);
+  w8_mma_pair<FMT, 4, FIRST>(a_buf[0], r, acc);
   asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
   __builtin_amdgcn_sched_barrier(0);
-  w8_mma_half<FMT, 8, 2, 0, 1, FIRST>(a_reg, r[0], r[1], acc);
-
-  w8_mma_half<FMT, 8, 2, 1, 0, FIRST>(a_reg, r[2], r[3], acc);
-  w8_mma_half<FMT, 8, 2, 1, 1, FIRST>(a_reg, r[2], r[3], acc);
+  w8_mma_pair<FMT, 6, FIRST>(a_buf[1], r, acc);
 
   if (s + 1 < stages) {
     asm volatile("s_waitcnt vmcnt(4)\n" ::: "memory");
@@ -971,7 +1444,7 @@ __device__ __forceinline__ void compute_bm256_2x4_w8(
 
   typename W8Fmt<FMT>::Acc acc[8][4];
   W8Reg16 packed[2][4];
-  W8Reg16 a_reg[8];
+  W8Reg16 a_buf[2][2];
 
   {
     const uint32_t m0_0 = lds_base + uint32_t(wave * 1024);
@@ -983,25 +1456,25 @@ __device__ __forceinline__ void compute_bm256_2x4_w8(
   }
   __builtin_amdgcn_sched_barrier(0);
   w8_load_b<2>(packed[0], b_lane, br, b_n_base_bytes);
-  asm volatile("s_waitcnt vmcnt(0)\n" ::: "memory");
+  asm volatile("s_waitcnt vmcnt(4)\n" ::: "memory");
   w8_sync_cta();
 
   uint32_t k_soff = b_n_base_bytes + b_k_stride_bytes;
-  w8_bm256_k_step<FMT, 0, true>(
-      0, stages, k_soff, lds_base, wave_lds_off, wave, row, cg, av0, av1, ar, b_lane, br, a_reg, packed, acc);
+  w8_bm256_k_step_fast<FMT, 0, true>(
+      0, stages, k_soff, lds_base, wave_lds_off, wave, row, cg, av0, av1, ar, b_lane, br, a_buf, packed, acc);
   int s = 1;
 #pragma unroll 1
   for (; s + 1 < stages; s += 2) {
     k_soff += b_k_stride_bytes;
-    w8_bm256_k_step<FMT, 1, false>(
-        s, stages, k_soff, lds_base, wave_lds_off, wave, row, cg, av0, av1, ar, b_lane, br, a_reg, packed, acc);
+    w8_bm256_k_step_fast<FMT, 1, false>(
+        s, stages, k_soff, lds_base, wave_lds_off, wave, row, cg, av0, av1, ar, b_lane, br, a_buf, packed, acc);
     k_soff += b_k_stride_bytes;
-    w8_bm256_k_step<FMT, 0, false>(
-        s + 1, stages, k_soff, lds_base, wave_lds_off, wave, row, cg, av0, av1, ar, b_lane, br, a_reg, packed, acc);
+    w8_bm256_k_step_fast<FMT, 0, false>(
+        s + 1, stages, k_soff, lds_base, wave_lds_off, wave, row, cg, av0, av1, ar, b_lane, br, a_buf, packed, acc);
   }
   if (s < stages) {
-    w8_bm256_k_step<FMT, 1, false>(
-        s, stages, 0u, lds_base, wave_lds_off, wave, row, cg, av0, av1, ar, b_lane, br, a_reg, packed, acc);
+    w8_bm256_k_step_fast<FMT, 1, false>(
+        s, stages, 0u, lds_base, wave_lds_off, wave, row, cg, av0, av1, ar, b_lane, br, a_buf, packed, acc);
   }
 
   const int m_wave_start = m_start + wave_m * 128;
@@ -1011,24 +1484,45 @@ __device__ __forceinline__ void compute_bm256_2x4_w8(
 
   const float* sb_e = sb_ptr + int64_t(expert) * n + col_base;
   float bs[2][8];
+  const bool is_sb_aligned = (reinterpret_cast<uintptr_t>(sb_e) & 15) == 0;
 #pragma unroll
   for (int nh = 0; nh < 2; ++nh) {
     const int c = nh * 32 + cg * 8;
     if (col_base + nh * 32 < n) {
+      if (is_sb_aligned) {
+        const float4* sb_vec = reinterpret_cast<const float4*>(sb_e + c);
+        const float4 lo = sb_vec[0];
+        const float4 hi = sb_vec[1];
+        bs[nh][0] = lo.x;
+        bs[nh][1] = lo.y;
+        bs[nh][2] = lo.z;
+        bs[nh][3] = lo.w;
+        bs[nh][4] = hi.x;
+        bs[nh][5] = hi.y;
+        bs[nh][6] = hi.z;
+        bs[nh][7] = hi.w;
+      } else {
 #pragma unroll
-      for (int i = 0; i < 8; ++i) bs[nh][i] = sb_e[c + i];
+        for (int i = 0; i < 8; ++i) bs[nh][i] = sb_e[c + i];
+      }
     }
   }
 
   const uint64_t c_span = uint64_t(m_wave_valid) * uint64_t(n) * sizeof(Out);
   const bool use_buf = (c_span <= 0xffffffffull) && ((reinterpret_cast<uintptr_t>(c_ptr) & 15) == 0);
   N32Word cr = w8_rsrc_c(c_ptr + int64_t(m_wave_start) * n, uint32_t(c_span));
+  float as_reg[8];
+#pragma unroll
+  for (int mi = 0; mi < 8; ++mi) {
+    const int r_local = mi * 16 + row;
+    as_reg[mi] = (r_local < m_wave_valid) ? sa_ptr[int64_t(m_wave_start) + r_local] : 0.0f;
+  }
 
 #pragma unroll
   for (int mi = 0; mi < 8; ++mi) {
     const int r_local = mi * 16 + row;
     if (r_local < m_wave_valid) {
-      const float as = sa_ptr[int64_t(m_wave_start) + r_local];
+      const float as = as_reg[mi];
 #pragma unroll
       for (int nh = 0; nh < 2; ++nh) {
         const int c = col_base + nh * 32 + cg * 8;
@@ -1188,7 +1682,7 @@ void kernel_slider_adapt_w8(
 }
 
 template <int FMT, typename Out, typename Count, int N_WAVES, bool ML_INNER, uint32_t B_FLAGS, int LAY_MODE>
-__global__ __launch_bounds__(N_WAVES * 64, 2)
+__global__ __launch_bounds__(N_WAVES * 64, N_WAVES == 4 ? 4 : 2)
 void kernel_bm128_w8(
     const uint8_t* __restrict__ a, const N32Word* __restrict__ b,
     const float* __restrict__ sa, const float* __restrict__ sb,
@@ -1218,7 +1712,7 @@ void kernel_bm128_w8(
 }
 
 template <int FMT, typename Out, typename Count, int N_WAVES, int GROUP_N, uint32_t B_FLAGS, int LAY_MODE>
-__global__ __launch_bounds__(N_WAVES * 64, 2)
+__global__ __launch_bounds__(N_WAVES * 64, N_WAVES == 4 ? 4 : 2)
 void kernel_bm128_swizzled_w8(
     const uint8_t* __restrict__ a, const N32Word* __restrict__ b,
     const float* __restrict__ sa, const float* __restrict__ sb,
@@ -1237,6 +1731,29 @@ void kernel_bm128_swizzled_w8(
       expert, m_start, m_valid, bx, total_tasks);
   if (expert < 0) return;
   compute_w8a8_tile<FMT, Out, N_WAVES, 8, 2, B_FLAGS>(
+      a, b, sa, sb, c, expert, m_start, m_valid, bx, n, k, smem);
+}
+
+template <int FMT, typename Out, typename Count, int GROUP_N, uint32_t B_FLAGS, int LAY_MODE>
+__global__ __launch_bounds__(512, 2)
+void kernel_bm128_nw8_bk128_w8(
+    const uint8_t* __restrict__ a, const N32Word* __restrict__ b,
+    const float* __restrict__ sa, const float* __restrict__ sb,
+    Out* __restrict__ c, const Count* __restrict__ layout,
+    int rows_or_cap, int experts, int n, int k) {
+  extern __shared__ uint8_t smem[];
+  constexpr int BN = 512;
+  const int n_blocks = (n + BN - 1) / BN;
+  if constexpr (LAY_MODE == 2) {
+    const int live_rows = int(min(int64_t(rows_or_cap), static_cast<int64_t>(layout[experts])));
+    if (int(blockIdx.x) >= (((live_rows >> 7) + experts) * n_blocks)) return;
+  }
+  int expert, m_start, m_valid, bx, total_tasks;
+  resolve_task_swizzled_w8<Count, 128, 7, LAY_MODE>(
+      layout, rows_or_cap, experts, n_blocks, GROUP_N, int(blockIdx.x),
+      expert, m_start, m_valid, bx, total_tasks);
+  if (expert < 0) return;
+  compute_w8a8_nw8_bk128<FMT, Out, B_FLAGS>(
       a, b, sa, sb, c, expert, m_start, m_valid, bx, n, k, smem);
 }
 
@@ -2238,12 +2755,17 @@ int launch_mode_w8(
 
   int eff_sched = sched_id;
   if (eff_sched == 18) eff_sched = 17;
+  if ((k & 127) != 0) {
+    if (eff_sched == 25) eff_sched = 23;
+    else if (eff_sched == 26) eff_sched = 24;
+  }
   // Fall back 8-wave BN=512 schedules to 4-wave BN=256 when N % 512 != 0
   if ((n & 511) != 0) {
     if (eff_sched == 14) eff_sched = 13;
     else if (eff_sched == 15) eff_sched = 11;
     else if (eff_sched == 17) eff_sched = 16;
-    else if (eff_sched == 23) eff_sched = 10;
+    else if (eff_sched == 23 || eff_sched == 25) eff_sched = 10;
+    else if (eff_sched == 24 || eff_sched == 26) eff_sched = 12;
   }
   if constexpr (LAY_MODE == 0) {
     if (eff_sched == 4 || eff_sched == 5) eff_sched = (rows_or_cap <= 64 && (k % 256 == 0)) ? 6 : 16;
@@ -2388,6 +2910,27 @@ int launch_mode_w8(
       if (m_tile_shift > 0 && n_blocks8 > 0) {
         kernel_bm128_w8<FMT, Out, Count, 8, false, 0x0u, LAY_MODE>
             <<<dim3(m_tile_shift * n_blocks8), dim3(512), 16384, stream>>>(
+                input, weight, sa, sw, output, counts, rows_or_cap, experts, n, k);
+      }
+      return hipGetLastError();
+    case 24:
+      if (m_tile_shift > 0 && n_blocks8 > 0) {
+        kernel_bm128_swizzled_w8<FMT, Out, Count, 8, 2, 0x0u, LAY_MODE>
+            <<<dim3(m_tile_shift * n_blocks8), dim3(512), 16384, stream>>>(
+                input, weight, sa, sw, output, counts, rows_or_cap, experts, n, k);
+      }
+      return hipGetLastError();
+    case 25:
+      if (m_tile_shift > 0 && n_blocks8 > 0) {
+        kernel_bm128_nw8_bk128_w8<FMT, Out, Count, 0, 0x0u, LAY_MODE>
+            <<<dim3(m_tile_shift * n_blocks8), dim3(512), 32768, stream>>>(
+                input, weight, sa, sw, output, counts, rows_or_cap, experts, n, k);
+      }
+      return hipGetLastError();
+    case 26:
+      if (m_tile_shift > 0 && n_blocks8 > 0) {
+        kernel_bm128_nw8_bk128_w8<FMT, Out, Count, 2, 0x0u, LAY_MODE>
+            <<<dim3(m_tile_shift * n_blocks8), dim3(512), 32768, stream>>>(
                 input, weight, sa, sw, output, counts, rows_or_cap, experts, n, k);
       }
       return hipGetLastError();

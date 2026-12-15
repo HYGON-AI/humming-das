@@ -109,6 +109,30 @@ def pack_w8a8_n32(
     if experts <= 0 or n <= 0 or k <= 0 or (n % 32 != 0) or (k % 64 != 0):
         raise ValueError("native W8A8 N32 packing requires N divisible by 32 and K divisible by 64")
     prefix = (experts,) if weight.ndim == 3 else ()
+    if weight.device.type == "cpu":
+        # Match pack_w8a8_n32_kernel's lane mapping while staging large MoE
+        # weights off GPU.  The input and output have the same byte count.
+        words = weight if canonical_offset_binary else weight.view(torch.int32)
+        p = len(prefix)
+        packed = (
+            words.view(*prefix, n // 32, 4, 4, 2, k // 64, 4, 2, 2)
+            .permute(
+                *range(p),
+                p + 4,  # k tile
+                p,  # n tile
+                p + 6,  # half K
+                p + 5,  # lane group
+                p + 2,
+                p + 1,
+                p + 3,
+                p + 7,
+            )
+            .contiguous()
+            .view(*prefix, k // 64, n // 32, 2, 64, 4)
+        )
+        if canonical_offset_binary:
+            packed.bitwise_xor_(-2139062144)  # 0x80808080
+        return packed
     result = torch.empty((*prefix, k // 64, n // 32, 2, 64, 4), dtype=torch.int32, device=weight.device)
     launch(
         "w8a8_n32",
