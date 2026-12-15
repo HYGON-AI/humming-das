@@ -2270,6 +2270,7 @@ enum W8ProjectionSchedule {
   kProjectPersistent = 29,
   kProjectVocab = 31,
   kProjectShortK = 32,
+  kProjectGemv = 33,
 };
 
 // Traverse M inside a stripe of B panels. The 10-panel Q stripe covers
@@ -2376,10 +2377,79 @@ int launch_project_splitk(const uint8_t* a, const N32Word* b, const float* sa, c
   return hipGetLastError();
 }
 
+constexpr int kGemvN = 32768;
+constexpr int kGemvK = 1280;
+constexpr int kGemvWaves = 8;
+
+template <int M>
+__global__ __launch_bounds__(kGemvWaves * 64)
+void w8_project_gemv(const uint8_t* __restrict__ a, const N32Word* __restrict__ b,
+                     const float* __restrict__ sa, const float* __restrict__ sb,
+                     hip_bfloat16* __restrict__ out) {
+  constexpr int n32 = kGemvN / 32;
+  const int panel = int(blockIdx.x) * kGemvWaves + (int(threadIdx.x) >> 6);
+  const int lane = int(threadIdx.x) & 63;
+  const int k_group = lane >> 4;
+  const int col_pair = lane & 15;
+  const int col = panel * 32 + (col_pair & 3) * 8 + (col_pair >> 2) * 2;
+  const auto* b_panel = b + panel * 128 + lane;
+  int even[M] = {};
+  int odd[M] = {};
+  int even_hi[M] = {};
+  int odd_hi[M] = {};
+
+  // Each wave covers one N32 panel. Four lanes split the K fragments of
+  // each column pair so both rows can reuse the same packed weight load.
+#pragma unroll 4
+  for (int tile = 0; tile < kGemvK / 64; ++tile) {
+    const auto* weights = b_panel + int64_t(tile) * n32 * 128;
+    const N32Word w0 = __builtin_nontemporal_load(weights);
+    const N32Word w1 = __builtin_nontemporal_load(weights + 64);
+#pragma unroll
+    for (int row = 0; row < M; ++row) {
+      const auto* input = reinterpret_cast<const N32Word*>(a + row * kGemvK + tile * 64 + k_group * 16);
+      const N32Word x = *input;
+      even[row] = __builtin_amdgcn_sdot4(x[0], w0[0], even[row], false);
+      even[row] = __builtin_amdgcn_sdot4(x[1], w0[1], even[row], false);
+      even_hi[row] = __builtin_amdgcn_sdot4(x[2], w1[0], even_hi[row], false);
+      even_hi[row] = __builtin_amdgcn_sdot4(x[3], w1[1], even_hi[row], false);
+      odd[row] = __builtin_amdgcn_sdot4(x[0], w0[2], odd[row], false);
+      odd[row] = __builtin_amdgcn_sdot4(x[1], w0[3], odd[row], false);
+      odd_hi[row] = __builtin_amdgcn_sdot4(x[2], w1[2], odd_hi[row], false);
+      odd_hi[row] = __builtin_amdgcn_sdot4(x[3], w1[3], odd_hi[row], false);
+    }
+  }
+#pragma unroll
+  for (int row = 0; row < M; ++row) {
+    even[row] += even_hi[row];
+    odd[row] += odd_hi[row];
+    even[row] += __shfl_xor(even[row], 16, 64);
+    even[row] += __shfl_xor(even[row], 32, 64);
+    odd[row] += __shfl_xor(odd[row], 16, 64);
+    odd[row] += __shfl_xor(odd[row], 32, 64);
+    if (k_group == 0) {
+      const float x = w8_rescale<true>(float(even[row]), sa[row], sb[col]);
+      const float y = w8_rescale<true>(float(odd[row]), sa[row], sb[col + 1]);
+      const uint32_t value = pack_out_pair_w8<hip_bfloat16>(x, y);
+      __builtin_memcpy(out + row * kGemvN + col, &value, sizeof(value));
+    }
+  }
+}
+
 int launch_project_w8(const uint8_t* a, const N32Word* b, const float* sa, const float* sb,
                       hip_bfloat16* out, int m, int groups, int n, int k, int schedule, int blocks,
                       hipStream_t stream) {
   if (m <= 0) return hipSuccess;
+  if (schedule == kProjectGemv) {
+    if (groups != 1 || m > 2 || n != kGemvN || k != kGemvK) return hipErrorInvalidValue;
+    constexpr int grid = kGemvN / (32 * kGemvWaves);
+    if (m == 1) {
+      w8_project_gemv<1><<<grid, 64 * kGemvWaves, 0, stream>>>(a, b, sa, sb, out);
+    } else {
+      w8_project_gemv<2><<<grid, 64 * kGemvWaves, 0, stream>>>(a, b, sa, sb, out);
+    }
+    return hipGetLastError();
+  }
   if (schedule == kProjectShortK) {
     const int grid = ((m + 15) / 16) * (n / 32);
     if (k == 256) {
@@ -2899,7 +2969,7 @@ extern "C" int humming_gemm_w8a8_n32(
 #if defined(HUMMING_TARGET_GFX936)
   const int routing = mode & 0xf;
   const int schedule = (mode >> 4) & 0xff;
-  const bool dense_only = schedule == kProjectVocab || schedule == kProjectShortK;
+  const bool dense_only = schedule == kProjectVocab || schedule == kProjectShortK || schedule == kProjectGemv;
   const bool projection = schedule >= kProject && schedule <= kProjectPersistent;
   if (dense_only && routing != 0) return hipErrorInvalidValue;
   if (dense_only || (projection && (routing == 0 || routing == 4))) {

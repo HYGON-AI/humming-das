@@ -1,11 +1,13 @@
 """HCU W4A8 with a wave64 MMAC layout and canonical packed-weight support."""
 
+import math
+
 import torch
 import triton
 import triton.language as tl
 from torch._subclasses.fake_tensor import FakeTensor
 
-from humming.jit.hip import device_arch, launch
+from humming.jit.hip import device_arch, device_cu_count, launch
 from humming.ops.utils import register_op
 from humming.tune.hcu import hcu_heuristics_map
 
@@ -388,6 +390,59 @@ def hip_w4a8_gemm(
                 64,
             )
     return outputs
+
+
+def hip_w4a8_prefill_gate_up_swiglu(
+    inputs: torch.Tensor,
+    weight: torch.Tensor,
+    input_scale: torch.Tensor,
+    weight_scale: torch.Tensor,
+    expert_offsets: torch.Tensor,
+    silu_table: torch.Tensor,
+    activated: torch.Tensor,
+    partial_amax: torch.Tensor,
+    outputs: torch.Tensor,
+    output_scale: torch.Tensor,
+    *,
+    activation_limit: float,
+) -> None:
+    """Run V4.1 grouped gate/up and SwiGLU using N32 weights and the native BF16 SiLU table.
+
+    Scratch is BF16 [capacity, 2304] and FP32 [capacity, 9]. The INT8 output
+    and its scales may reuse the input storage. The second launch writes
+    them after the GEMM and activation writes on the same stream.
+    """
+    device = inputs.device
+    if device_arch(device) != "gfx936" or device_cu_count(device) != 80:
+        raise ValueError("Prefill W4A8 gate/up SwiGLU requires gfx936 with 80 CUs")
+    if inputs.ndim != 2 or inputs.shape[1] != 5120 or weight.ndim != 3:
+        raise ValueError("expected INT8 inputs [capacity, 5120] and grouped N32 weights")
+    capacity, experts = inputs.shape[0], weight.shape[0]
+    if not 1 <= experts <= 64 or not math.isfinite(activation_limit) or activation_limit <= 0:
+        raise ValueError("expected 1 to 64 experts and a finite positive activation limit")
+    expected = (
+        (inputs, torch.int8, ((capacity, 5120),)),
+        (weight, torch.int32, ((experts, 4608, 640),)),
+        (input_scale, torch.float32, ((capacity,), (capacity, 1))),
+        (weight_scale, torch.float32, ((experts, 4608), (experts, 4608, 1))),
+        (expert_offsets, torch.int32, ((experts + 1,),)),
+        (silu_table, torch.int16, ((65536,),)),
+        (activated, torch.bfloat16, ((capacity, 2304),)),
+        (partial_amax, torch.float32, ((capacity, 9),)),
+        (outputs, torch.int8, ((capacity, 2304),)),
+        (output_scale, torch.float32, ((capacity,), (capacity, 1))),
+    )
+    if any(t.dtype != dtype or t.shape not in shapes or t.device != device or not t.is_contiguous()
+           for t, dtype, shapes in expected):
+        raise ValueError("invalid tensor shape, dtype, layout or device for Prefill W4A8 gate/up SwiGLU")
+    if any(t.data_ptr() % 16 for t in (inputs, weight, activated)) or outputs.data_ptr() % 4:
+        raise ValueError("misaligned Prefill W4A8 gate/up SwiGLU tensors")
+    if capacity:
+        launch(
+            "w4a8_n32", "humming_prefill_gate_up_swiglu", "ppppppppppiif", device,
+            inputs, weight, input_scale, weight_scale, activated, expert_offsets, silu_table,
+            partial_amax, outputs, output_scale, capacity, experts, activation_limit,
+        )
 
 
 @register_op("humming::hip_w4a8_out", mutates_args=["outputs"])
