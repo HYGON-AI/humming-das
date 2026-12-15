@@ -500,3 +500,23 @@ def test_w4a16_dual_arch_heuristics_and_group_sizes():
         assert len(cfgs) >= 3
         assert cfgs[0][0] == 0 and cfgs[-1][1] == 1 << 30
 
+
+@pytest.mark.parametrize(
+    "m, groups, n, k, cus, expected",
+    [
+        (40, 1, 3328, 1792, 80, W8A8ScheduleId.W8_PROJECT_SPLITK),
+        (64, 1, 4096, 2048, 80, W8A8ScheduleId.W8_PROJECT_SPLITK),
+        (49, 8, 512, 2048, 80, W8A8ScheduleId.W8_PROJECT_SPLITK),
+        (49, 8, 1024, 4096, 80, W8A8ScheduleId.W8_PROJECT_ROWS),
+        (49, 8, 512, 1280, 80, W8A8ScheduleId.W8_PROJECT_ROWS),
+        (8, 1, 131072, 4096, 80, W8A8ScheduleId.W8_PROJECT_WIDE),
+        (40, 1, 131072, 4096, 96, W8A8ScheduleId.W8_PROJECT_ROWS),
+        (128, 1, 131072, 4096, 80, W8A8ScheduleId.W8_PROJECT),
+    ],
+)
+def test_gfx936_projection_grid(m, groups, n, k, cus, expected):
+    schedule, _ = Gfx936Heuristics.select_w8a8_n32_schedule(
+        gemm_type="dense" if groups == 1 else "grouped_strided",
+        experts=groups, n=n, k=k, rows=m * groups, cu_count=cus,
+    )
+    assert schedule == expected
