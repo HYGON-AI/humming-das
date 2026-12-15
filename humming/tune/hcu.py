@@ -824,8 +824,17 @@ def _n32_schedule_spec(schedule_id: W4A8ScheduleId, m: int, n: int, k: int) -> W
     """Describe the actual launch tile for adaptive INT8 projection schedules."""
     spec = W4A8_SCHEDULE_SPECS[schedule_id]
     if schedule_id == W8A8ScheduleId.W8_PROJECT_SPLITK:
-        tiles = min(3, max(1, (m + 15) // 16))
-        waves = 8 if tiles == 1 and n <= 2048 else 4
+        tiles = max(1, (m + 15) // 16) if m <= 64 else 3
+        panels = n // 32
+        cus = Gfx936Heuristics.default_cu_count
+        power_of_two_k = (k & (k - 1)) == 0
+        waves = 4
+        if tiles == 1 and n <= 2048:
+            waves = 8
+        if tiles <= 2 and panels < cus and k >= 2048 and power_of_two_k:
+            waves = 8
+        if 32 < m <= 64 and panels >= 2 * cus and power_of_two_k:
+            waves = 2
         return dataclasses.replace(spec, block_m=16 * tiles, n_waves=waves, smem_bytes=2048 * tiles * (waves - 1))
     if schedule_id == W8A8ScheduleId.W8_PROJECT_VOCAB and k == 256:
         return dataclasses.replace(spec, group_n=(n + 255) // 256, use_stream_weights=False)
@@ -2203,9 +2212,22 @@ class HCUHeuristics(DeviceHeuristics):
 
         cu_count = max(1, cu_count or cls.default_cu_count)
         dense = gemm_type == "dense"
-        projection = gemm_type == "grouped_strided" or (dense and (n, k) in _GFX936_W8_DENSE)
-        if projection and cls.hip_arch == "gfx936" and bf16_output and not is_fp8:
+        strided = gemm_type == "grouped_strided"
+        projection = cls.hip_arch == "gfx936" and bf16_output and not is_fp8
+        if projection and (dense or strided):
             m = rows if dense else rows // experts
+            # Limit new dense candidates to the aligned projection ABI. A wide
+            # CTA covers 512 columns and needs several waves of CTAs per CU.
+            aligned = n % 256 == 0 and k % 256 == 0 and n * k < (1 << 31)
+            if dense and aligned and 0 < m <= 64 and n % 512 == 0 and n // 512 >= 3 * cu_count:
+                return int(W8A8ScheduleId.W8_PROJECT_WIDE), 0
+            # Count the independent N32 panels across groups. Interleaved rows
+            # with irregular K keep the existing ROWS crossover at M=48.
+            panels = (n // 32) * (experts if strided else 1)
+            use_buffer = dense or (k & (k - 1)) == 0
+            if aligned and use_buffer and 32 < m <= 64 and panels <= 2 * cu_count:
+                return int(W8A8ScheduleId.W8_PROJECT_SPLITK), 0
+        if projection and (strided or (dense and (n, k) in _GFX936_W8_DENSE)):
             if dense and (n, k) in _GFX936_W8_PARTIAL_N:
                 if k == 5120 or (k == 256 and m > 96):
                     return int(W8A8ScheduleId.W8_PROJECT_VOCAB), 0
