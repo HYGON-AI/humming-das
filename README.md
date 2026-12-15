@@ -64,6 +64,8 @@ python -m pytest -q tests/kernels/humming/test_hip_w4a8.py tests/kernels/humming
 
 For pull requests targeting `main`, a collaborator reviews the current commit and adds `ready-hcu` to start the HCU wheel build. After a new push, review the new commit, remove the existing label, and add it again.
 
+For reproducible FP8 W8A8, INT8 W8A8, and W4A16 accuracy, kernel, MoE, and serving measurements, see the [quantized GEMM evaluation strategy](docs/quantized_gemm_evaluation_strategy.md).
+
 ## Upstream Attribution
 
 | Item | Upstream baseline |
