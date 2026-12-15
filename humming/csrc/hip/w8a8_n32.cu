@@ -1837,7 +1837,8 @@ void kernel_slider_bm256_2x4_w8(
 // ============================================================================
 // 6. Small-M In-CTA Split-K Kernels (Dense, Masked and Strided Projections)
 // ============================================================================
-template <int FMT, typename Out, int M_TILES, bool PROJECT = false, int Batch = 2, int Splits = 4>
+template <int FMT, typename Out, int M_TILES, bool PROJECT = false, int Batch = 2, int Splits = 4,
+          bool BufferA = false>
 __global__ __launch_bounds__(64 * Splits, 4)
 void dense_splitk_w8_kernel(
     const uint8_t* __restrict__ input,
@@ -1848,7 +1849,7 @@ void dense_splitk_w8_kernel(
     int rows, int n, int k) {
   using Trait = W8Fmt<FMT>;
   using Acc = typename Trait::Acc;
-  static_assert(Splits == 4 || Splits == 8);
+  static_assert(Splits == 4 || Splits == 8 || (PROJECT && Splits == 2));
   constexpr int BM = M_TILES * 16;
   const int group = PROJECT ? int(blockIdx.y) : 0;
   const int step = PROJECT ? int(gridDim.y) : 1;
@@ -1873,12 +1874,35 @@ void dense_splitk_w8_kernel(
   extern __shared__ N32Word red_lds[];
   N32Word br = w8_rsrc_b<0x00800000u>(weight);
 
+  // Projection CTAs use one bounded A resource. Keep the physical row pitch
+  // in the byte offsets, including for interleaved groups. The descriptor
+  // uses power-of-two records dividing K (its stride field is 14 bits).
+  static_assert(!BufferA || PROJECT);
+  N32Word ar;
+  uint32_t a_offsets[M_TILES];
   const W8Reg16* act_ptrs[M_TILES];
+  if constexpr (BufferA) {
+    const auto* a_base = input + (int64_t(m_base) * step + group) * k;
+    const int record = min(k & -k, 8192);
+    ar = w8_rsrc_a(a_base, record, uint32_t(m_valid - 1) * step * k + k);
+  }
 #pragma unroll
   for (int mi = 0; mi < M_TILES; ++mi) {
-    int rr = min(mi * 16 + r, m_valid - 1);
-    act_ptrs[mi] = reinterpret_cast<const W8Reg16*>(input + (int64_t(m_base + rr) * step + group) * k) + g;
+    const int rr = min(mi * 16 + r, m_valid - 1);
+    if constexpr (BufferA) {
+      a_offsets[mi] = uint32_t(rr) * step * k + g * 16;
+    } else {
+      act_ptrs[mi] = reinterpret_cast<const W8Reg16*>(input + (int64_t(m_base + rr) * step + group) * k) + g;
+    }
   }
+  auto load_a = [&](W8Reg16& dst, int mi, int h) {
+    if constexpr (BufferA) {
+      asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen"
+                   : "=v"(dst.u4) : "v"(a_offsets[mi]), "s"(ar), "s"(uint32_t(h * 64)) : "memory");
+    } else {
+      dst = act_ptrs[mi][h * 4];
+    }
+  };
 
   Acc acc[M_TILES][2];
 #pragma unroll
@@ -1894,12 +1918,15 @@ void dense_splitk_w8_kernel(
     W8Reg16 xv[Batch][M_TILES];
 #pragma unroll
     for (int j = 0; j < Batch; ++j) {
-      const int h = base + j * Splits + wave;
+      int h = base + j * Splits + wave;
+      // Two-wave CTAs are selected only for power-of-two K with no tail.
+      // Rotate both operands together to spread concurrent reads across K.
+      if constexpr (PROJECT && Splits == 2) h = (h + 2 * nt) & (chunks - 1);
       const uint32_t soff = b_nt_bytes + uint32_t(h) * b_k_stride;
       w8_load_b<1>(wv[j], b_lane, br, soff);
 #pragma unroll
       for (int mi = 0; mi < M_TILES; ++mi) {
-        xv[j][mi] = act_ptrs[mi][h * 4];
+        load_a(xv[j][mi], mi, h);
       }
     }
     wait_w8_loads<0>();
@@ -1924,7 +1951,7 @@ void dense_splitk_w8_kernel(
       w8_load_b<1>(wv, b_lane, br, soff);
 #pragma unroll
       for (int mi = 0; mi < M_TILES; ++mi) {
-        xv[mi] = act_ptrs[mi][h * 4];
+        load_a(xv[mi], mi, h);
       }
       wait_w8_loads<0>();
 #pragma unroll
@@ -2883,14 +2910,25 @@ void w8_project_short_k(const uint8_t* __restrict__ a, const N32Word* __restrict
   __builtin_memcpy(out + int64_t(row) * n + col, &packed, sizeof(packed));
 }
 
-template <int M_TILES, int BATCH, int SPLITS = 4>
+template <int M_TILES, int BATCH, int SPLITS = 4, bool BUFFER_A = false>
 int launch_project_splitk(const uint8_t* a, const N32Word* b, const float* sa, const float* sb,
                           hip_bfloat16* out, int m, int groups, int n, int k, hipStream_t stream) {
   constexpr int BM = M_TILES * 16;
   const dim3 grid((n / 32) * ((m + BM - 1) / BM), groups);
-  dense_splitk_w8_kernel<0, hip_bfloat16, M_TILES, true, BATCH, SPLITS>
+  dense_splitk_w8_kernel<0, hip_bfloat16, M_TILES, true, BATCH, SPLITS, BUFFER_A>
       <<<grid, 64 * SPLITS, 2048 * (SPLITS - 1) * M_TILES, stream>>>(a, b, sa, sb, out, m, n, k);
   return hipGetLastError();
+}
+
+// Narrow grids need two batches in flight. With enough independent N tiles,
+// trade fewer concurrent loads for lower register and reduction pressure.
+template <int MT>
+int launch_project_buffered(const uint8_t* a, const N32Word* b, const float* sa, const float* sb,
+                            hip_bfloat16* out, int m, int groups, int n, int k, bool narrow, bool stagger,
+                            hipStream_t stream) {
+  if (narrow) return launch_project_splitk<MT, 2, 4, true>(a, b, sa, sb, out, m, groups, n, k, stream);
+  if (stagger) return launch_project_splitk<MT, 1, 2, true>(a, b, sa, sb, out, m, groups, n, k, stream);
+  return launch_project_splitk<MT, 1, 4, true>(a, b, sa, sb, out, m, groups, n, k, stream);
 }
 
 int launch_project_w8(const uint8_t* a, const N32Word* b, const float* sa, const float* sb,
@@ -2923,8 +2961,14 @@ int launch_project_w8(const uint8_t* a, const N32Word* b, const float* sa, const
     return hipGetLastError();
   }
   if (schedule == kProjectSplitK) {
-    // Fewer than 80 N32 tiles: expose more parallel K reads per CTA.
-    if (m <= 16 && n * groups <= 2048) {
+    const int tiles = (n / 32) * groups;
+    const bool narrow = tiles < kDefaultW8CUs;
+    const bool power_of_two_k = (k & (k - 1)) == 0;
+    if (groups == 1 && narrow && k >= 2048 && power_of_two_k) {
+      if (m <= 16) return launch_project_splitk<1, 2, 8, true>(a, b, sa, sb, out, m, groups, n, k, stream);
+      if (m <= 32) return launch_project_splitk<2, 2, 8, true>(a, b, sa, sb, out, m, groups, n, k, stream);
+    }
+    if (m <= 16 && tiles <= 64) {
       return launch_project_splitk<1, 4, 8>(a, b, sa, sb, out, m, groups, n, k, stream);
     }
     // Keep two panels in flight on the five-panel indexer Q reduction.
@@ -2933,6 +2977,12 @@ int launch_project_w8(const uint8_t* a, const N32Word* b, const float* sa, const
     }
     if (m <= 16) return launch_project_splitk<1, 4>(a, b, sa, sb, out, m, groups, n, k, stream);
     if (m <= 32) return launch_project_splitk<2, 2>(a, b, sa, sb, out, m, groups, n, k, stream);
+    // Interleaved rows with irregular K favor the original flat loads.
+    if (m <= 64 && (groups == 1 || power_of_two_k)) {
+      const bool stagger = power_of_two_k && tiles >= 2 * kDefaultW8CUs;
+      if (m <= 48) return launch_project_buffered<3>(a, b, sa, sb, out, m, groups, n, k, narrow, stagger, stream);
+      return launch_project_buffered<4>(a, b, sa, sb, out, m, groups, n, k, narrow, stagger, stream);
+    }
     return launch_project_splitk<3, 2>(a, b, sa, sb, out, m, groups, n, k, stream);
   }
   if (schedule == kProjectRows) {

@@ -367,3 +367,34 @@ def test_hip_w8a8_fp8_arch_behavior():
     out_l = layer_f(qa_l, input_scale=sa_l.unsqueeze(-1))
     ref_l = ((qa_l.float() @ qb_l.float().t()) * sa_l.unsqueeze(-1) * sb_l.unsqueeze(0)).bfloat16()
     assert _cosine(out_l, ref_l) > 0.9995
+
+
+@pytest.mark.parametrize(
+    "m, groups, n, k",
+    [
+        (8, 1, 512, 4096),
+        (20, 1, 1280, 4096),
+        (20, 8, 256, 1024),
+        (33, 1, 3328, 1792),
+        (40, 8, 1024, 4096),
+        (48, 1, 1792, 4096),
+        (49, 8, 512, 1280),
+        (64, 1, 5120, 2048),
+    ],
+)
+def test_gfx936_projection_splitk_exact(m, groups, n, k):
+    if _arch() != "gfx936":
+        pytest.skip("gfx936 INT8 projection")
+    gen = torch.Generator(device="cuda").manual_seed(701)
+    a = torch.randint(-128, 128, (m, groups, k), device="cuda", dtype=torch.int8, generator=gen)
+    w = torch.randint(-128, 128, (groups, n, k), device="cuda", dtype=torch.int8, generator=gen)
+    sa = torch.rand((m, groups), device="cuda", generator=gen)
+    sb = torch.rand((groups, n), device="cuda", generator=gen)
+    padded = F.pad(a, (0, 0, 0, 0, 0, -m % 32))
+    acc = torch.stack([torch._int_mm(padded[:, i].contiguous(), w[i].t())[:m] for i in range(groups)], dim=1)
+    ref = (acc.float() * (sa.unsqueeze(-1) * sb)).bfloat16()
+    if groups == 1:
+        result = hip_w8a8_gemm(a[:, 0], pack_w8a8_n32(w[0]), sa, sb[0], gemm_type="dense")
+    else:
+        result = hip_w8a8_gemm(a, pack_w8a8_n32(w), sa, sb, gemm_type="grouped_strided")
+    assert torch.equal(result.view(torch.int16).reshape_as(ref), ref.view(torch.int16))
