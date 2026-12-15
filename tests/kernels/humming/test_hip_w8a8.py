@@ -57,6 +57,16 @@ def _make_quant_tensors(shape_a, shape_b, dtype_a, dtype_b, seed=17):
     return qa, sa, qb, sb
 
 
+@pytest.mark.parametrize("shape", [(128, 256), (3, 128, 256)])
+@pytest.mark.parametrize("canonical", [False, True])
+def test_cpu_n32_pack_matches_gpu(shape, canonical):
+    signed = torch.randint(-128, 128, shape, device="cuda", dtype=torch.int8)
+    weight = _pack_canonical_u8(signed) if canonical else signed
+    expected = pack_w8a8_n32(weight, canonical_offset_binary=canonical)
+    actual = pack_w8a8_n32(weight.cpu(), canonical_offset_binary=canonical)
+    torch.testing.assert_close(actual, expected.cpu(), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("m", [0, 1, 7, 33, 140, 280])
 def test_hip_w8a8_dense_schedules_and_formats(m, out_dtype):
@@ -83,7 +93,7 @@ def test_hip_w8a8_dense_schedules_and_formats(m, out_dtype):
         assert _cosine(out, ref) > 0.9998
 
     # All dense schedules
-    for sid in (1, 2, 3, 4, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20, 21, 22, 23):
+    for sid in (1, 2, 3, 4, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20, 21, 22, 23, 33, 34, 35):
         out_s = hip_w8a8_gemm(
             qa, qw_n32, sa, sb, gemm_type="dense", output_dtype=out_dtype, schedule_id=sid
         )
@@ -115,7 +125,7 @@ def test_hip_w8a8_grouped_masked_arbitrary_experts_and_schedules(experts, n, k, 
     counts = torch.tensor(counts_list, dtype=torch.int32, device="cuda")
 
     scheds = (
-        [0, 1, 2, 3, 4, 5, 7, 8, 10, 11, 12, 14, 15, 16, 17, 19, 23]
+        [0, 1, 2, 3, 4, 5, 7, 8, 10, 11, 12, 14, 15, 16, 17, 19, 23, 33, 34, 35]
         if experts == 8
         else [0, 4, 7, 8, 16]
     )
@@ -152,7 +162,7 @@ def test_hip_w8a8_grouped_contiguous_schedules(offset_dtype):
         if ed > s:
             ref[s:ed] = ((qa[s:ed].float() @ qb[e].float().t()) * sa[s:ed].unsqueeze(-1) * sb[e].unsqueeze(0)).bfloat16()
 
-    for sid in (0, 1, 2, 3, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20, 21, 22, 23):
+    for sid in (0, 1, 2, 3, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20, 21, 22, 23, 33, 34, 35):
         out = hip_w8a8_gemm(
             qa, qw, sa, sb,
             expert_layout=offsets,
@@ -347,6 +357,33 @@ def test_hip_w8a8_fp8_arch_behavior():
                 ref_e = ((qa_m[e, :c].float() @ qb_m[e].float().t()) * sa_m[e, :c].unsqueeze(-1) * sb_m[e].unsqueeze(0)).bfloat16()
                 assert _cosine(out_m[e, :c], ref_e) > 0.9995
 
+    for m, n, k in ((140, 512, 256), (37, 512, 192), (37, 256, 192)):
+        qa, sa, qb, sb = _make_quant_tensors(
+            (m, k), (n, k), torch.float8_e4m3fn, torch.float8_e4m3fn, seed=710 + m + n + k
+        )
+        qw = pack_w8a8_n32(qb)
+        ref = ((qa.float() @ qb.float().t()) * sa.unsqueeze(-1) * sb.unsqueeze(0)).bfloat16()
+        for schedule_id in (23, 33, 34, 35):
+            out = hip_w8a8_gemm(
+                qa, qw, sa, sb, gemm_type="dense", weight_dtype=torch.float8_e4m3fn, schedule_id=schedule_id
+            )
+            assert _cosine(out, ref) > 0.9995, f"fp8 m={m} n={n} k={k} sid={schedule_id} failed"
+
+    m, n, k = 140, 512, 128
+    qa, sa, qb, sb = _make_quant_tensors(
+        (m, k), (n, k), torch.float8_e4m3fn, torch.float8_e4m3fn, seed=710 + m + n + k
+    )
+    qw = pack_w8a8_n32(qb)
+    ref = (qa.float() @ qb.float().t()) * sa.unsqueeze(-1) * sb.unsqueeze(0)
+    for output_dtype in (torch.bfloat16, torch.float16):
+        expected = ref.to(output_dtype)
+        for schedule_id in (34, 35):
+            out = hip_w8a8_gemm(
+                qa, qw, sa, sb, gemm_type="dense", weight_dtype=torch.float8_e4m3fn,
+                output_dtype=output_dtype, schedule_id=schedule_id,
+            )
+            assert _cosine(out, expected) > 0.9995, f"fp8 k=128 dtype={output_dtype} sid={schedule_id} failed"
+
     # HummingLayer FP8 E4M3 end-to-end on gfx938
     qa_l, sa_l, qb_l, sb_l = _make_quant_tensors((48, 256), (512, 256), torch.float8_e4m3fn, torch.float8_e4m3fn, seed=709)
     layer_f = HummingLayer(
@@ -360,3 +397,34 @@ def test_hip_w8a8_fp8_arch_behavior():
     out_l = layer_f(qa_l, input_scale=sa_l.unsqueeze(-1))
     ref_l = ((qa_l.float() @ qb_l.float().t()) * sa_l.unsqueeze(-1) * sb_l.unsqueeze(0)).bfloat16()
     assert _cosine(out_l, ref_l) > 0.9995
+
+
+@pytest.mark.parametrize(
+    "m, groups, n, k",
+    [
+        (8, 1, 512, 4096),
+        (20, 1, 1280, 4096),
+        (20, 8, 256, 1024),
+        (33, 1, 3328, 1792),
+        (40, 8, 1024, 4096),
+        (48, 1, 1792, 4096),
+        (49, 8, 512, 1280),
+        (64, 1, 5120, 2048),
+    ],
+)
+def test_gfx936_projection_splitk_exact(m, groups, n, k):
+    if _arch() != "gfx936":
+        pytest.skip("gfx936 INT8 projection")
+    gen = torch.Generator(device="cuda").manual_seed(701)
+    a = torch.randint(-128, 128, (m, groups, k), device="cuda", dtype=torch.int8, generator=gen)
+    w = torch.randint(-128, 128, (groups, n, k), device="cuda", dtype=torch.int8, generator=gen)
+    sa = torch.rand((m, groups), device="cuda", generator=gen)
+    sb = torch.rand((groups, n), device="cuda", generator=gen)
+    padded = F.pad(a, (0, 0, 0, 0, 0, -m % 32))
+    acc = torch.stack([torch._int_mm(padded[:, i].contiguous(), w[i].t())[:m] for i in range(groups)], dim=1)
+    ref = (acc.float() * (sa.unsqueeze(-1) * sb)).bfloat16()
+    if groups == 1:
+        result = hip_w8a8_gemm(a[:, 0], pack_w8a8_n32(w[0]), sa, sb[0], gemm_type="dense")
+    else:
+        result = hip_w8a8_gemm(a, pack_w8a8_n32(w), sa, sb, gemm_type="grouped_strided")
+    assert torch.equal(result.view(torch.int16).reshape_as(ref), ref.view(torch.int16))

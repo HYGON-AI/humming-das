@@ -11,6 +11,7 @@ from humming.tune.hcu import (
     Gfx938Heuristics,
     Gfx946Heuristics,
     W4A8ScheduleId,
+    W8A8ScheduleId,
     hcu_heuristics_map,
 )
 
@@ -292,8 +293,6 @@ def test_gfx936_w8a8_q_gemv_schedule(monkeypatch):
 
 
 def test_w8a8_dual_arch_heuristics_and_fp8_gating():
-    from humming.tune.hcu import W8A8ScheduleId
-
     # Pure INT8 on gfx936; INT8 + native FP8 on gfx938
     assert Gfx936Heuristics.supports_w8a8_n32(48, 4608, 5120, is_fp8=False)
     assert not Gfx936Heuristics.supports_w8a8_n32(48, 4608, 5120, is_fp8=True)
@@ -351,6 +350,107 @@ def test_w8a8_dual_arch_heuristics_and_fp8_gating():
     cfgs_938 = Gfx938Heuristics.get_configs(lc_fp8, gemm_type=GemmType.GROUPED_CONTIGUOUS)
     assert len(cfgs_938) >= 3
     assert cfgs_938[0][0] == 0 and cfgs_938[-1][1] == 1 << 30
+
+
+@pytest.mark.parametrize(
+    ("experts", "n", "k", "expected"),
+    [
+        (48, 4608, 5120, ((7, 256), (7, 384), (7, 384), (3, 256), (8, 256))),
+        (48, 5120, 2304, ((5, 384), (5, 384), (5, 256), (5, 384), (2, 192))),
+        (16, 4608, 5120, ((5, 256), (5, 256), (5, 256), (7, 384), (8, 384))),
+        (16, 5120, 2304, ((7, 512), (5, 384), (5, 256), (7, 384), (1, 192))),
+        (32, 4096, 6144, ((5, 384), (2, 384), (2, 256), (8, 384), (5, 384))),
+        (32, 6144, 2048, ((7, 512), (7, 512), (7, 384), (5, 384), (3, 192))),
+    ],
+)
+def test_gfx938_fp8_decode_masked_schedules(experts, n, k, expected):
+    for m_per_expert, expected_selection in zip((1, 2, 3, 6, 12), expected, strict=True):
+        selected = Gfx938Heuristics.select_w8a8_n32_schedule(
+            gemm_type="grouped_masked",
+            experts=experts,
+            n=n,
+            k=k,
+            rows=experts * m_per_expert,
+            valid_shape_m=experts * m_per_expert,
+            cu_count=64,
+            is_fp8=True,
+        )
+        assert selected == expected_selection
+
+
+@pytest.mark.parametrize(
+    ("experts", "n", "k", "expected"),
+    [
+        (48, 4608, 5120, W8A8ScheduleId.STATIC_BM128_NW8_BK128_GN2),
+        (48, 5120, 2304, W8A8ScheduleId.STATIC_BM128_NW8_BK128_GN2),
+        (16, 4608, 5120, W8A8ScheduleId.STATIC_BM128_NW8_BK128_GN0),
+        (16, 5120, 2304, W8A8ScheduleId.STATIC_BM128_NW8_BK128_GN0),
+        (32, 4096, 6144, W8A8ScheduleId.STATIC_BM128_NW8_BK128_GN0),
+        (32, 6144, 2048, W8A8ScheduleId.STATIC_BM128_NW8_BK128_GN0),
+    ],
+)
+def test_gfx938_fp8_prefill_64k_contiguous_schedules(experts, n, k, expected):
+    for m_per_expert in (256, 1024, 2048):
+        selected = Gfx938Heuristics.select_w8a8_n32_schedule(
+            gemm_type="grouped_contiguous",
+            experts=experts,
+            n=n,
+            k=k,
+            rows=experts * m_per_expert,
+            valid_shape_m=experts * m_per_expert,
+            cu_count=64,
+            is_fp8=True,
+        )
+        assert selected == (int(expected), 0)
+
+
+def test_gfx938_fp8_dense_bk128_schedules():
+    fp8_cases = (
+        (4096, 6144, 1024, W8A8ScheduleId.STATIC_BM128_NW4_GN4),
+        (4096, 6144, 2048, W8A8ScheduleId.STATIC_BM128_NW8_BK128_GN0),
+        (5120, 2304, 1024, W8A8ScheduleId.STATIC_BM128_NW4_GN4),
+        (5120, 2304, 2048, W8A8ScheduleId.STATIC_BM128_NW4_GN4),
+        (5120, 2304, 4096, W8A8ScheduleId.STATIC_BM128_NW8_BK128_GN0),
+        (5120, 2304, 8192, W8A8ScheduleId.STATIC_BM128_NW8_BK128_GN0),
+        (6144, 2048, 1024, W8A8ScheduleId.STATIC_BM128_NW4_GN4),
+        (6144, 2048, 2048, W8A8ScheduleId.STATIC_BM128_NW8_BK128_GN0),
+        (4608, 5120, 4096, W8A8ScheduleId.STATIC_BM128_NW4_GN4),
+        (4608, 5120, 8192, W8A8ScheduleId.STATIC_BM128_NW8_BK128_GN0),
+    )
+    for n, k, m, expected in fp8_cases:
+        selected = Gfx938Heuristics.select_w8a8_n32_schedule(
+            gemm_type="dense", experts=1, n=n, k=k, rows=m, cu_count=64, is_fp8=True
+        )
+        assert selected == (int(expected), 0)
+
+    int8_dense_cases = (
+        (4608, 5120, 8192, W8A8ScheduleId.STATIC_BM128_NW4_GN2),
+        (4096, 6144, 2048, W8A8ScheduleId.STATIC_BM128_NW4_GN4),
+        (6144, 2048, 2048, W8A8ScheduleId.STATIC_BM128_NW4_GN1),
+    )
+    for n, k, m, expected in int8_dense_cases:
+        selected = Gfx938Heuristics.select_w8a8_n32_schedule(
+            gemm_type="dense", experts=1, n=n, k=k, rows=m, cu_count=64, is_fp8=False
+        )
+        assert selected == (int(expected), 0)
+
+    int8_contiguous_cases = (
+        (48, 4608, 5120, 256, W8A8ScheduleId.STATIC_BM128_NW4_GN1),
+        (16, 4608, 5120, 256, W8A8ScheduleId.STATIC_BM128_NW4_GN2),
+        (32, 4096, 6144, 1024, W8A8ScheduleId.STATIC_BM128_NW4_GN0),
+    )
+    for experts, n, k, m_per_expert, expected in int8_contiguous_cases:
+        selected = Gfx938Heuristics.select_w8a8_n32_schedule(
+            gemm_type="grouped_contiguous",
+            experts=experts,
+            n=n,
+            k=k,
+            rows=experts * m_per_expert,
+            valid_shape_m=experts * m_per_expert,
+            cu_count=64,
+            is_fp8=False,
+        )
+        assert selected == (int(expected), 0)
 
 
 def test_w4a16_dual_arch_heuristics_and_group_sizes():
@@ -419,3 +519,23 @@ def test_w4a16_dual_arch_heuristics_and_group_sizes():
         assert len(cfgs) >= 3
         assert cfgs[0][0] == 0 and cfgs[-1][1] == 1 << 30
 
+
+@pytest.mark.parametrize(
+    "m, groups, n, k, cus, expected",
+    [
+        (40, 1, 3328, 1792, 80, W8A8ScheduleId.W8_PROJECT_SPLITK),
+        (64, 1, 4096, 2048, 80, W8A8ScheduleId.W8_PROJECT_SPLITK),
+        (49, 8, 512, 2048, 80, W8A8ScheduleId.W8_PROJECT_SPLITK),
+        (49, 8, 1024, 4096, 80, W8A8ScheduleId.W8_PROJECT_ROWS),
+        (49, 8, 512, 1280, 80, W8A8ScheduleId.W8_PROJECT_ROWS),
+        (8, 1, 131072, 4096, 80, W8A8ScheduleId.W8_PROJECT_WIDE),
+        (40, 1, 131072, 4096, 96, W8A8ScheduleId.W8_PROJECT_ROWS),
+        (128, 1, 131072, 4096, 80, W8A8ScheduleId.W8_PROJECT),
+    ],
+)
+def test_gfx936_projection_grid(m, groups, n, k, cus, expected):
+    schedule, _ = Gfx936Heuristics.select_w8a8_n32_schedule(
+        gemm_type="dense" if groups == 1 else "grouped_strided",
+        experts=groups, n=n, k=k, rows=m * groups, cu_count=cus,
+    )
+    assert schedule == expected
