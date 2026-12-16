@@ -18,6 +18,7 @@ from humming.tune.candidate import (
     TuningDecision,
     TuningProblem,
 )
+from humming.tune.workload_policy import schedule as workload_schedule
 
 
 class W4A8ScheduleId(IntEnum):
@@ -57,6 +58,7 @@ class W4A8ScheduleId(IntEnum):
     STATIC_BM128_NW8_GN2 = 33
     STATIC_BM128_NW8_BK128_GN0 = 34
     STATIC_BM128_NW8_BK128_GN2 = 35
+    W8_PROJECT_GEMV = 36
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -357,6 +359,9 @@ W4A8_SCHEDULE_SPECS: dict[W4A8ScheduleId, W4A8ScheduleSpec] = {
         n_waves=8,
         group_n=2,
         smem_bytes=32768,
+    ),
+    W4A8ScheduleId.W8_PROJECT_GEMV: W4A8ScheduleSpec(
+        W4A8ScheduleId.W8_PROJECT_GEMV, "w8_project_gemv", 2, 256, 64, n_waves=8, smem_bytes=0,
     ),
     W4A8ScheduleId.INDEXED_SLIDER_NW4: W4A8ScheduleSpec(
         schedule_id=W4A8ScheduleId.INDEXED_SLIDER_NW4,
@@ -2050,6 +2055,11 @@ class HCUHeuristics(DeviceHeuristics):
             return int(W4A8ScheduleId.AUTO), 0
 
         cu_count = max(1, cu_count or cls.default_cu_count)
+        tuned = workload_schedule(
+            "moe", cls.hip_arch, gemm_type, experts, n, k, rows, valid_shape_m, cu_count
+        )
+        if tuned is not None:
+            return tuned
         if gemm_type == "indexed":
             sched_id, ctas_per_cu = cls._lookup_indexed_policy(experts, n, k, rows, block_size, cu_count)
             return int(sched_id), ctas_per_cu
@@ -2288,11 +2298,19 @@ class HCUHeuristics(DeviceHeuristics):
             return int(W8A8ScheduleId.AUTO), 0
 
         cu_count = max(1, cu_count or cls.default_cu_count)
+        if gemm_type == "dense" and bf16_output and not is_fp8:
+            tuned = workload_schedule(
+                "dense", cls.hip_arch, gemm_type, experts, n, k, rows, valid_shape_m, cu_count
+            )
+            if tuned is not None:
+                return tuned
         dense = gemm_type == "dense"
         strided = gemm_type == "grouped_strided"
         projection = cls.hip_arch == "gfx936" and bf16_output and not is_fp8
         if projection and (dense or strided):
             m = rows if dense else rows // experts
+            if dense and cu_count == 80 and 1 <= m <= 2 and (n, k) == (32768, 1280):
+                return int(W8A8ScheduleId.W8_PROJECT_GEMV), 0
             # Limit new dense candidates to the aligned projection ABI. A wide
             # CTA covers 512 columns and needs several waves of CTAs per CU.
             aligned = n % 256 == 0 and k % 256 == 0 and n * k < (1 << 31)
@@ -2587,6 +2605,8 @@ class HCUHeuristics(DeviceHeuristics):
             raw_bounds = [16, 32, 64, 128, 512, 2048]
             if is_w8 and cls.hip_arch == "gfx936" and (n, k) in _GFX936_W8_DENSE:
                 raw_bounds.extend((48, 96))
+                if (n, k) == (32768, 1280) and layer_config.c_dtype == dtypes.bfloat16 and not w8_fp8:
+                    raw_bounds.append(2)
         else:
             raw_bounds = [m * experts for m in (4, 8, 16, 24, 32, 64, 96, 128, 192, 256, 448)]
         if limit > 0:
@@ -2834,7 +2854,9 @@ class HCUHeuristics(DeviceHeuristics):
         )
         family = "hcu_w4a8_n32" if sched_id != W4A8ScheduleId.AUTO else "hcu_mmac"
         is_w8_projection = W8A8ScheduleId.W8_PROJECT <= sched_id <= W8A8ScheduleId.W8_PROJECT_PERSISTENT
-        if is_w8_projection or sched_id in (W8A8ScheduleId.W8_PROJECT_VOCAB, W8A8ScheduleId.W8_PROJECT_SHORT_K):
+        if is_w8_projection or sched_id in (
+            W8A8ScheduleId.W8_PROJECT_VOCAB, W8A8ScheduleId.W8_PROJECT_SHORT_K, W8A8ScheduleId.W8_PROJECT_GEMV,
+        ):
             family = "hcu_w8a8_n32"
         reason = (
             f"arch={problem.device.name} cus={cus} gemm={resolved_gemm.value} "
