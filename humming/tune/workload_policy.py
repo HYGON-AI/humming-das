@@ -20,6 +20,10 @@ def schedule(kind, arch, mode, experts, n, k, rows, valid_m, cu):
     data = policy()
     if (arch, cu) != (data.get('arch'), data.get('cu')):
         return None
+    policies = data.get(kind)
+    if not isinstance(policies, dict):
+        return None
+
     if kind == 'dense':
         values = (n,k,rows)
     elif mode == 'grouped_contiguous':
@@ -28,7 +32,7 @@ def schedule(kind, arch, mode, experts, n, k, rows, valid_m, cu):
         values = (mode,experts,n,k,rows // experts)
     else:
         return None
-    selected = data[kind].get(':'.join(map(str,values)))
+    selected = policies.get(':'.join(map(str, values)))
     return tuple(selected) if selected else None
 
 

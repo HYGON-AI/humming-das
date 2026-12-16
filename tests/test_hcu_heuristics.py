@@ -6,6 +6,7 @@ import torch
 from humming import dtypes
 from humming.config import ComputeConfig, GemmType, LayerConfig
 from humming.testing.tuning import generate_heuristics_configs
+from humming.tune import workload_policy
 from humming.tune.hcu import (
     Gfx936Heuristics,
     Gfx938Heuristics,
@@ -30,6 +31,27 @@ def _make_w4a8_layer(*, experts: int = 64, n: int = 4096, k: int = 4096, arch: s
         bs_dtype=dtypes.float32,
         hip_arch=arch,
     )
+
+
+@pytest.mark.parametrize(
+    ("kind", "mode", "experts", "shape_key"),
+    [
+        ("dense", "dense", 1, "32768:1280:1"),
+        ("moe", "grouped_masked", 32, "grouped_masked:32:32768:1280:1"),
+    ],
+)
+def test_hcu_workload_policy_partial_config(monkeypatch, kind, mode, experts, shape_key):
+    data = {"arch": "gfx936", "cu": 80, "linear": {}}
+    monkeypatch.setattr(workload_policy, "policy", lambda: data)
+    args = (kind, "gfx936", mode, experts, 32768, 1280, experts, 0, 80)
+
+    assert workload_policy.schedule(*args) is None
+    for section in (None, [], {}):
+        data[kind] = section
+        assert workload_policy.schedule(*args) is None
+
+    data[kind] = {shape_key: [7, 160]}
+    assert workload_policy.schedule(*args) == (7, 160)
 
 
 def test_hcu_heuristics_registry_and_capabilities():
