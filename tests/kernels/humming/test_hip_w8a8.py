@@ -294,6 +294,36 @@ def test_gfx936_w8a8_odd_panel(m, k):
     assert torch.equal(result.view(torch.int16), ref.view(torch.int16))
 
 
+def test_gfx936_w8a8_q_gemv():
+    if _arch() != "gfx936" or torch.cuda.get_device_properties(0).multi_processor_count != 80:
+        pytest.skip("requires gfx936 with 80 CUs")
+    n, k = 32768, 1280
+    gen = torch.Generator(device="cuda").manual_seed(42)
+    a = torch.randint(-128, 128, (3, k), device="cuda", dtype=torch.int8, generator=gen)
+    w = torch.randint(-128, 128, (n, k), device="cuda", dtype=torch.int8, generator=gen)
+    sa = torch.rand((3, 1), device="cuda", generator=gen) * 0.01
+    sb = torch.rand(n, device="cuda", generator=gen) * 0.01
+    acc = torch._int_mm(F.pad(a, (0, 0, 0, 29)), w.t())[:3]
+    ref = (acc.float() * (sa * sb)).bfloat16()
+    packed = pack_w8a8_n32(w)
+    for m in (1, 2, 3):
+        guard = -1000
+        storage = torch.full((m * n + 2,), guard, device="cuda", dtype=torch.bfloat16)
+        out = storage[1:-1].view(m, n)
+        out.fill_(float("nan"))
+        hip_w8a8_gemm(a[:m], packed, sa[:m], sb, outputs=out)
+        assert torch.equal(out, ref[:m])
+        assert storage[0].item() == storage[-1].item() == guard
+
+    layer = HummingLayer(
+        n, k, {"dtype": "int8", "scale_dtype": "float32"}, {"dtype": "int8"}, torch_dtype=torch.bfloat16,
+    ).cuda()
+    layer.load_from_tensors({"weight": _pack_canonical_u8(w), "weight_scale": sb.unsqueeze(-1)})
+    layer.transform()
+    for m in (1, 2, 3):
+        assert torch.equal(layer(a[:m], input_scale=sa[:m]), ref[:m])
+
+
 def test_hip_w8a8_fp8_arch_behavior():
     arch = _arch()
     if arch == "gfx936":

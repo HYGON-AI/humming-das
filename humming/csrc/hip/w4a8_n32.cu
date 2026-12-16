@@ -604,13 +604,23 @@ __device__ __forceinline__ void prefill_read_a_lds(PrefillReg16 (&a_reg)[M_TILES
   __builtin_amdgcn_sched_barrier(0);
 }
 
-__device__ __forceinline__ void prefill_load_b_pair(N32Word* dst, uint32_t b_lane, N32Word br, uint32_t soff) {
-  asm volatile(
-      "buffer_load_dwordx4 %0, %2, %3, %4 offen offset:0\n\t"
-      "buffer_load_dwordx4 %1, %2, %3, %4 offen offset:1024\n"
-      : "=&v"(dst[0]), "=&v"(dst[1])
-      : "v"(b_lane), "s"(br), "s"(soff)
-      : "memory");
+template <bool PAIRED = false>
+__device__ __forceinline__ void prefill_load_b_pair(
+    N32Word* dst, uint32_t b_lane, N32Word br, uint32_t soff, uint32_t up_delta = 0) {
+  if constexpr (PAIRED) {
+    const uint32_t up_offset = soff + up_delta;
+    asm volatile(
+        "buffer_load_dwordx4 %0, %2, %3, %4 offen\n\t"
+        "buffer_load_dwordx4 %1, %2, %3, %5 offen\n"
+        : "=&v"(dst[0]), "=&v"(dst[1])
+        : "v"(b_lane), "s"(br), "s"(soff), "s"(up_offset) : "memory");
+  } else {
+    asm volatile(
+        "buffer_load_dwordx4 %0, %2, %3, %4 offen offset:0\n\t"
+        "buffer_load_dwordx4 %1, %2, %3, %4 offen offset:1024\n"
+        : "=&v"(dst[0]), "=&v"(dst[1])
+        : "v"(b_lane), "s"(br), "s"(soff) : "memory");
+  }
   __builtin_amdgcn_sched_barrier(0);
 }
 
@@ -652,7 +662,82 @@ __device__ __forceinline__ void prefill_mma_half(
   }
 }
 
-template <int N_WAVES, int M_TILES, int CUR, bool FIRST>
+constexpr int kGateWidth = 2304;
+constexpr int kGateUpWaves = 8;
+constexpr int kGateUpPartials = kGateWidth / (32 * kGateUpWaves);
+constexpr int kGateUpGemmSharedBytes = 16384;
+constexpr int kGateUpSharedBytes = kGateUpGemmSharedBytes + kGateUpWaves * 128 * sizeof(float);
+
+struct GateUpSwiGLU {
+  const uint16_t* silu;
+  float* partials;
+  float limit;
+};
+
+__device__ __forceinline__ uint16_t float_to_bf16_bits_n32(float f);
+__device__ __forceinline__ float bf16_bits_to_float_n32(uint16_t b);
+
+template <int M_TILES>
+__device__ __forceinline__ void store_gate_up_swiglu(
+    I32x4 (&acc)[M_TILES][4], const float* token_scales, const float* weight_scales,
+    uint16_t* output, GateUpSwiGLU epilogue, int expert, int m_start, int m_valid,
+    int block_n, int wave, int row, int column_group, uint8_t* smem) {
+  const int lane = int(threadIdx.x) & 63;
+  const int panel = block_n * kGateUpWaves + wave;
+  const int column = panel * 32 + column_group * 8;
+  const float* sb = weight_scales + int64_t(expert) * (2 * kGateWidth) + column;
+  float gate_scale[8], up_scale[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    gate_scale[i] = sb[i];
+    up_scale[i] = sb[kGateWidth + i];
+  }
+  const float rounded_limit = bf16_bits_to_float_n32(float_to_bf16_bits_n32(epilogue.limit));
+  // Keep the row-max exchange outside the GEMM's double-buffered input tiles.
+  float* maxima = reinterpret_cast<float*>(smem + kGateUpGemmSharedBytes);
+
+#pragma unroll
+  for (int mi = 0; mi < M_TILES; ++mi) {
+    const int local_row = mi * 16 + row;
+    float maximum = 0.0f;
+    if (local_row < m_valid) {
+      const int global_row = m_start + local_row;
+      const float scale = token_scales[global_row] * 0.0625f;
+      U16x8 activated;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float gate = float(acc[mi][i % 2][i / 2]) * scale * gate_scale[i];
+        const float up = float(acc[mi][2 + i % 2][i / 2]) * scale * up_scale[i];
+        const uint16_t gate_bits = float_to_bf16_bits_n32(gate);
+        const float up_bf16 = bf16_bits_to_float_n32(float_to_bf16_bits_n32(up));
+        const float clamped = up_bf16 < -epilogue.limit ? -rounded_limit :
+                              up_bf16 > epilogue.limit ? rounded_limit : up_bf16;
+        const float silu = bf16_bits_to_float_n32(epilogue.silu[gate_bits]);
+        const float value = silu * clamped;
+        activated[i] = isnan(value) ? uint16_t{0x7fc0} : float_to_bf16_bits_n32(value);
+        maximum = fmaxf(maximum, fabsf(bf16_bits_to_float_n32(activated[i])));
+      }
+      auto* dst = reinterpret_cast<U16x8*>(output + int64_t(global_row) * kGateWidth + column);
+      __builtin_nontemporal_store(activated, dst);
+    }
+    maximum = fmaxf(maximum, __shfl_xor(maximum, 16, 64));
+    maximum = fmaxf(maximum, __shfl_xor(maximum, 32, 64));
+    if (lane < 16 && local_row < m_valid) {
+      maxima[wave * (M_TILES * 16) + local_row] = maximum;
+    }
+  }
+  __syncthreads();
+  for (int local_row = int(threadIdx.x); local_row < m_valid; local_row += blockDim.x) {
+    float maximum = 0.0f;
+#pragma unroll
+    for (int wave_index = 0; wave_index < kGateUpWaves; ++wave_index) {
+      maximum = fmaxf(maximum, maxima[wave_index * (M_TILES * 16) + local_row]);
+    }
+    epilogue.partials[int64_t(m_start + local_row) * kGateUpPartials + block_n] = maximum;
+  }
+}
+
+template <int N_WAVES, int M_TILES, int CUR, bool FIRST, bool PAIRED = false>
 __device__ __forceinline__ void prefill_k_step(
     int s, int stages, uint32_t next_b_soff,
     uint32_t lds_base, int wave, int row, int cg,
@@ -660,7 +745,7 @@ __device__ __forceinline__ void prefill_k_step(
     uint32_t b_lane, N32Word br, uint32_t mask_hi,
     PrefillReg16 (&a_reg)[M_TILES],
     N32Word (&packed)[2][2],
-    I32x4 (&acc)[M_TILES][4]) {
+    I32x4 (&acc)[M_TILES][4], uint32_t up_delta = 0) {
   constexpr int NXT = CUR ^ 1;
   constexpr int HALF_M = (M_TILES + 1) / 2;
   I32x2 bd[4];
@@ -694,7 +779,7 @@ __device__ __forceinline__ void prefill_k_step(
       }
     }
     __builtin_amdgcn_sched_barrier(0);
-    prefill_load_b_pair(packed[NXT], b_lane, br, next_b_soff);
+    prefill_load_b_pair<PAIRED>(packed[NXT], b_lane, br, next_b_soff, up_delta);
   }
 
   prefill_decode_b(packed[CUR][0], mask_hi, bd);
@@ -715,7 +800,7 @@ __device__ __forceinline__ void prefill_k_step(
   }
 }
 
-template <typename Out, int N_WAVES, int M_TILES, uint32_t B_FLAGS>
+template <typename Out, int N_WAVES, int M_TILES, uint32_t B_FLAGS, bool PAIRED = false>
 __device__ __forceinline__ void compute_bm128_n32(
     const int8_t* __restrict__ a_ptr,
     const N32Word* __restrict__ b_ptr,
@@ -728,7 +813,7 @@ __device__ __forceinline__ void compute_bm128_n32(
     int bx,
     int n,
     int k,
-    uint8_t* smem) {
+    uint8_t* smem, GateUpSwiGLU epilogue = {}) {
   constexpr int BN = N_WAVES * 64;
   const int tid = threadIdx.x;
   const int lane = tid & 63;
@@ -759,7 +844,9 @@ __device__ __forceinline__ void compute_bm128_n32(
   const uint32_t b_lane = uint32_t(lane * 16);
   const uint32_t mask_hi = uint32_t(__builtin_amdgcn_readfirstlane(0xf0f0f0f0u));
 
-  const int n_tile_base = bx * (N_WAVES * 2) + wave * 2;
+  const int n_tile_base = PAIRED ? bx * N_WAVES + wave : bx * (N_WAVES * 2) + wave * 2;
+  const uint32_t up_delta = PAIRED ? uint32_t((weight_tile_offset(0, n_tile_base + kGateWidth / 32, n32) -
+                                               weight_tile_offset(0, n_tile_base, n32)) * 1024) : 0;
   const uint32_t b_n_base_bytes = uint32_t(__builtin_amdgcn_readfirstlane(
       uint32_t(((n_tile_base >> 4) * 64 + (n_tile_base & 15)) * 1024)));
   const uint32_t b_k4_stride_bytes = uint32_t(__builtin_amdgcn_readfirstlane(uint32_t((n32 << 2) * 1024)));
@@ -790,33 +877,40 @@ __device__ __forceinline__ void compute_bm128_n32(
     }
   }
   __builtin_amdgcn_sched_barrier(0);
-  prefill_load_b_pair(packed[0], b_lane, br, b_n_base_bytes);
+  prefill_load_b_pair<PAIRED>(packed[0], b_lane, br, b_n_base_bytes, up_delta);
   asm volatile("s_waitcnt vmcnt(0)\n" ::: "memory");
   prefill_sync_cta();
 
   // K % 256 == 0 guarantees stages >= 4 and stages % 4 == 0
   uint32_t k4_base = b_n_base_bytes;
-  prefill_k_step<N_WAVES, M_TILES, 0, true>(
-      0, stages, k4_base + 16384u, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, mask_hi, a_reg, packed, acc);
-  prefill_k_step<N_WAVES, M_TILES, 1, false>(
-      1, stages, k4_base + 32768u, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, mask_hi, a_reg, packed, acc);
-  prefill_k_step<N_WAVES, M_TILES, 0, false>(
-      2, stages, k4_base + 49152u, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, mask_hi, a_reg, packed, acc);
+  prefill_k_step<N_WAVES, M_TILES, 0, true, PAIRED>(
+      0, stages, k4_base + 16384u, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, mask_hi, a_reg, packed, acc, up_delta);
+  prefill_k_step<N_WAVES, M_TILES, 1, false, PAIRED>(
+      1, stages, k4_base + 32768u, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, mask_hi, a_reg, packed, acc, up_delta);
+  prefill_k_step<N_WAVES, M_TILES, 0, false, PAIRED>(
+      2, stages, k4_base + 49152u, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, mask_hi, a_reg, packed, acc, up_delta);
   k4_base += b_k4_stride_bytes;
-  prefill_k_step<N_WAVES, M_TILES, 1, false>(
-      3, stages, k4_base, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, mask_hi, a_reg, packed, acc);
+  prefill_k_step<N_WAVES, M_TILES, 1, false, PAIRED>(
+      3, stages, k4_base, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, mask_hi, a_reg, packed, acc, up_delta);
 
 #pragma unroll 1
   for (int s = 4; s < stages; s += 4) {
-    prefill_k_step<N_WAVES, M_TILES, 0, false>(
-        s + 0, stages, k4_base + 16384u, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, mask_hi, a_reg, packed, acc);
-    prefill_k_step<N_WAVES, M_TILES, 1, false>(
-        s + 1, stages, k4_base + 32768u, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, mask_hi, a_reg, packed, acc);
-    prefill_k_step<N_WAVES, M_TILES, 0, false>(
-        s + 2, stages, k4_base + 49152u, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, mask_hi, a_reg, packed, acc);
+    prefill_k_step<N_WAVES, M_TILES, 0, false, PAIRED>(
+        s + 0, stages, k4_base + 16384u, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, mask_hi, a_reg, packed, acc, up_delta);
+    prefill_k_step<N_WAVES, M_TILES, 1, false, PAIRED>(
+        s + 1, stages, k4_base + 32768u, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, mask_hi, a_reg, packed, acc, up_delta);
+    prefill_k_step<N_WAVES, M_TILES, 0, false, PAIRED>(
+        s + 2, stages, k4_base + 49152u, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, mask_hi, a_reg, packed, acc, up_delta);
     k4_base += b_k4_stride_bytes;
-    prefill_k_step<N_WAVES, M_TILES, 1, false>(
-        s + 3, stages, k4_base, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, mask_hi, a_reg, packed, acc);
+    prefill_k_step<N_WAVES, M_TILES, 1, false, PAIRED>(
+        s + 3, stages, k4_base, lds_base, wave, row, cg, av0, av1, ar, b_lane, br, mask_hi, a_reg, packed, acc, up_delta);
+  }
+
+  if constexpr (PAIRED) {
+    store_gate_up_swiglu<M_TILES>(
+        acc, sa_ptr, sb_ptr, reinterpret_cast<uint16_t*>(c_ptr), epilogue, expert,
+        m_start, m_valid, bx, wave, row, cg, smem);
+    return;
   }
 
   const int col_base = bx * BN + wave * 64;
@@ -1099,7 +1193,7 @@ void kernel_bm128_n32(
 }
 
 // ============================================================================
-// Persistent Sliding-Tile ("滑块") Kernels across LAY_MODE {0, 1, 2}
+// Persistent Sliding-Tile ("婊戝潡") Kernels across LAY_MODE {0, 1, 2}
 // ============================================================================
 
 template <int M_TILES>
@@ -3309,4 +3403,93 @@ extern "C" int humming_active_swiglu_2048(
     return hipGetLastError();
   }
   return hipErrorInvalidValue;
+}
+
+namespace humming::hip {
+
+__global__ __launch_bounds__(kGateUpWaves * 64, 2)
+void prefill_gate_up_swiglu(
+    const int8_t* a, const N32Word* b, const float* sa, const float* sb, uint16_t* output,
+    const int32_t* offsets, GateUpSwiGLU epilogue, int capacity, int experts) {
+  extern __shared__ uint8_t smem[];
+  const int live_rows = min(capacity, offsets[experts]);
+  if (int(blockIdx.x) >= ((live_rows >> 7) + experts) * kGateUpPartials) return;
+  int expert, m_start, m_valid, bx, total_tasks;
+  resolve_task_swizzled<int32_t, 128, 7, 2>(
+      offsets, capacity, experts, kGateUpPartials, 1, int(blockIdx.x),
+      expert, m_start, m_valid, bx, total_tasks);
+  if (expert < 0) return;
+
+  auto* dst = reinterpret_cast<hip_bfloat16*>(output);
+  if (m_valid > 64) {
+    compute_bm128_n32<hip_bfloat16, kGateUpWaves, 8, 0x00800000u, true>(
+        a, b, sa, sb, dst, expert, m_start, m_valid, bx, 2 * kGateWidth, 5120, smem, epilogue);
+  } else if (m_valid > 32) {
+    compute_bm128_n32<hip_bfloat16, kGateUpWaves, 4, 0x00800000u, true>(
+        a, b, sa, sb, dst, expert, m_start, m_valid, bx, 2 * kGateWidth, 5120, smem, epilogue);
+  } else if (m_valid > 16) {
+    compute_bm128_n32<hip_bfloat16, kGateUpWaves, 2, 0x00800000u, true>(
+        a, b, sa, sb, dst, expert, m_start, m_valid, bx, 2 * kGateWidth, 5120, smem, epilogue);
+  } else {
+    compute_bm128_n32<hip_bfloat16, kGateUpWaves, 1, 0x00800000u, true>(
+        a, b, sa, sb, dst, expert, m_start, m_valid, bx, 2 * kGateWidth, 5120, smem, epilogue);
+  }
+}
+
+__global__ void prefill_swiglu_quantize(const uint16_t* __restrict__ activated,
+                                       const float* __restrict__ partials,
+                                       const int32_t* __restrict__ active_rows,
+                                       int8_t* __restrict__ output,
+                                       float* __restrict__ scales, int capacity) {
+  constexpr int kTile = 64 * 4;
+  const int lane = int(threadIdx.x) & 63;
+  const int rows = min(*active_rows, capacity);
+  const int waves = int(blockDim.x) / 64;
+  const int first = int(blockIdx.x) * waves + int(threadIdx.x) / 64;
+  for (int row = first; row < rows; row += int(gridDim.x) * waves) {
+    const float* stats = partials + int64_t(row) * kGateUpPartials;
+    float maximum = lane < kGateUpPartials ? stats[lane] : 0.0f;
+#pragma unroll
+    // Only lanes 0 to 8 hold tile maxima, and lane 0 broadcasts the result.
+    for (int delta = 8; delta > 0; delta /= 2) maximum = fmaxf(maximum, __shfl_xor(maximum, delta, 64));
+    maximum = fmaxf(maximum, 1.0e-10f);
+    float inverse = 0.0f;
+    if (lane == 0) {
+      scales[row] = maximum / 127.0f;
+      inverse = 127.0f / maximum;
+    }
+    inverse = __shfl(inverse, 0, 64);
+#pragma unroll
+    for (int tile = 0; tile < kGateWidth / kTile; ++tile) {
+      using Bf16x4 = uint16_t __attribute__((ext_vector_type(4)));
+      using Int8x4 = int8_t __attribute__((ext_vector_type(4)));
+      const int64_t offset = int64_t(row) * kGateWidth + tile * kTile + lane * 4;
+      const Bf16x4 values = *reinterpret_cast<const Bf16x4*>(activated + offset);
+      Int8x4 quantized;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float q = nearbyintf(bf16_bits_to_float_n32(values[i]) * inverse);
+        quantized[i] = static_cast<int8_t>(q < -128.0f ? -128.0f : q > 127.0f ? 127.0f : q);
+      }
+      *reinterpret_cast<Int8x4*>(output + offset) = quantized;
+    }
+  }
+}
+
+}  // namespace humming::hip
+
+extern "C" int humming_prefill_gate_up_swiglu(
+    const int8_t* a, const N32Word* b, const float* sa, const float* sb, uint16_t* activated,
+    const int32_t* offsets, const uint16_t* silu, float* partials, int8_t* output, float* scales,
+    int capacity, int experts, float limit, hipStream_t stream) {
+  if (capacity <= 0 || experts <= 0 || experts > 64) return hipErrorInvalidValue;
+  const int grid = ((capacity >> 7) + experts) * kGateUpPartials;
+  prefill_gate_up_swiglu<<<grid, kGateUpWaves * 64, kGateUpSharedBytes, stream>>>(
+      a, b, sa, sb, activated, offsets, {silu, partials, limit}, capacity, experts);
+  if (const hipError_t error = hipGetLastError(); error != hipSuccess) return error;
+
+  const int quant_grid = min((capacity + 3) / 4, 640);
+  prefill_swiglu_quantize<<<quant_grid, 256, 0, stream>>>(
+      activated, partials, offsets + experts, output, scales, capacity);
+  return hipGetLastError();
 }
