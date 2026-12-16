@@ -272,6 +272,71 @@ def test_analytical_persistent_ctas_no_double_multiply_and_calibrated_shapes():
         assert sid == int(expected_sid)
         assert ctas == expected_ctas
 
+    # Calibrated gfx938 masked & contiguous buckets for (E, 6144, 7168) and (E, 7168, 3072)
+    gfx938_7168_masked_cases = (
+        (36, 6144, 7168, 36 * 2, W4A8ScheduleId.SLIDER_BM16_BN128_BK128, 384),
+        (36, 6144, 7168, 36 * 11, W4A8ScheduleId.SLIDER_BM32_BK128, 256),
+        (36, 6144, 7168, 36 * 22, W4A8ScheduleId.SLIDER_BM64_8KB, 256),
+        (36, 6144, 7168, 36 * 48, W4A8ScheduleId.STATIC_BM128_NW8_GN1, 0),
+        (36, 7168, 3072, 36 * 2, W4A8ScheduleId.SLIDER_BM16_BN128_BK128, 384),
+        (36, 7168, 3072, 36 * 11, W4A8ScheduleId.SLIDER_BM32_BK128, 256),
+        (36, 7168, 3072, 36 * 22, W4A8ScheduleId.SLIDER_BM32_BK128, 192),
+        (18, 6144, 7168, 18 * 11, W4A8ScheduleId.MASKED_SPLITK4_N32, 256),
+        (18, 6144, 7168, 18 * 22, W4A8ScheduleId.SLIDER_BM32_BK128, 256),
+        (18, 6144, 7168, 18 * 48, W4A8ScheduleId.SLIDER_BM64_8KB, 256),
+        (18, 7168, 3072, 18 * 2, W4A8ScheduleId.SLIDER_BM16_BN128_BK128, 384),
+        (18, 7168, 3072, 18 * 11, W4A8ScheduleId.SLIDER_BM32_BK128, 384),
+        (18, 7168, 3072, 18 * 22, W4A8ScheduleId.SLIDER_BM32_BK128, 256),
+        (9, 6144, 7168, 9 * 4, W4A8ScheduleId.MASKED_SPLITK4_N32, 256),
+        (9, 6144, 7168, 9 * 15, W4A8ScheduleId.MASKED_SPLITK4_N32, 256),
+        (9, 6144, 7168, 9 * 22, W4A8ScheduleId.SLIDER_BM32_BK128, 216),
+        (9, 6144, 7168, 9 * 43, W4A8ScheduleId.SLIDER_BM64_8KB, 216),
+        (9, 7168, 3072, 9 * 22, W4A8ScheduleId.SLIDER_BM32_BK128, 252),
+        (9, 7168, 3072, 9 * 43, W4A8ScheduleId.SLIDER_BM64_8KB, 252),
+    )
+    for experts, n, k, valid_m, expected_sid, expected_ctas in gfx938_7168_masked_cases:
+        sid, ctas = Gfx938Heuristics.select_w4a8_n32_schedule(
+            gemm_type="grouped_masked",
+            experts=experts,
+            n=n,
+            k=k,
+            rows=experts * 128,
+            valid_shape_m=valid_m,
+            cu_count=64,
+        )
+        assert sid == int(expected_sid), f"masked ({experts},{n},{k}) valid_m={valid_m}: got {sid}"
+        assert ctas == expected_ctas, f"masked ({experts},{n},{k}) valid_m={valid_m}: got ctas={ctas}"
+
+    gfx938_7168_contiguous_cases = (
+        (36, 6144, 7168, 36 * 182, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+        (36, 6144, 7168, 36 * 256, W4A8ScheduleId.STATIC_BM128_NW4_GN4, 0),
+        (36, 6144, 7168, 36 * 1456, W4A8ScheduleId.STATIC_BM128_NW8_GN1, 0),
+        (36, 6144, 7168, 36 * 2913, W4A8ScheduleId.STATIC_BM128_NW8_GN0, 0),
+        (36, 7168, 3072, 36 * 128, W4A8ScheduleId.STATIC_BM128_NW4_GN4, 0),
+        (36, 7168, 3072, 36 * 1456, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+        (36, 7168, 3072, 36 * 2913, W4A8ScheduleId.STATIC_BM128_NW4_GN4, 0),
+        (72, 6144, 7168, 72 * 182, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+        (72, 6144, 7168, 72 * 728, W4A8ScheduleId.STATIC_BM128_NW8_GN1, 0),
+        (72, 6144, 7168, 72 * 2913, W4A8ScheduleId.STATIC_BM128_NW8_GN0, 0),
+        (72, 7168, 3072, 72 * 728, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+        (72, 7168, 3072, 72 * 2913, W4A8ScheduleId.STATIC_BM128_NW8_GN0, 0),
+        (18, 6144, 7168, 18 * 128, W4A8ScheduleId.STATIC_BM128_NW4_GN4, 0),
+        (18, 6144, 7168, 18 * 1456, W4A8ScheduleId.STATIC_BM128_NW8_GN1, 0),
+        (18, 7168, 3072, 18 * 1456, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    )
+    for experts, n, k, valid_m, expected_sid, expected_ctas in gfx938_7168_contiguous_cases:
+        sid, ctas = Gfx938Heuristics.select_w4a8_n32_schedule(
+            gemm_type="grouped_contiguous",
+            experts=experts,
+            n=n,
+            k=k,
+            rows=valid_m,
+            valid_shape_m=valid_m,
+            cu_count=64,
+        )
+        assert sid == int(expected_sid), f"contig ({experts},{n},{k}) valid_m={valid_m}: got {sid}"
+        assert ctas == expected_ctas, f"contig ({experts},{n},{k}) valid_m={valid_m}: got ctas={ctas}"
+
 
 def test_w8a8_dual_arch_heuristics_and_fp8_gating():
     # Pure INT8 on gfx936; INT8 + native FP8 on gfx938
