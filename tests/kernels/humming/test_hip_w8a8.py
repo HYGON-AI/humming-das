@@ -3,7 +3,13 @@ import torch
 import torch.nn.functional as F
 
 from humming.layer import HummingLayer
-from humming.ops.hip_w8a8 import hip_w8a8_gemm, pack_w8a8_n32
+from humming.ops.hip_w8a8 import (
+    ensure_w8a8_workspace,
+    hip_w8a8_gemm,
+    pack_w8a8_n32,
+    w8a8_workspace_bytes,
+)
+from humming.tune.hcu import GFX938_W8A8_DENSE_SCHEDULES
 
 pytestmark = pytest.mark.skipif(
     not torch.version.hip
@@ -251,6 +257,401 @@ def test_hip_w8a8_humming_layer_end_to_end():
     out = layer(qa, input_scale=sa.unsqueeze(-1))
     ref = ((qa.float() @ qb.float().t()) * sa.unsqueeze(-1) * sb.unsqueeze(0)).bfloat16()
     assert _cosine(out, ref) > 0.9998
+
+
+@pytest.mark.parametrize("n", [280, 304, 352])
+@pytest.mark.parametrize("canonical", [False, True])
+def test_gfx938_dense_n32_tail_pack(n, canonical):
+    if _arch() != "gfx938":
+        pytest.skip("requires gfx938 dense INT8")
+    signed = torch.randint(-128, 128, (n, 768), device="cuda", dtype=torch.int8)
+    expected = pack_w8a8_n32(F.pad(signed, (0, 0, 0, -n % 32)))
+    weight = _pack_canonical_u8(signed) if canonical else signed
+    for source in (weight, weight.cpu()):
+        packed = pack_w8a8_n32(source, canonical_offset_binary=canonical)
+        assert torch.equal(packed.cuda(), expected)
+
+
+def _dense_accumulator(a, w):
+    # HIP need not implement INT64 GEMM. Each INT8 product is exact in INT32.
+    rows = a.int().unsqueeze(1)
+    sums = [(rows * block.int()).sum(-1, dtype=torch.int64) for block in w.split(32)]
+    return torch.cat(sums, dim=1)
+
+
+def _dense_reference(a, w, sa, sb):
+    acc = _dense_accumulator(a, w)
+    return acc, (acc.float() * sa * sb).bfloat16()
+
+
+def _assert_bf16_ulp(actual, expected):
+    def ordered(tensor):
+        bits = tensor.view(torch.int16).int()
+        return torch.where(bits < 0, -32768 - bits, bits)
+
+    assert torch.isfinite(actual).all().item()
+    assert (ordered(actual) - ordered(expected)).abs().max().item() <= 1
+
+
+def _assert_dense_partials(partials, splits, acc):
+    # [N32, S, parity, group, row, 4] -> [row, N32, group, 4, parity].
+    m, n = acc.shape
+    panels = partials.view(-1, splits, 2, 4, m, 4)
+    total = panels.sum(1, dtype=torch.int64).permute(3, 0, 2, 4, 1).reshape(m, -1)
+    assert torch.equal(total[:, :n], acc)
+
+
+def _check_dense_graph(run, a, sources, refs, storage, out, workspace=None, splits=1):
+    m, n = out.shape
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    guard_size = (storage.numel() - m * n) // 2
+    for source, (acc, ref) in zip(sources, refs, strict=True):
+        a.copy_(source)
+        storage.fill_(-1000)
+        out.fill_(float("nan"))
+        if splits > 1:
+            workspace.fill_(123456789)
+        graph.replay()
+        assert (storage[:guard_size] == -1000).all().item()
+        assert (storage[-guard_size:] == -1000).all().item()
+        _assert_bf16_ulp(out, ref)
+        if splits > 1:
+            _assert_dense_partials(workspace, splits, acc)
+
+
+@pytest.mark.parametrize(
+    "m,n,k",
+    [(1, 280, 7168), (8, 304, 768), (16, 352, 1536), (24, 280, 5376),
+     (32, 304, 16384), (48, 352, 7168), (48, 280, 832), (6, 304, 320)],
+)
+def test_gfx938_dense_schedules_graph(m, n, k):
+    if _arch() != "gfx938":
+        pytest.skip("requires gfx938 dense INT8")
+    a, sa, w, sb = _make_quant_tensors((m, k), (n, k), torch.int8, torch.int8)
+    sa = sa.view(m, 1)
+    # Include an accumulation above 2**24 and a signed INT8 boundary.
+    a[0].fill_(-128)
+    w[-1].fill_(-128)
+    w[-1, -1] = 127
+    packed = pack_w8a8_n32(w)
+    sources = (a.clone(), torch.randint_like(a, -128, 128))
+    refs = [_dense_reference(source, w, sa, sb) for source in sources]
+    storage = torch.empty(m * n + 64, device="cuda", dtype=torch.bfloat16)
+    out = storage[32:-32].view(m, n)
+    for sid in (6, *range(40, 55)):
+        words = w8a8_workspace_bytes(m, n, sid) // 4
+        splits = words // (((n + 31) // 32) * 32 * m) if words else 1
+        scratch_storage = torch.full((words + 8,), -17, device="cuda", dtype=torch.int32)
+        workspace = scratch_storage[4:-4] if words else None
+
+        def run(schedule=sid, scratch=workspace):
+            return hip_w8a8_gemm(a, packed, sa, sb, outputs=out, schedule_id=schedule, workspace=scratch)
+
+        _check_dense_graph(run, a, sources, refs, storage, out, workspace, splits)
+        assert (scratch_storage[:4] == -17).all().item()
+        assert (scratch_storage[-4:] == -17).all().item()
+        if splits > 1:
+            # Check each final replay slot independently. A sum alone cannot
+            # detect swapped partitions, especially with empty K64 ranges.
+            panels = workspace.view(-1, splits, 2, 4, m, 4)
+            partials = panels.permute(1, 4, 0, 3, 5, 2).reshape(splits, m, -1)
+            chunks = k // 64
+            for split in range(splits):
+                begin = (split * chunks // splits) * 64
+                end = ((split + 1) * chunks // splits) * 64
+                expected = _dense_accumulator(a[:, begin:end], w[:, begin:end])
+                assert torch.equal(partials[split, :, :n].long(), expected)
+            assert (partials[:, :, n:] == 123456789).all().item()
+
+
+_DENSE_REPLAYS = 50
+
+
+def _dense_replay_inputs(n, k):
+    # Every row changes on every replay, including M=1. Sliding windows over
+    # these rows let all six M buckets reuse one exact INT64 reference GEMM.
+    a, sa, w, sb = _make_quant_tensors((_DENSE_REPLAYS, k), (n, k), torch.int8, torch.int8)
+    a[0].fill_(-128)
+    w[-1].fill_(-128)
+    w[-1, -1] = 127
+    sa = sa[:, None]
+    sums, _ = _dense_reference(a, w, sa, sb)
+    return a, sums, pack_w8a8_n32(w), sa, sb
+
+
+def _capture_dense_replays(schedules, m, sources, sums, packed, sa, sb):
+    n = sb.numel()
+    a = torch.zeros_like(sources[:m])
+    sources = torch.cat((sources, sources[:m - 1]))
+    sums = torch.cat((sums, sums[:m - 1]))
+    sa = sa[:m]
+    stream = torch.cuda.Stream()
+    blank = torch.full((len(schedules), m * n + 64), -1000, device="cuda", dtype=torch.bfloat16)
+    blank[:, 32:-32].fill_(float("nan"))
+    storage = blank.clone()
+    history = torch.empty((_DENSE_REPLAYS, *storage.shape), dtype=storage.dtype, device="cuda")
+    jobs = []
+    allocations = []
+    for sid, slot in zip(schedules, storage, strict=True):
+        words = w8a8_workspace_bytes(m, n, sid) // 4
+        workspace = None
+        if words:
+            allocation = torch.full((words + 128,), -17, device="cuda", dtype=torch.int32)
+            allocations.append(allocation)
+            workspace = allocation[64:-64]
+        jobs.append((sid, slot[32:-32].view(m, n), workspace))
+
+    def run():
+        for sid, out, scratch in jobs:
+            hip_w8a8_gemm(a, packed, sa, sb, outputs=out, schedule_id=sid, workspace=scratch)
+
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        run()
+
+    def replay(step):
+        with torch.cuda.stream(stream):
+            a.copy_(sources[step:step + m])
+            storage.copy_(blank)
+            graph.replay()
+            history[step].copy_(storage)
+
+    def verify():
+        torch.cuda.current_stream().wait_stream(stream)
+        assert (history[:, :, :32] == -1000).all().item()
+        assert (history[:, :, -32:] == -1000).all().item()
+        for allocation in allocations:
+            assert (allocation[:64] == -17).all().item()
+            assert (allocation[-64:] == -17).all().item()
+        # All 50 snapshots are checked, without a host sync between replays.
+        expected = (sums.unfold(0, m, 1).transpose(1, 2).float() * sa * sb).bfloat16()
+        for index, (sid, _, scratch) in enumerate(jobs):
+            actual = history[:, index, 32:-32].view(_DENSE_REPLAYS, m, n)
+            try:
+                _assert_bf16_ulp(actual, expected)
+                if scratch is not None:
+                    splits = GFX938_W8A8_DENSE_SCHEDULES[sid][2]
+                    _assert_dense_partials(scratch, splits, sums[-m:])
+            except AssertionError as exc:
+                raise AssertionError(f"M={m}, N={n}, schedule={sid}") from exc
+
+    return replay, verify
+
+
+@pytest.mark.parametrize("n", [280, 304, 352, 1536, 7168])
+@pytest.mark.parametrize("k", [768, 1536, 7168])
+def test_gfx938_dense_graph_replays(n, k):
+    if _arch() != "gfx938":
+        pytest.skip("requires gfx938 dense INT8")
+    inputs = _dense_replay_inputs(n, k)
+    for m in (1, 8, 16, 24, 32, 48):
+        replay, verify = _capture_dense_replays(range(40, 55), m, *inputs)
+        for step in range(_DENSE_REPLAYS):
+            replay(step)
+        verify()
+
+
+@pytest.mark.parametrize("n", [304, 7168])
+def test_gfx938_dense_split_concurrent_graphs(n):
+    if _arch() != "gfx938":
+        pytest.skip("requires gfx938 dense INT8")
+    a, sums, packed, sa, sb = _dense_replay_inputs(n, 7168)
+    schedules = [sid for sid, (_, _, splits) in GFX938_W8A8_DENSE_SCHEDULES.items() if splits > 1]
+    first, check_first = _capture_dense_replays(schedules, 48, a, sums, packed, sa, sb)
+    second, check_second = _capture_dense_replays(
+        schedules, 48, a.roll(17, 0), sums.roll(17, 0), packed, sa, sb,
+    )
+    for step in range(_DENSE_REPLAYS):
+        first(step)
+        second(step)
+    check_first()
+    check_second()
+
+
+@pytest.mark.parametrize(
+    "m,n,k,splits",
+    [
+        (m, n, 7168 if m <= 80 else 768, 7 if m <= 48 else 1)
+        for n in (280, 304, 352) for m in (4, 48, 64, 80, 128, 256)
+    ] + [
+        (32, 2048, 7168, 8), (48, 2048, 7168, 8), (32, 3072, 7168, 8),
+        (48, 7168, 16384, 4), (48, 36864, 7168, 1),
+    ],
+)
+def test_gfx938_dense_auto_layer_graph(m, n, k, splits):
+    if _arch() != "gfx938":
+        pytest.skip("requires gfx938 dense INT8")
+    # Generate INT8 directly to bound peak memory for the largest GLM weights.
+    gen = torch.Generator(device="cuda").manual_seed(938)
+    a = torch.randint(-128, 128, (m, k), device="cuda", dtype=torch.int8, generator=gen)
+    w = torch.randint(-128, 128, (n, k), device="cuda", dtype=torch.int8, generator=gen)
+    sa = torch.rand((m, 1), device="cuda", generator=gen) * 0.01
+    sb = torch.rand(n, device="cuda", generator=gen) * 0.01
+    sources = (a.clone(), a.flip(0))
+    acc, ref = _dense_reference(a, w, sa, sb)
+    flipped = acc.flip(0)
+    refs = [(acc, ref), (flipped, (flipped.float() * sa * sb).bfloat16())]
+    layer = HummingLayer(
+        n, k, {"dtype": "int8", "scale_dtype": "float32"}, {"dtype": "int8"}, torch_dtype=torch.bfloat16,
+    ).cuda()
+    layer.load_from_tensors({"weight": _pack_canonical_u8(w), "weight_scale": sb.view(n, 1)})
+    layer.transform()
+    assert layer.weight.shape == (k // 64, (n + 31) // 32, 2, 64, 4)
+    storage = torch.empty(m * n + 64, device="cuda", dtype=torch.bfloat16)
+    out = storage[32:-32].view(m, n)
+    words = ((n + 31) // 32) * 32 * m * splits
+    workspace = torch.empty(words, device="cuda", dtype=torch.int32) if splits > 1 else None
+    flat = layer.weight.view(-1, k // 4)
+
+    def run_auto():
+        return hip_w8a8_gemm(
+            a, flat, sa, sb.view(1, n), outputs=out, weight_format="mmac_n32", schedule_id=0,
+            workspace=workspace,
+        )
+
+    def run_layer():
+        return layer(a, input_scale=sa, outputs=out, workspace=workspace)
+
+    for run in (run_auto, run_layer):
+        _check_dense_graph(run, a, sources, refs, storage, out, workspace, splits)
+    with pytest.raises(ValueError, match="logical N"):
+        hip_w8a8_gemm(a, layer.weight, sa, sb[:-32])
+
+
+def test_gfx938_dense_compiled_tail_and_workspace():
+    if _arch() != "gfx938":
+        pytest.skip("requires gfx938 dense INT8")
+    m, n, k = 6, 280, 768
+    a, sa, w, sb = _make_quant_tensors((m, k), (n, k), torch.int8, torch.int8)
+    packed = pack_w8a8_n32(w)
+    workspace = ensure_w8a8_workspace(a.device)
+    assert workspace is not None
+    assert ensure_w8a8_workspace(a.device).data_ptr() == workspace.data_ptr()
+    with torch.cuda.stream(torch.cuda.Stream()):
+        other = ensure_w8a8_workspace(a.device)
+        assert other is not None and other.data_ptr() != workspace.data_ptr()
+
+    def run(x, packed_weight, sx, sw, scratch):
+        return hip_w8a8_gemm(x, packed_weight, sx, sw, workspace=scratch, schedule_id=54)
+
+    compiled = torch.compile(run, backend="eager", fullgraph=True)
+    result = compiled(a, packed, sa, sb.view(n, 1), workspace)
+    assert result.shape == (m, n)
+    _assert_bf16_ulp(result, _dense_reference(a, w, sa[:, None], sb)[1])
+
+
+def test_gfx938_dense_graph_mixed_workspace_layouts():
+    if _arch() != "gfx938":
+        pytest.skip("requires gfx938 dense INT8")
+    m, k = 24, 832  # Unequal partitions, including odd K64 drains.
+    a, sa, w, sb = _make_quant_tensors((m, k), (1536, k), torch.int8, torch.int8)
+    sa = sa[:, None]
+    weights = {n: pack_w8a8_n32(w[:n]) for n in (280, 1536)}
+    jobs = [
+        (sid, n, torch.empty((m, n), device="cuda", dtype=torch.bfloat16))
+        for sid, n in ((48, 280), (53, 280), (50, 1536), (49, 1536), (47, 280), (54, 1536))
+    ]
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+
+    def run():
+        for sid, n, out in jobs:
+            hip_w8a8_gemm(a, weights[n], sa, sb[:n], outputs=out, schedule_id=sid)
+
+    with torch.cuda.stream(stream):
+        run()
+        workspace = ensure_w8a8_workspace(a.device)
+        assert workspace is not None
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            run()
+        for _ in range(3):
+            a.random_(-128, 128)
+            workspace.fill_(123456789)
+            graph.replay()
+            _, ref = _dense_reference(a, w, sa, sb)
+            for _, n, out in jobs:
+                _assert_bf16_ulp(out, ref[:, :n])
+
+
+@pytest.mark.parametrize("sid,splits,capacity_mib", [(53, 4, 8), (54, 8, 16)])
+def test_gfx938_dense_graph_private_stream_reserve(monkeypatch, sid, splits, capacity_mib):
+    if _arch() != "gfx938":
+        pytest.skip("requires gfx938 dense INT8")
+    from humming.ops import hip_w8a8 as w8
+
+    monkeypatch.setattr(w8, "_stream_workspaces", {})
+    monkeypatch.setattr(w8, "_device_reserves", {})
+    monkeypatch.setattr(w8, "_retired_workspaces", [])
+    m, n, k = 48, 7168, 768
+    a, sa, w, sb = _make_quant_tensors((m, k), (n, k), torch.int8, torch.int8)
+    packed = pack_w8a8_n32(w)
+    out = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+    sa = sa[:, None]
+    index = torch.cuda.current_device()
+    warm_stream = torch.cuda.current_stream().cuda_stream
+    initial = w8._device_reserves[index]
+    assert initial.nbytes == 8 * 1024**2
+    required = w8a8_workspace_bytes(m, n, sid)
+    hip_w8a8_gemm(a, packed, sa, sb, outputs=out, schedule_id=sid)
+    reserve = w8._device_reserves[index]
+    assert reserve.nbytes == capacity_mib * 1024**2 >= required > 4 * 1024**2
+    if capacity_mib > 8:
+        assert any(buf is initial for buf in w8._retired_workspaces)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        capture_stream = torch.cuda.current_stream().cuda_stream
+        hip_w8a8_gemm(a, packed, sa, sb, outputs=out, schedule_id=sid, workspace=None)
+    assert capture_stream != warm_stream
+    assert w8._stream_workspaces[index, capture_stream] is reserve
+    assert index not in w8._device_reserves
+    # Another warmup must replenish the spare even on a stream cache hit.
+    assert ensure_w8a8_workspace(a.device, required) is w8._stream_workspaces[index, warm_stream]
+    assert w8._device_reserves[index].nbytes >= required
+    assert w8._device_reserves[index].data_ptr() != reserve.data_ptr()
+    for _ in range(2):
+        a.random_(-128, 128)
+        out.fill_(float("nan"))
+        reserve.fill_(123456789)
+        graph.replay()
+        acc, ref = _dense_reference(a, w, sa, sb)
+        _assert_bf16_ulp(out, ref)
+        # Schedule 42 gives the same BF16 output but leaves all partials untouched.
+        _assert_dense_partials(reserve[:required // 4], splits, acc)
+        assert (reserve[required // 4:] == 123456789).all().item()
+
+
+@pytest.mark.parametrize("sid", [47, 48, 53, 54])
+def test_gfx938_dense_graph_workspace_fallback(monkeypatch, sid):
+    if _arch() != "gfx938":
+        pytest.skip("requires gfx938 dense INT8")
+    from humming.ops import hip_w8a8 as w8
+
+    a, sa, w, sb = _make_quant_tensors((6, 768), (280, 768), torch.int8, torch.int8)
+    packed = pack_w8a8_n32(w)
+    out = torch.empty((6, 280), device="cuda", dtype=torch.bfloat16)
+    scratch = torch.full((4,), -13, device="cuda", dtype=torch.int32)
+    with pytest.raises(ValueError, match="workspace bytes"):
+        hip_w8a8_gemm(a, packed, sa, sb, outputs=out, workspace=scratch, schedule_id=sid)
+    hip_w8a8_gemm(a, packed, sa, sb, outputs=out, schedule_id=42)
+    monkeypatch.setattr(w8, "_stream_workspaces", {})
+    monkeypatch.setattr(w8, "_device_reserves", {})
+    for workspace in (None, scratch):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            assert ensure_w8a8_workspace(a.device) is None
+            hip_w8a8_gemm(a, packed, sa, sb, outputs=out, workspace=workspace, schedule_id=sid)
+        out.fill_(float("nan"))
+        graph.replay()
+        _assert_bf16_ulp(out, _dense_reference(a, w, sa[:, None], sb)[1])
+        assert (scratch == -13).all().item()
 
 
 @pytest.mark.parametrize("m,k", [(9, 256), (73, 256), (99, 256), (131, 5120)])
