@@ -68,6 +68,7 @@ def humming_gemm(
     locks: torch.Tensor | None = None,
     top_k: int = 1,
     valid_shape_m: int = 0,
+    workspace: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run GEMM with FP8 input group scales packed four per int32.
 
@@ -76,6 +77,15 @@ def humming_gemm(
     """
     use_ops = _should_use_torch_op(inputs)
     if outputs is None and (use_ops or torch.version.hip):
+        if (
+            torch.version.hip and not use_ops and inputs.dtype == torch.int8
+            and weight.ndim == 5 and weight.shape[-3:] == (2, 64, 4)
+        ):
+            from humming.jit.hip import device_arch
+
+            with torch.cuda.device(inputs.device):
+                if device_arch(inputs.device) == "gfx938" and torch.cuda.is_current_stream_capturing():
+                    raise ValueError("pass preallocated outputs for dense W8A8 graph capture")
         shape_n, output_dtype, is_indexed = _get_humming_gemm_output_meta(layer_config, compute_config)
         shape_m = inputs.size(0) * (top_k if is_indexed else 1)
         outputs = inputs.new_empty((shape_m, shape_n), dtype=output_dtype)
@@ -91,6 +101,7 @@ def humming_gemm(
             inputs, configs, weight, weight_scale, outputs, input_scale, input_scale_2, zero_point,
             bias, weight_scale_2, expert_layout, sorted_ids, expert_ids, num_tokens_padded, top_k, valid_shape_m,
             infer_route_block=not tuning_config,
+            workspace=workspace,
         )
     return launch_kernel(
         configs=configs,

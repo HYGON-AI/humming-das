@@ -74,7 +74,7 @@ def use_w8a8_n32_layout(c):
         and not c.use_fused_e8m0_scale
         and (c.weight_scale_group_size_n or 1) == 1
         and 0 < k < 131072
-        and policy.supports_w8a8_n32(c.num_experts or 1, n, k, is_fp8=is_fp8)
+        and policy.supports_w8a8_n32(c.num_experts or 1, n, k, is_fp8=is_fp8, is_dense=not c.num_experts)
     )
 
 
@@ -265,12 +265,14 @@ def prepare_weights(config, tensors):
         from humming.ops.hip_w8a8 import _pack_layer_w8a8
 
         weight = prepared["weight"]
+        prefix = (config.num_experts,) if config.num_experts else ()
+        n = config.shape_n - config.pad_shape_n
+        k = config.shape_k - config.pad_shape_k
         if config.b_dtype == dtypes.uint8:
+            if weight.shape != (*prefix, n, k // 4) or weight.dtype != torch.int32:
+                raise ValueError("expected canonical W8A8 words with logical dimensions [..., N, K/4]")
             prepared["weight"] = _pack_layer_w8a8(weight, canonical_offset_binary=True)
         else:
-            prefix = (config.num_experts,) if config.num_experts else ()
-            n = config.shape_n - config.pad_shape_n
-            k = config.shape_k - config.pad_shape_k
             raw_fp8 = weight.view(dtypes.torch_dtype_map[config.b_dtype]).view(*prefix, n, k)
             prepared["weight"] = _pack_layer_w8a8(raw_fp8, canonical_offset_binary=False)
     elif is_w4a16_n32:
@@ -373,7 +375,7 @@ def _check_count(tensor, count, dtype, name):
         raise ValueError(f"expected {count} {dtype} values in {name}")
 
 
-@register_op("humming::hip_mixed_gemm_out", mutates_args=["outputs"])
+@register_op("humming::hip_mixed_gemm_out", mutates_args=["outputs", "workspace"])
 def _mixed_out(
     inputs: torch.Tensor,
     weight: torch.Tensor,
@@ -395,6 +397,7 @@ def _mixed_out(
     kernel_path: str | None = None,
     valid_shape_m: int = 0,
     infer_route_block: bool = False,
+    workspace: torch.Tensor | None = None,
 ) -> None:
     if isinstance(inputs, FakeTensor):
         return
@@ -414,13 +417,14 @@ def _mixed_out(
     packed_shape = (*prefix, n, k * w.num_bits // 32)
     if ((weight.ndim == 7 and c.num_experts) or (weight.ndim == 6 and not c.num_experts)) and use_w4a8_layout(c):
         packed_shape = (*prefix, k // 256, n // 512, 4, 16, 64, 4)
+    w8a8_shape = (*prefix, k // 64, ceil_div(n, 32), 2, 64, 4)
     w8a8_n32 = (
         ((weight.ndim == 6 and c.num_experts) or (weight.ndim == 5 and not c.num_experts))
         and use_w8a8_n32_layout(c)
-        and tuple(weight.shape) == (*prefix, k // 64, n // 32, 2, 64, 4)
+        and tuple(weight.shape) == w8a8_shape
     )
     if w8a8_n32:
-        packed_shape = (*prefix, k // 64, n // 32, 2, 64, 4)
+        packed_shape = w8a8_shape
     w4a16_n32 = (
         ((weight.ndim == 5 and c.num_experts) or (weight.ndim == 4 and not c.num_experts))
         and use_w4a16_n32_layout(c)
@@ -591,6 +595,7 @@ def _mixed_out(
             output_dtype=outputs.dtype,
             weight_format="mmac",
             weight_dtype=b_torch,
+            workspace=workspace,
             valid_shape_m=valid_shape_m,
             schedule_id=int(tuning.get("hcu_w4a8_schedule", 0) or 0),
             persistent_ctas=int(tuning.get("hcu_persistent_ctas", 0) or 0),
@@ -772,7 +777,7 @@ def _mixed_out(
     launch_template(grid, template_function(path), (args, types), 0)
 
 
-@register_op("humming::hip_registered_gemm_out", mutates_args=["outputs"])
+@register_op("humming::hip_registered_gemm_out", mutates_args=["outputs", "workspace"])
 def _registered_out(
     inputs: torch.Tensor,
     configs: torch.Tensor,
@@ -791,6 +796,7 @@ def _registered_out(
     top_k: int,
     valid_shape_m: int,
     infer_route_block: bool,
+    workspace: torch.Tensor | None = None,
 ) -> None:
     if isinstance(inputs, FakeTensor):
         return
@@ -801,13 +807,14 @@ def _registered_out(
         inputs, weight, weight_scale, outputs, meta["layer"], meta["compute"], meta["tuning"],
         input_scale, input_scale_2, zero_point, bias, weight_scale_2, expert_layout,
         sorted_ids, expert_ids, num_tokens_padded, top_k, meta["path"], valid_shape_m, infer_route_block,
+        workspace,
     )
 
 
 def _launch_registered(
     inputs, configs, weight, weight_scale, outputs, input_scale, input_scale_2, zero_point,
     bias, weight_scale_2, expert_layout, sorted_ids, expert_ids, num_tokens_padded, top_k, valid_shape_m,
-    *, infer_route_block=False,
+    *, infer_route_block=False, workspace=None,
 ):
     if outputs is None:
         from humming.jit.hip import registered_config
@@ -820,6 +827,6 @@ def _launch_registered(
     launch(
         inputs, configs, weight, weight_scale, outputs, input_scale, input_scale_2, zero_point,
         bias, weight_scale_2, expert_layout, sorted_ids, expert_ids, num_tokens_padded, top_k, valid_shape_m,
-        infer_route_block,
+        infer_route_block, workspace,
     )
     return outputs
