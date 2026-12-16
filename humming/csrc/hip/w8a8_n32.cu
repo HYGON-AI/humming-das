@@ -140,7 +140,7 @@ __device__ __forceinline__ uint32_t pack_out_pair_w8(float v0, float v1) {
 
 // ============================================================================
 // 1. Custom W8A8 N32 Even/Odd Column-Interleaved Weight Packing
-//    Physical layout: [E, K/64, N/32, 2 (half_k=0,1), 64 (lane)] of N32Word (16B)
+//    Physical layout: [E, K/64, ceil(N/32), 2 (half_k=0,1), 64 (lane)] of N32Word (16B)
 //    Each (k64, n32) tile is 2048 bytes:
 //      +0..1023    : half_k=0 (K=0..31),  {col_even[8B], col_odd[8B]}
 //      +1024..2047 : half_k=1 (K=32..63), {col_even[8B], col_odd[8B]}
@@ -164,21 +164,17 @@ __global__ __launch_bounds__(64) void pack_w8a8_n32_kernel(
   const int64_t idx0 = (int64_t(e) * n + col) * wstride + int64_t(h) * 16 + g * 4;
   const int64_t idx1 = idx0 + wstride;
   constexpr uint32_t kFlip = XOR_SIGN ? 0x80808080u : 0u;
+  // Padding is signed zero even for offset-binary checkpoints.
+  N32Word v0 = {}, v1 = {};
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    v0[j] = col < n ? (src[idx0 + j] ^ kFlip) : 0u;
+    v1[j] = col < n ? (src[idx0 + 2 + j] ^ kFlip) : 0u;
+    v0[j + 2] = col + 1 < n ? (src[idx1 + j] ^ kFlip) : 0u;
+    v1[j + 2] = col + 1 < n ? (src[idx1 + 2 + j] ^ kFlip) : 0u;
+  }
 
-  N32Word v0 = {
-      src[idx0 + 0] ^ kFlip,
-      src[idx0 + 1] ^ kFlip,
-      src[idx1 + 0] ^ kFlip,
-      src[idx1 + 1] ^ kFlip,
-  };
-  N32Word v1 = {
-      src[idx0 + 2] ^ kFlip,
-      src[idx0 + 3] ^ kFlip,
-      src[idx1 + 2] ^ kFlip,
-      src[idx1 + 3] ^ kFlip,
-  };
-
-  const int64_t dst_base = ((int64_t(e) * (k >> 6) + h) * (n >> 5) + t) * 128;
+  const int64_t dst_base = ((int64_t(e) * (k >> 6) + h) * ((n + 31) >> 5) + t) * 128;
   dst[dst_base + lane] = v0;
   dst[dst_base + 64 + lane] = v1;
 }
@@ -588,6 +584,15 @@ __device__ __forceinline__ void w8_read_a_lds(
         "ds_read_b128 %3, %4 offset:3072\n"
         : "=&v"(a_reg[0].u4), "=&v"(a_reg[1].u4), "=&v"(a_reg[2].u4), "=&v"(a_reg[3].u4)
         : "v"(off) : "memory");
+#if defined(HUMMING_TARGET_GFX938)
+  } else if constexpr (M_TILES == 3) {
+    asm volatile(
+        "ds_read_b128 %0, %3 offset:0\n\t"
+        "ds_read_b128 %1, %3 offset:1024\n\t"
+        "ds_read_b128 %2, %3 offset:2048\n"
+        : "=&v"(a_reg[0].u4), "=&v"(a_reg[1].u4), "=&v"(a_reg[2].u4)
+        : "v"(off) : "memory");
+#endif
   } else if constexpr (M_TILES == 2) {
     asm volatile(
         "ds_read_b128 %0, %2 offset:0\n\t"
@@ -998,7 +1003,7 @@ __device__ __forceinline__ void compute_w8a8_nw8_bk128(
   const int cr0 = r0 < m_valid ? r0 : (m_valid - 1);
   const uint32_t av0 = uint32_t(cr0) * uint32_t(k) + uint32_t(((tid & 3) ^ ((r0 >> 1) & 3)) * 16);
 
-  const int n32 = n >> 5;
+  const int n32 = (n + 31) >> 5;
   const N32Word* be = b_ptr + int64_t(expert) * stages * n32 * 128;
   N32Word br = w8_rsrc_b<B_FLAGS>(be);
   const uint32_t b_lane = uint32_t(lane * 16);
@@ -1046,7 +1051,7 @@ __device__ __forceinline__ void compute_w8a8_nw8_bk128(
 #pragma unroll
   for (int nh = 0; nh < 2; ++nh) {
     const int c = nh * 32 + cg * 8;
-    if (col_base + nh * 32 < n) {
+    if (col_base + c < n) {
       if (is_sb_aligned) {
         const float4* sb_vec = reinterpret_cast<const float4*>(sb_e + c);
         const float4 lo = sb_vec[0];
@@ -1150,7 +1155,7 @@ __device__ __forceinline__ void compute_w8a8_tile(
     av1 = uint32_t(cr1) * uint32_t(lda) + uint32_t(((tid & 3) ^ ((r1 >> 1) & 3)) * 16);
   }
 
-  const int n32 = n >> 5;
+  const int n32 = (n + 31) >> 5;
   const int stages = k >> 6;
   const N32Word* be = b_ptr + int64_t(expert) * stages * n32 * 128;
   N32Word br = w8_rsrc_b<B_FLAGS>(be);
@@ -1252,7 +1257,7 @@ __device__ __forceinline__ void compute_w8a8_tile(
 #pragma unroll
     for (int nh = 0; nh < N_PER_WAVE; ++nh) {
       const int c = nh * 32 + cg * 8;
-      if (col_base + nh * 32 < n) {
+      if (col_base + c < n) {
         if (is_sb_aligned) {
           const float4* sb_vec = reinterpret_cast<const float4*>(sb_e + c);
           const float4 lo = sb_vec[0];
@@ -1275,7 +1280,7 @@ __device__ __forceinline__ void compute_w8a8_tile(
 #pragma unroll
     for (int nh = 0; nh < N_PER_WAVE; ++nh) {
       const int c = nh * 32 + cg * 8;
-      if (col_base + nh * 32 < n) {
+      if (col_base + c < n) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) bs[nh][i] = sb_e[c + i];
       }
@@ -1445,7 +1450,7 @@ __device__ __forceinline__ void compute_bm256_2x4_w8(
   const uint32_t av0 = uint32_t(cr0) * uint32_t(k) + uint32_t(((tid & 3) ^ ((r0 >> 1) & 3)) * 16);
   const uint32_t av1 = uint32_t(cr1) * uint32_t(k) + uint32_t(((tid & 3) ^ ((r1 >> 1) & 3)) * 16);
 
-  const int n32 = n >> 5;
+  const int n32 = (n + 31) >> 5;
   const int stages = k >> 6;
   const N32Word* be = b_ptr + int64_t(expert) * stages * n32 * 128;
   N32Word br = w8_rsrc_b<B_FLAGS>(be);
@@ -1502,7 +1507,7 @@ __device__ __forceinline__ void compute_bm256_2x4_w8(
 #pragma unroll
   for (int nh = 0; nh < 2; ++nh) {
     const int c = nh * 32 + cg * 8;
-    if (col_base + nh * 32 < n) {
+    if (col_base + c < n) {
       if (is_sb_aligned) {
         const float4* sb_vec = reinterpret_cast<const float4*>(sb_e + c);
         const float4 lo = sb_vec[0];
@@ -1856,7 +1861,7 @@ void dense_splitk_w8_kernel(
   const int64_t channel_base = int64_t(group) * n;
   weight += channel_base * (k / 16);
   channel_scale += channel_base;
-  const int n32 = n >> 5;
+  const int n32 = (n + 31) >> 5;
   const int nt = int(blockIdx.x) % n32;
   const int m_base = (int(blockIdx.x) / n32) * BM;
   if (m_base >= rows) return;
@@ -1966,7 +1971,7 @@ void dense_splitk_w8_kernel(
 
   const int col = nt * 32 + g * 8;
   float bs[8];
-  if (PROJECT || wave == 0) {
+  if ((PROJECT || wave == 0) && col < n) {
 #pragma unroll
     for (int j = 0; j < 8; ++j) bs[j] = channel_scale[col + j];
   }
@@ -2000,7 +2005,7 @@ void dense_splitk_w8_kernel(
       __syncthreads();
     }
     const int owner = PROJECT ? mi % Splits : 0;
-    if (wave == owner && (mi * 16 + r) < m_valid) {
+    if (wave == owner && (mi * 16 + r) < m_valid && col < n) {
 #pragma unroll
       for (int q = 0; q < Splits - 1; ++q) {
         const int slot = (PROJECT ? mi * (Splits - 1) : 0) + q;
@@ -2032,6 +2037,397 @@ void dense_splitk_w8_kernel(
     }
   }
 }
+
+#if defined(HUMMING_TARGET_GFX938)
+// Dense INT8 decode. Each lane owns four even and four odd accumulators.
+__device__ __forceinline__ void store_dense_w8_bf16(
+    I32x4 even, I32x4 odd, float sx, const float* sb, hip_bfloat16* dst) {
+  N32Word packed;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const float lo = w8_rescale<false>(float(even[j]), sx, sb[2 * j]);
+    const float hi = w8_rescale<false>(float(odd[j]), sx, sb[2 * j + 1]);
+    packed[j] = pack_out_pair_w8<hip_bfloat16>(lo, hi);
+  }
+  if ((reinterpret_cast<uintptr_t>(dst) & 15) == 0) {
+    *reinterpret_cast<U16x8*>(dst) = __builtin_bit_cast(U16x8, packed);
+  } else {
+    __builtin_memcpy(dst, &packed, sizeof(packed));
+  }
+}
+
+// [N32][split][even/odd][column group][row] of I32x4. Adjacent lanes in
+// each group access consecutive vectors, with no padding along M.
+template <int S>
+__device__ __forceinline__ int64_t dense_partial_offset_w8(
+    int nt, int split, int group, int rows, int row) {
+  return ((int64_t(nt) * S + split) * 8 + group) * rows + row;
+}
+
+// Specialize the final odd panel outside the loop. Every stage then issues
+// exactly 2*P B vectors and T A vectors without a branch on outstanding loads.
+template <int P, int W, int T, int C>
+__device__ __forceinline__ void accumulate_dense_gfx938_w8(
+    const uint32_t (&a_offsets)[T], N32Word ar, N32Word br,
+    uint32_t b_base, uint32_t b_stride, int lane, int h, int end, I32x4 (&acc)[T][C]) {
+  static_assert(C >= 2 * P);
+  if (h >= end) return;
+  auto load = [&](W8Reg16 (&av)[T], W8Reg16 (&bv)[2 * P], int h) __attribute__((always_inline)) {
+    const uint32_t soff = b_base + uint32_t(h) * b_stride;
+    w8_load_b<P>(bv, lane * 16, br, soff);
+#pragma unroll
+    for (int mi = 0; mi < T; ++mi) {
+      asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen"
+                   : "=v"(av[mi].u4) : "v"(a_offsets[mi]), "s"(ar), "s"(uint32_t(h * 64)) : "memory");
+    }
+    __builtin_amdgcn_sched_barrier(0);
+  };
+
+  auto mma = [&](W8Reg16 (&av)[T], W8Reg16 (&bv)[2 * P]) __attribute__((always_inline)) {
+    // Only pin fragments already covered by a wait. This keeps their MMACs
+    // after the next VMEM issue.
+#pragma unroll
+    for (int mi = 0; mi < T; ++mi) asm volatile("" : "+v"(av[mi].u4) :: "memory");
+#pragma unroll
+    for (int i = 0; i < 2 * P; ++i) asm volatile("" : "+v"(bv[i].u4) :: "memory");
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+#pragma unroll
+      for (int panel = 0; panel < P; ++panel) {
+#pragma unroll
+        for (int parity = 0; parity < 2; ++parity) {
+          const int index = 2 * panel + parity;
+          const I32x2 weight = bv[2 * panel + half].half[parity];
+#pragma unroll
+          for (int mi = 0; mi < T; ++mi) {
+            acc[mi][index] = mmac_i8(av[mi].half[half], weight, acc[mi][index]);
+          }
+        }
+      }
+    }
+    // Anchor the computed results before the next wait even if the compiler
+    // treats MMAC as a pure expression that could otherwise sink past it.
+#pragma unroll
+    for (int mi = 0; mi < T; ++mi) {
+#pragma unroll
+      for (int i = 0; i < 2 * P; ++i) asm volatile("" :: "v"(acc[mi][i]));
+    }
+  };
+
+  // Complete outstanding loads before each loop back edge. Overlap the
+  // next stage with the current MMACs and drain one or two chunks.
+  W8Reg16 a0[T], a1[T], b0[2 * P], b1[2 * P];
+  load(a0, b0, h);
+  wait_w8_loads<0>();
+#pragma clang loop unroll(disable)
+  for (; h + 2 * W < end; h += 2 * W) {
+    load(a1, b1, h + W);
+    mma(a0, b0);
+    wait_w8_loads<0>();
+    load(a0, b0, h + 2 * W);
+    mma(a1, b1);
+    wait_w8_loads<0>();
+  }
+  if (h + W < end) {
+    load(a1, b1, h + W);
+    mma(a0, b0);
+    wait_w8_loads<0>();
+    mma(a1, b1);
+  } else {
+    mma(a0, b0);
+  }
+}
+
+template <int T, int P, int W, int S>
+__global__ __launch_bounds__(64 * W)
+void dense_gfx938_w8_kernel(
+    const uint8_t* __restrict__ a, const N32Word* __restrict__ b,
+    const float* __restrict__ sa, const float* __restrict__ sb,
+    hip_bfloat16* __restrict__ output, I32x4* __restrict__ partials,
+    int rows, int n, int k) {
+  static_assert(T >= 1 && T <= 3 && (P == 1 || P == 2));
+  static_assert(W == 1 || W == 2 || W == 4 || W == 8);
+  static_assert(S == 1 || P == 1);
+  const int nt = int(blockIdx.x) * P;
+  const int split = int(blockIdx.y);
+  const int n32 = (n + 31) >> 5;
+  const int chunks = k >> 6;
+  const int begin = split * chunks / S;
+  const int end = (split + 1) * chunks / S;
+  const int wave = __builtin_amdgcn_readfirstlane(int(threadIdx.x) >> 6);
+  const int lane = int(threadIdx.x) & 63;
+  const int r = lane & 15;
+  const int g = lane >> 4;
+  const uint32_t b_stride = uint32_t(n32) * 2048u;
+  const uint32_t b_base = uint32_t(nt) * 2048u;
+  const N32Word br = w8_rsrc_b<0x00800000u>(b);
+  const N32Word ar = w8_rsrc_a(a, min(k & -k, 8192), uint32_t(rows) * k);
+  uint32_t a_offsets[T];
+#pragma unroll
+  for (int mi = 0; mi < T; ++mi) {
+    a_offsets[mi] = uint32_t(min(mi * 16 + r, rows - 1)) * k + g * 16;
+  }
+
+  I32x4 acc[T][2 * P] = {};
+  if (P == 2 && nt + 1 < n32) {
+    accumulate_dense_gfx938_w8<P, W>(
+        a_offsets, ar, br, b_base, b_stride, lane, begin + wave, end, acc);
+  } else {
+    accumulate_dense_gfx938_w8<1, W>(
+        a_offsets, ar, br, b_base, b_stride, lane, begin + wave, end, acc);
+  }
+
+  extern __shared__ I32x4 dense_partials[];
+  if constexpr (W > 1) {
+#pragma unroll
+    for (int mi = 0; mi < T; ++mi) {
+      const int peer = (wave - mi) & (W - 1);
+      if (peer != 0) {
+        const int slot = mi * (W - 1) + peer - 1;
+#pragma unroll
+        for (int i = 0; i < 2 * P; ++i) {
+          dense_partials[(slot * 2 * P + i) * 64 + lane] = acc[mi][i];
+        }
+      }
+    }
+    __syncthreads();
+  }
+#pragma unroll
+  for (int mi = 0; mi < T; ++mi) {
+    const int row = mi * 16 + r;
+    if (wave != mi % W || row >= rows) continue;
+#pragma unroll
+    for (int panel = 0; panel < P; ++panel) {
+      const int col = (nt + panel) * 32 + g * 8;
+      if (col >= n) continue;
+      I32x4 even = acc[mi][2 * panel];
+      I32x4 odd = acc[mi][2 * panel + 1];
+      if constexpr (W > 1) {
+#pragma unroll
+        for (int q = 0; q < W - 1; ++q) {
+          const int slot = mi * (W - 1) + q;
+          const int base = (slot * 2 * P + 2 * panel) * 64 + lane;
+          even += dense_partials[base];
+          odd += dense_partials[base + 64];
+        }
+      }
+      if constexpr (S > 1) {
+        const int64_t offset = dense_partial_offset_w8<S>(nt, split, g, rows, row);
+        partials[offset] = even;
+        partials[offset + 4 * rows] = odd;
+      } else {
+        store_dense_w8_bf16(even, odd, sa[row], sb + col, output + int64_t(row) * n + col);
+      }
+    }
+  }
+}
+
+// Four waves consume the same A tile. Each of the first T waves transfers
+// 16 rows directly to LDS, using the inverse of w8_read_a_lds's XOR swizzle.
+template <int T, int P, int S>
+__global__ __launch_bounds__(256)
+void dense_gfx938_bn_lds_w8_kernel(
+    const uint8_t* __restrict__ a, const N32Word* __restrict__ b,
+    const float* __restrict__ sa, const float* __restrict__ sb,
+    hip_bfloat16* __restrict__ output, I32x4* __restrict__ partials,
+    int rows, int n, int k) {
+  static_assert(T >= 1 && T <= 3 && (P == 1 || P == 2));
+  static_assert(S == 1 || P == 1);
+  extern __shared__ N32Word lds_a[];
+  const uint32_t lds0 = uint32_t(reinterpret_cast<uintptr_t>(lds_a));
+  const uint32_t lds1 = lds0 + T * 1024u;
+  const int tid = int(threadIdx.x);
+  const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
+  const int lane = tid & 63;
+  const int r = lane & 15;
+  const int g = lane >> 4;
+  const int nt = (int(blockIdx.x) * 4 + wave) * P;
+  const int n32 = (n + 31) >> 5;
+  const int split = int(blockIdx.y);
+  const int chunks = k >> 6;
+  const int begin = split * chunks / S;
+  const int end = (split + 1) * chunks / S;
+  const N32Word ar = w8_rsrc_a(a, min(k & -k, 8192), uint32_t(rows) * k);
+  const N32Word br = w8_rsrc_b<0x00800000u>(b);
+  const int producer_row = tid >> 2;
+  const int producer_group = (tid & 3) ^ ((producer_row >> 1) & 3);
+  const uint32_t a_offset = uint32_t(min(producer_row, rows - 1)) * k + producer_group * 16;
+  I32x4 acc[T][2 * P] = {};
+
+  auto mma = [&](uint32_t base, W8Reg16 (&bv)[2 * P]) __attribute__((always_inline)) {
+    W8Reg16 av[T];
+    w8_read_a_lds<T, 0>(av, base, r, g);
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+    for (int mi = 0; mi < T; ++mi) asm volatile("" : "+v"(av[mi].u4) :: "memory");
+    w8_mma_half<0, T, P, 0, 0, false>(av, bv[0], bv[1], acc);
+    w8_mma_half<0, T, P, 0, 1, false>(av, bv[0], bv[1], acc);
+    if constexpr (P == 2) {
+      if (nt + 1 < n32) {
+        w8_mma_half<0, T, P, 1, 0, false>(av, bv[2], bv[3], acc);
+        w8_mma_half<0, T, P, 1, 1, false>(av, bv[2], bv[3], acc);
+      }
+    }
+#pragma unroll
+    for (int mi = 0; mi < T; ++mi) {
+#pragma unroll
+      for (int i = 0; i < 2 * P; ++i) asm volatile("" :: "v"(acc[mi][i]));
+    }
+  };
+
+  // Bind the next B registers to their wait *before* merging the tail paths.
+  // An intermediate register copy from an unfinished inline VMEM load would
+  // race the transfer. The same wait covers A, including on B-inactive waves.
+  auto stage = [&](int h, uint32_t next, W8Reg16 (&dst)[2 * P], uint32_t cur,
+                   W8Reg16 (&src)[2 * P], bool first = false) __attribute__((always_inline)) {
+    if (wave < T) {
+      const uint32_t m0 = next + uint32_t(wave) * 1024u;
+      asm volatile("s_mov_b32 m0, %1\n\tbuffer_load_dwordx4 %0, %2, %3 offen lds\n"
+                   : : "v"(a_offset), "s"(m0), "s"(ar), "s"(uint32_t(h * 64)) : "memory");
+    }
+    const uint32_t soff = (uint32_t(h) * n32 + nt) * 2048u;
+    if (nt + P <= n32) {
+      w8_load_b<P>(dst, lane * 16, br, soff);
+      if (!first) mma(cur, src);
+      if constexpr (P == 2) {
+        asm volatile("s_waitcnt vmcnt(0)" : "+v"(dst[0].u4), "+v"(dst[1].u4),
+                     "+v"(dst[2].u4), "+v"(dst[3].u4) :: "memory");
+      } else {
+        asm volatile("s_waitcnt vmcnt(0)" : "+v"(dst[0].u4), "+v"(dst[1].u4) :: "memory");
+      }
+    } else if (P == 2 && nt < n32) {
+      w8_load_b<1>(dst, lane * 16, br, soff);
+      if (!first) mma(cur, src);
+      asm volatile("s_waitcnt vmcnt(0)" : "+v"(dst[0].u4), "+v"(dst[1].u4) :: "memory");
+    } else {
+      wait_w8_loads<0>();
+    }
+    // All waves have finished reading cur before it becomes next again.
+    __syncthreads();
+  };
+
+  if (begin < end) {
+    W8Reg16 b0[2 * P] = {}, b1[2 * P] = {};
+    int h = begin;
+    stage(h, lds0, b0, lds1, b1, true);
+#pragma clang loop unroll(disable)
+    for (; h + 2 < end; h += 2) {
+      stage(h + 1, lds1, b1, lds0, b0);
+      stage(h + 2, lds0, b0, lds1, b1);
+    }
+    if (h + 1 < end) {
+      stage(h + 1, lds1, b1, lds0, b0);
+      if (nt < n32) mma(lds1, b1);
+    } else if (nt < n32) {
+      mma(lds0, b0);
+    }
+  }
+
+#pragma unroll
+  for (int mi = 0; mi < T; ++mi) {
+    const int row = mi * 16 + r;
+    if (row >= rows) continue;
+#pragma unroll
+    for (int panel = 0; panel < P; ++panel) {
+      const int col = (nt + panel) * 32 + g * 8;
+      if (col >= n) continue;
+      if constexpr (S > 1) {
+        const int64_t offset = dense_partial_offset_w8<S>(nt, split, g, rows, row);
+        partials[offset] = acc[mi][0];
+        partials[offset + 4 * rows] = acc[mi][1];
+      } else {
+        store_dense_w8_bf16(acc[mi][2 * panel], acc[mi][2 * panel + 1], sa[row], sb + col,
+                            output + int64_t(row) * n + col);
+      }
+    }
+  }
+}
+
+template <int S>
+__global__ __launch_bounds__(64)
+void reduce_dense_gfx938_w8_kernel(
+    const I32x4* __restrict__ partials, const float* __restrict__ sa, const float* __restrict__ sb,
+    hip_bfloat16* __restrict__ output, int rows, int n) {
+  const int nt = int(blockIdx.x);
+  const int lane = int(threadIdx.x);
+  const int row = int(blockIdx.y) * 16 + (lane & 15);
+  const int g = lane >> 4;
+  const int col = nt * 32 + g * 8;
+  if (row >= rows || col >= n) return;
+  I32x4 even = {}, odd = {};
+#pragma unroll
+  for (int split = 0; split < S; ++split) {
+    const int64_t offset = dense_partial_offset_w8<S>(nt, split, g, rows, row);
+    even += partials[offset];
+    odd += partials[offset + 4 * rows];
+  }
+  store_dense_w8_bf16(even, odd, sa[row], sb + col, output + int64_t(row) * n + col);
+}
+
+template <int T, int P, int W, int S = 1, bool LDS_A = false>
+int launch_dense_gfx938_w8(
+    const uint8_t* a, const N32Word* b, const float* sa, const float* sb, hip_bfloat16* out,
+    I32x4* partials, int64_t workspace_bytes, int rows, int n, int k, hipStream_t stream) {
+  static_assert(!LDS_A || W == 4);
+  constexpr int panels = LDS_A ? 4 * P : P;
+  constexpr int lds_bytes = LDS_A ? 2048 * T : 2048 * T * P * (W - 1);
+  static_assert(lds_bytes <= 64 * 1024);
+  const int n32 = (n + 31) / 32;
+  const int tiles = (n32 + panels - 1) / panels;
+  if constexpr (S > 1) {
+    const int64_t required = int64_t(n32) * S * rows * 32 * 4;
+    if (!partials || (reinterpret_cast<uintptr_t>(partials) & 15) || workspace_bytes < required) {
+      return hipErrorInvalidValue;
+    }
+  }
+  const dim3 grid(tiles, S);
+  if constexpr (LDS_A) {
+    dense_gfx938_bn_lds_w8_kernel<T, P, S>
+        <<<grid, 256, lds_bytes, stream>>>(a, b, sa, sb, out, partials, rows, n, k);
+  } else {
+    dense_gfx938_w8_kernel<T, P, W, S>
+        <<<grid, W * 64, lds_bytes, stream>>>(a, b, sa, sb, out, partials, rows, n, k);
+  }
+  if constexpr (S > 1) {
+    const hipError_t status = hipGetLastError();
+    if (status != hipSuccess) return status;
+    reduce_dense_gfx938_w8_kernel<S>
+        <<<dim3(n32, T), 64, 0, stream>>>(partials, sa, sb, out, rows, n);
+  }
+  return hipGetLastError();
+}
+
+template <int T>
+int dispatch_dense_gfx938_w8(
+    const void* input, const void* weight, const float* sa, const float* sb, void* output,
+    void* workspace, int64_t bytes, int m, int n, int k, int schedule, hipStream_t stream) {
+  const auto* a = static_cast<const uint8_t*>(input);
+  const auto* b = static_cast<const N32Word*>(weight);
+  auto* c = static_cast<hip_bfloat16*>(output);
+  auto* ws = static_cast<I32x4*>(workspace);
+  constexpr bool lds_a = true;
+  // Keep these IDs in sync with GFX938_W8A8_DENSE_SCHEDULES in tune/hcu.py.
+  switch (schedule) {
+    case 40: return launch_dense_gfx938_w8<T, 1, 1>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    case 41: return launch_dense_gfx938_w8<T, 1, 2>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    case 42: return launch_dense_gfx938_w8<T, 1, 4>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    case 43: return launch_dense_gfx938_w8<T, 1, 8>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    case 44: return launch_dense_gfx938_w8<T, 2, 1>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    case 45: return launch_dense_gfx938_w8<T, 2, 2>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    case 46: return launch_dense_gfx938_w8<T, 2, 4>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    case 47: return launch_dense_gfx938_w8<T, 1, 2, 4>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    case 48: return launch_dense_gfx938_w8<T, 1, 4, 7>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    case 49: return launch_dense_gfx938_w8<T, 1, 2, 7>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    case 50: return launch_dense_gfx938_w8<T, 1, 2, 8>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    case 51: return launch_dense_gfx938_w8<T, 1, 4, 1, lds_a>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    case 52: return launch_dense_gfx938_w8<T, 2, 4, 1, lds_a>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    case 53: return launch_dense_gfx938_w8<T, 1, 4, 4, lds_a>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    case 54: return launch_dense_gfx938_w8<T, 1, 4, 8, lds_a>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    default: return hipErrorInvalidValue;
+  }
+}
+#endif
 
 template <int FMT, typename Out, typename Count>
 __global__ __launch_bounds__(256, 4)
@@ -3158,8 +3554,8 @@ int launch_mode_w8(
     }
   }
 
-  // Legacy two-panel waves cannot own the final odd N32 panel. This
-  // also covers explicit legacy schedules and FP16 output on packed heads.
+  // One-panel waves handle odd N32 counts and partially populated N32 tails,
+  // including explicit legacy schedules, FP16 output and prefill.
   if ((n & 63) && eff_sched != 6) eff_sched = 8;
   switch (eff_sched) {
     case 1:
@@ -3184,7 +3580,7 @@ int launch_mode_w8(
       return hipGetLastError();
     case 6:
       if constexpr (LAY_MODE == 0) {
-        const int n32 = n >> 5;
+        const int n32 = (n + 31) >> 5;
         if (rows_or_cap <= 16) {
           dense_splitk_w8_kernel<FMT, Out, 1>
               <<<dim3(n32 * ((rows_or_cap + 15) >> 4)), dim3(256), 6144, stream>>>(
@@ -3538,13 +3934,14 @@ extern "C" int humming_pack_w8a8_n32(
   if (e <= 0 || n <= 0 || k <= 0) return hipSuccess;
   auto s_ptr = static_cast<const uint32_t*>(src);
   auto d_ptr = static_cast<N32Word*>(dst);
+  const int n_tiles = (n + 31) / 32;
   for (int e_off = 0; e_off < e; e_off += 32768) {
     const int chunk_e = min(32768, e - e_off);
     if (xor_sign) {
-      pack_w8a8_n32_kernel<true><<<dim3(n / 32, k / 64, chunk_e), dim3(64), 0, stream>>>(
+      pack_w8a8_n32_kernel<true><<<dim3(n_tiles, k / 64, chunk_e), dim3(64), 0, stream>>>(
           s_ptr, d_ptr, n, k, e_off);
     } else {
-      pack_w8a8_n32_kernel<false><<<dim3(n / 32, k / 64, chunk_e), dim3(64), 0, stream>>>(
+      pack_w8a8_n32_kernel<false><<<dim3(n_tiles, k / 64, chunk_e), dim3(64), 0, stream>>>(
           s_ptr, d_ptr, n, k, e_off);
     }
     hipError_t err = hipGetLastError();
@@ -3557,8 +3954,23 @@ extern "C" int humming_gemm_w8a8_n32(
     const void* a, const void* w, const float* sa, const float* sw, void* o,
     const void* counts, const int* sorted, const int* ids, const int* padded,
     int rows, int e, int n, int k, int mode, int blocks, int top_k, int block_rows,
-    int sorted_capacity, int fp16, int wide, int fmt, hipStream_t stream) {
+    int sorted_capacity, int fp16, int wide, int fmt, void* workspace, int64_t bytes, hipStream_t stream) {
   using namespace humming::hip;
+  const int dense_schedule = (mode >> 4) & 0xff;
+  if (dense_schedule >= 40 && dense_schedule <= 54) {
+#if defined(HUMMING_TARGET_GFX938)
+    const bool dense_i8 = (mode & 0xf) == 0 && e == 1 && fmt == 0 && !fp16;
+    if (dense_i8 && rows > 0 && rows <= 48) {
+      if (n <= 0 || n % 8 || k <= 0 || k % 64 || (int64_t(n) + 31) / 32 * 32 * k > (1ll << 31)) {
+        return hipErrorInvalidValue;
+      }
+      auto launch = rows <= 16 ? dispatch_dense_gfx938_w8<1>
+                              : (rows <= 32 ? dispatch_dense_gfx938_w8<2> : dispatch_dense_gfx938_w8<3>);
+      return launch(a, w, sa, sw, o, workspace, bytes, rows, n, k, dense_schedule, stream);
+    }
+#endif
+    mode &= ~(0xff << 4);
+  }
 #if defined(HUMMING_TARGET_GFX936)
   const int routing = mode & 0xf;
   const int schedule = (mode >> 4) & 0xff;
