@@ -14,12 +14,23 @@ __device__ __forceinline__ int weight_tile_offset(int k_tile, int n_tile, int n_
   return (k_tile / 4) * n_tiles * 4 + (n_tile / 16) * 64 + (k_tile % 4) * 16 + n_tile % 16;
 }
 
-__device__ __forceinline__ N32Word n32_resource(const void* ptr, bool activation) {
-  const auto addr = reinterpret_cast<uintptr_t>(ptr);
+template <bool MACRO_PANEL>
+__device__ __forceinline__ int w4_tile_offset(int h, int nt, int n32) {
+  if constexpr (MACRO_PANEL) return weight_tile_offset(h, nt, n32);
+  return h * n32 + nt;
+}
+
+// Keep the whole descriptor uniform, including the size computed from live rows.
+__device__ __forceinline__ N32Word make_n32_resource(uintptr_t addr, uint32_t flags, uint32_t bytes) {
   return {
-      unsigned(__builtin_amdgcn_readfirstlane(unsigned(addr))),
-      unsigned(__builtin_amdgcn_readfirstlane(unsigned(addr >> 32))) | (activation ? 0x40800000u : 0x00800000u),
-      0x80000000u, 0x00020000u};
+      uint32_t(__builtin_amdgcn_readfirstlane(uint32_t(addr))),
+      uint32_t(__builtin_amdgcn_readfirstlane(uint32_t(addr >> 32) | flags)),
+      uint32_t(__builtin_amdgcn_readfirstlane(bytes)),
+      uint32_t(__builtin_amdgcn_readfirstlane(0x00020000u))};
+}
+
+__device__ __forceinline__ N32Word n32_resource(const void* ptr, bool activation) {
+  return make_n32_resource(reinterpret_cast<uintptr_t>(ptr), activation ? 0x40800000u : 0x00800000u, 0x80000000u);
 }
 
 template <int remaining, bool rendezvous = false>
@@ -286,7 +297,7 @@ __global__ __launch_bounds__(256, 1) void masked_w4a8_n32(
 #endif
   return;
 }
-template <typename Out, typename Count, bool indexed, bool int4>
+template <typename Out, typename Count, bool indexed, bool int4, bool MACRO_PANEL = true>
 __global__ void n32_routed(const int8_t* a, const N32Word* w, const float* sa, const float* sw, Out* out,
                            const Count* offsets, const int* sorted, const int* ids, const int* padded, int rows,
                            int experts, int n, int k, int top_k, int block_rows, int sorted_capacity) {
@@ -295,9 +306,11 @@ __global__ void n32_routed(const int8_t* a, const N32Word* w, const float* sa, c
   if (tile >= n / 32) return;
   int e = blockIdx.z, first, live;
   if constexpr (indexed) {
-    first = blockIdx.y * block_rows;
-    live = min(block_rows, min(*padded, sorted_capacity) - first);
-    if (live <= 0) return;
+    const int64_t start = int64_t(blockIdx.y) * block_rows;
+    const int limit = min(*padded, sorted_capacity);
+    if (start >= limit) return;
+    first = int(start);
+    live = min(block_rows, limit - first);
     e = ids[blockIdx.y];
     if (e < 0 || e >= experts) return;
   } else {
@@ -320,7 +333,7 @@ __global__ void n32_routed(const int8_t* a, const N32Word* w, const float* sa, c
     const auto* act_vec = reinterpret_cast<const Frag*>(act);
     for (int h = 0; h < k / 64; h++) {
       Frag x = act_vec[4 * h + g];
-      n32_dot(x, weights[long(weight_tile_offset(h, tile, n / 32)) * 64], sum);
+      n32_dot(x, weights[long(w4_tile_offset<MACRO_PANEL>(h, tile, n / 32)) * 64], sum);
     }
     if (valid) {
       const int col = tile * 32 + g * 8;
@@ -340,7 +353,7 @@ __global__ void n32_routed(const int8_t* a, const N32Word* w, const float* sa, c
 
 // Place both K32 fragments of two output columns in a single 128-bit lane
 // load. MMAC A-first gives the lane eight consecutive output channels.
-template <bool int4>
+template <bool int4, bool MACRO_PANEL = true>
 __global__ void pack_n32(const unsigned* src, N32Word* dst, int n, int k) {
   const int t = blockIdx.x, h = blockIdx.y, e = blockIdx.z, lane = threadIdx.x;
   const int r = lane % 16, g = lane / 16;
@@ -351,7 +364,8 @@ __global__ void pack_n32(const unsigned* src, N32Word* dst, int n, int k) {
   for (int pair = 0; pair < 2; pair++) {
 #pragma unroll
     for (int half = 0; half < 2; half++) {
-      unsigned x = src[index + long(pair) * k / 8 + half] ^ 0x88888888u;
+      unsigned x = 0;
+      if (MACRO_PANEL || col + pair < n) x = src[index + long(pair) * k / 8 + half] ^ 0x88888888u;
       if constexpr (int4)
         v[2 * pair + half] = x;
       else {
@@ -363,7 +377,8 @@ __global__ void pack_n32(const unsigned* src, N32Word* dst, int n, int k) {
       }
     }
   }
-  dst[(long(e) * (k / 64) * (n / 32) + weight_tile_offset(h, t, n / 32)) * 64 + lane] = v;
+  const int n32 = (n + 31) / 32;
+  dst[(long(e) * (k / 64) * n32 + w4_tile_offset<MACRO_PANEL>(h, t, n32)) * 64 + lane] = v;
   return;
 }
 
@@ -372,34 +387,20 @@ using U16x8 = unsigned short __attribute__((ext_vector_type(8)));
 
 __device__ __forceinline__ N32Word prefill_rsrc_a(const void* ptr, int stride, uint32_t size_bytes) {
   const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
-  uint32_t hi = uint32_t(addr >> 32);
+  uint32_t flags = 0;
   if (((stride ^ (stride - 1)) == 0) || ((stride & 128) == 0)) {
-    hi |= (1u << 30) | ((uint32_t(stride) & 0x3fffu) << 16);
+    flags = (1u << 30) | ((uint32_t(stride) & 0x3fffu) << 16);
   }
-  return {
-      uint32_t(__builtin_amdgcn_readfirstlane(uint32_t(addr))),
-      uint32_t(__builtin_amdgcn_readfirstlane(hi)),
-      size_bytes,
-      0x00020000u};
+  return make_n32_resource(addr, flags, size_bytes);
 }
 
 template <uint32_t B_FLAGS>
 __device__ __forceinline__ N32Word prefill_rsrc_b(const void* ptr) {
-  const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
-  return {
-      uint32_t(__builtin_amdgcn_readfirstlane(uint32_t(addr))),
-      uint32_t(__builtin_amdgcn_readfirstlane(uint32_t(addr >> 32))) | B_FLAGS,
-      0x80000000u,
-      0x00020000u};
+  return make_n32_resource(reinterpret_cast<uintptr_t>(ptr), B_FLAGS, 0x80000000u);
 }
 
 __device__ __forceinline__ N32Word prefill_rsrc_c(const void* ptr, uint32_t size_bytes) {
-  const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
-  return {
-      uint32_t(__builtin_amdgcn_readfirstlane(uint32_t(addr))),
-      uint32_t(__builtin_amdgcn_readfirstlane(uint32_t(addr >> 32))),
-      size_bytes,
-      0x00020000u};
+  return make_n32_resource(reinterpret_cast<uintptr_t>(ptr), 0, size_bytes);
 }
 
 __device__ __forceinline__ void prefill_sync_cta() {
@@ -591,6 +592,13 @@ __device__ __forceinline__ void prefill_read_a_lds(PrefillReg16 (&a_reg)[M_TILES
         "ds_read_b128 %2, %4 offset:2048\n\t"
         "ds_read_b128 %3, %4 offset:3072\n"
         : "=&v"(a_reg[0].u4), "=&v"(a_reg[1].u4), "=&v"(a_reg[2].u4), "=&v"(a_reg[3].u4)
+        : "v"(off) : "memory");
+  } else if constexpr (M_TILES == 3) {
+    asm volatile(
+        "ds_read_b128 %0, %3 offset:0\n\t"
+        "ds_read_b128 %1, %3 offset:1024\n\t"
+        "ds_read_b128 %2, %3 offset:2048\n"
+        : "=&v"(a_reg[0].u4), "=&v"(a_reg[1].u4), "=&v"(a_reg[2].u4)
         : "v"(off) : "memory");
   } else if constexpr (M_TILES == 2) {
     asm volatile(
@@ -2363,6 +2371,7 @@ void kernel_dense_splitk4_n32(
   }
   for (; base < chunks; base += Splits) {
     const int h = base + wave;
+    if (h >= chunks) break;
     N32Word wv = n32_weight(wb, lane * 16, weight_tile_offset(h, nt, n32) * 1024);
     N32Word xv[M_TILES];
 #pragma unroll
@@ -2968,6 +2977,546 @@ void kernel_slider_bm256_2x4_n32(
   }
 }
 
+// W4A8 dense decode and single-panel prefill. The packed nibbles are
+// shifted into the high half of each byte, so all sums include a factor of 16.
+// A uniform epilogue flag lets BF16 and FP16 share all VMEM and MMAC code.
+__device__ __forceinline__ void store_dense_w4(
+    I32x4 even, I32x4 odd, float token_scale, const float* sb, uint16_t* dst, bool fp16) {
+  const float sx = token_scale * 0.0625f;
+  N32Word packed;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const float lo = float(even[j]) * sx * sb[2 * j];
+    const float hi = float(odd[j]) * sx * sb[2 * j + 1];
+    packed[j] = fp16 ? pack_out_pair_n32<half>(lo, hi) : pack_out_pair_n32<hip_bfloat16>(lo, hi);
+  }
+  if ((reinterpret_cast<uintptr_t>(dst) & 15) == 0) {
+    *reinterpret_cast<U16x8*>(dst) = __builtin_bit_cast(U16x8, packed);
+  } else {
+    __builtin_memcpy(dst, &packed, sizeof(packed));
+  }
+}
+
+// INT32x4 vectors in [N32, split, parity, group, row] order. No padding along M.
+__device__ __forceinline__ int64_t dense_partial_offset_w4(
+    int nt, int splits, int split, int group, int rows, int row) {
+  return ((int64_t(nt) * splits + split) * 8 + group) * rows + row;
+}
+
+template <bool MACRO_PANEL, int P>
+__device__ __forceinline__ void load_dense_b_w4(
+    N32Word (&bv)[P], N32Word br, int lane, int h, int nt, int n32) {
+  const uint32_t offset = uint32_t(__builtin_amdgcn_readfirstlane(w4_tile_offset<MACRO_PANEL>(h, nt, n32))) * 1024u;
+  if constexpr (P == 1) {
+    bv[0] = n32_weight(br, lane * 16, offset);
+  } else if constexpr (MACRO_PANEL) {
+    // Even nt never straddles a 16-panel boundary.
+    prefill_load_b_pair(bv, lane * 16, br, offset);
+  } else {
+    // Duplicate the last vector for an odd tail. Its stores are masked.
+    prefill_load_b_pair<true>(bv, lane * 16, br, offset, nt + 1 < n32 ? 1024u : 0u);
+  }
+}
+
+template <int T, int P>
+__device__ __forceinline__ void mma_dense_w4(
+    PrefillReg16 (&av)[T], N32Word (&bv)[P], I32x4 (&acc)[T][2 * P]) {
+#pragma unroll
+  for (int mi = 0; mi < T; ++mi) asm volatile("" : "+v"(av[mi].u4) :: "memory");
+#pragma unroll
+  for (int panel = 0; panel < P; ++panel) {
+    asm volatile("" : "+v"(bv[panel]) :: "memory");
+    I32x2 bd[4];
+    prefill_decode_b(bv[panel], 0xf0f0f0f0u, bd);
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+#pragma unroll
+      for (int parity = 0; parity < 2; ++parity) {
+        const int i = 2 * panel + parity;
+#pragma unroll
+        for (int mi = 0; mi < T; ++mi) {
+          acc[mi][i] = mmac_i8(av[mi].half[half], bd[2 * parity + half], acc[mi][i]);
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int mi = 0; mi < T; ++mi) {
+#pragma unroll
+    for (int i = 0; i < 2 * P; ++i) asm volatile("" :: "v"(acc[mi][i]));
+  }
+}
+
+template <bool MACRO_PANEL, int W, int T, int P>
+__device__ __forceinline__ void accumulate_dense_w4(
+    const uint32_t (&a_offsets)[T], N32Word ar, N32Word br, int nt, int n32,
+    int lane, int h, int end, I32x4 (&acc)[T][2 * P]) {
+  if (h >= end) return;
+  auto load = [&](PrefillReg16 (&av)[T], N32Word (&bv)[P], int chunk) __attribute__((always_inline)) {
+    load_dense_b_w4<MACRO_PANEL>(bv, br, lane, chunk, nt, n32);
+#pragma unroll
+    for (int mi = 0; mi < T; ++mi) {
+      asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen"
+                   : "=v"(av[mi].u4) : "v"(a_offsets[mi]), "s"(ar), "s"(uint32_t(chunk * 64)) : "memory");
+    }
+    __builtin_amdgcn_sched_barrier(0);
+  };
+
+  PrefillReg16 a0[T], a1[T];
+  N32Word b0[P], b1[P];
+  load(a0, b0, h);
+  wait_n32_loads<0>();
+#pragma clang loop unroll(disable)
+  for (; h + 2 * W < end; h += 2 * W) {
+    load(a1, b1, h + W);
+    mma_dense_w4<T, P>(a0, b0, acc);
+    wait_n32_loads<0>();
+    load(a0, b0, h + 2 * W);
+    mma_dense_w4<T, P>(a1, b1, acc);
+    wait_n32_loads<0>();
+  }
+  if (h + W < end) {
+    load(a1, b1, h + W);
+    mma_dense_w4<T, P>(a0, b0, acc);
+    wait_n32_loads<0>();
+    mma_dense_w4<T, P>(a1, b1, acc);
+  } else {
+    mma_dense_w4<T, P>(a0, b0, acc);
+  }
+}
+
+template <bool MACRO_PANEL, bool PARTIAL, int T, int P, int W>
+__global__ __launch_bounds__(64 * W)
+void dense_decode_w4_kernel(
+    const int8_t* __restrict__ a, const N32Word* __restrict__ b,
+    const float* __restrict__ sa, const float* __restrict__ sb,
+    uint16_t* __restrict__ output, I32x4* __restrict__ partials,
+    int rows, int n, int k, bool fp16) {
+  using Acc = I32x4;
+  static_assert(T >= 1 && T <= 4 && (P == 1 || P == 2));
+  static_assert(W == 1 || W == 2 || W == 4 || W == 8);
+  static_assert(!PARTIAL || P == 1);
+  const int splits = PARTIAL ? int(gridDim.y) : 1;
+  const int nt = int(blockIdx.x) * P;
+  const int split = int(blockIdx.y);
+  const int n32 = (n + 31) >> 5;
+  const int chunks = k >> 6;
+  const int begin = split * chunks / splits;
+  const int end = (split + 1) * chunks / splits;
+  const int wave = __builtin_amdgcn_readfirstlane(int(threadIdx.x) >> 6);
+  const int lane = int(threadIdx.x) & 63;
+  const int r = lane & 15;
+  const int g = lane >> 4;
+  const N32Word br = prefill_rsrc_b<0x00800000u>(b);
+  const N32Word ar = prefill_rsrc_a(a, min(k & -k, 8192), uint32_t(rows) * k);
+  uint32_t a_offsets[T];
+#pragma unroll
+  for (int mi = 0; mi < T; ++mi) {
+    a_offsets[mi] = uint32_t(min(mi * 16 + r, rows - 1)) * k + g * 16;
+  }
+
+  Acc acc[T][2 * P] = {};
+  accumulate_dense_w4<MACRO_PANEL, W, T, P>(a_offsets, ar, br, nt, n32, lane, begin + wave, end, acc);
+
+  extern __shared__ N32Word dense_storage[];
+  auto* dense_partials = reinterpret_cast<Acc*>(dense_storage);
+  if constexpr (W > 1) {
+#pragma unroll
+    for (int mi = 0; mi < T; ++mi) {
+      const int peer = (wave - mi) & (W - 1);
+      if (peer != 0) {
+        const int slot = mi * (W - 1) + peer - 1;
+#pragma unroll
+        for (int i = 0; i < 2 * P; ++i) {
+          dense_partials[(slot * 2 * P + i) * 64 + lane] = acc[mi][i];
+        }
+      }
+    }
+    __syncthreads();
+  }
+#pragma unroll
+  for (int mi = 0; mi < T; ++mi) {
+    const int row = mi * 16 + r;
+    if (wave != mi % W || row >= rows) continue;
+#pragma unroll
+    for (int panel = 0; panel < P; ++panel) {
+      const int col = (nt + panel) * 32 + g * 8;
+      if (col >= n) continue;
+      Acc even = acc[mi][2 * panel];
+      Acc odd = acc[mi][2 * panel + 1];
+      if constexpr (W > 1) {
+#pragma unroll
+        for (int q = 0; q < W - 1; ++q) {
+          const int slot = mi * (W - 1) + q;
+          const int base = (slot * 2 * P + 2 * panel) * 64 + lane;
+          even += dense_partials[base];
+          odd += dense_partials[base + 64];
+        }
+      }
+      if constexpr (PARTIAL) {
+        const int64_t offset = dense_partial_offset_w4(nt, splits, split, g, rows, row);
+        partials[offset] = even;
+        partials[offset + 4 * rows] = odd;
+      } else {
+        store_dense_w4(even, odd, sa[row], sb + col, output + int64_t(row) * n + col, fp16);
+      }
+    }
+  }
+}
+
+// Four waves share a double-buffered A tile. Inactive N waves must still
+// produce their rows of A and participate in every stage barrier.
+template <bool MACRO_PANEL, bool PARTIAL, int T, int P, bool INDEXED = false>
+__device__ __forceinline__ void compute_lds_w4(
+    const int8_t* a, const N32Word* b, const float* sa, const float* sb, uint16_t* output,
+    int rows, int n, int k, int bx, uint32_t lds0, bool fp16, I32x4* partials = nullptr,
+    const int* sorted = nullptr, int source_rows = 0, int top_k = 1) {
+  static_assert(T == 8 || (T >= 1 && T <= 4));
+  static_assert(!PARTIAL || (P == 1 && !INDEXED));
+  const uint32_t lds1 = lds0 + T * 1024u;
+  const int tid = int(threadIdx.x);
+  const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
+  const int lane = tid & 63;
+  const int r = lane & 15;
+  const int g = lane >> 4;
+  const int nt = (bx * 4 + wave) * P;
+  const int n32 = (n + 31) >> 5;
+  const int splits = PARTIAL ? int(gridDim.y) : 1;
+  const int split = PARTIAL ? int(blockIdx.y) : 0;
+  const int chunks = k >> 6;
+  const int begin = split * chunks / splits;
+  const int end = (split + 1) * chunks / splits;
+  const N32Word ar = INDEXED ? prefill_rsrc_c(a, uint32_t(source_rows) * k)
+                             : prefill_rsrc_a(a, min(k & -k, 8192), uint32_t(rows) * k);
+  const N32Word br = prefill_rsrc_b<0x00800000u>(b);
+  const int producer_row = tid >> 2;
+  const int producer_group = (tid & 3) ^ ((producer_row >> 1) & 3);
+  auto a_offset = [&](int row) __attribute__((always_inline)) {
+    int src = min(row, rows - 1);
+    if constexpr (INDEXED) {
+      const int dst = sorted[src];
+      src = unsigned(dst) < unsigned(source_rows * top_k) ? dst / top_k : 0;
+    }
+    return uint32_t(src) * k + producer_group * 16;
+  };
+  const uint32_t av0 = a_offset(producer_row);
+  const uint32_t av1 = T == 8 ? a_offset(producer_row + 64) : 0;
+  I32x4 acc[T][2 * P] = {};
+
+  auto mma = [&](uint32_t base, N32Word (&bv)[P]) __attribute__((always_inline)) {
+    PrefillReg16 av[T];
+    prefill_read_a_lds<T, 0>(av, base, r, g);
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    __builtin_amdgcn_sched_barrier(0);
+    mma_dense_w4<T, P>(av, bv, acc);
+  };
+  auto stage = [&](int h, uint32_t next, N32Word (&dst)[P], uint32_t cur,
+                   N32Word (&src)[P], bool first = false) __attribute__((always_inline)) {
+    if (wave < T) {
+      const uint32_t m0 = next + uint32_t(wave) * 1024u;
+      asm volatile("s_mov_b32 m0, %1\n\tbuffer_load_dwordx4 %0, %2, %3 offen lds\n"
+                   : : "v"(av0), "s"(m0), "s"(ar), "s"(uint32_t(h * 64)) : "memory");
+    }
+    if constexpr (T == 8) {
+      const uint32_t m0 = next + uint32_t(wave + 4) * 1024u;
+      asm volatile("s_mov_b32 m0, %1\n\tbuffer_load_dwordx4 %0, %2, %3 offen lds\n"
+                   : : "v"(av1), "s"(m0), "s"(ar), "s"(uint32_t(h * 64)) : "memory");
+    }
+    if (nt < n32) {
+      load_dense_b_w4<MACRO_PANEL>(dst, br, lane, h, nt, n32);
+      if (!first) mma(cur, src);
+      // Bind the loaded VGPRs to their wait before merging the tail paths.
+      if constexpr (P == 2) {
+        asm volatile("s_waitcnt vmcnt(0)" : "+v"(dst[0]), "+v"(dst[1]) :: "memory");
+      } else {
+        asm volatile("s_waitcnt vmcnt(0)" : "+v"(dst[0]) :: "memory");
+      }
+    } else {
+      wait_n32_loads<0>();
+    }
+    __syncthreads();
+  };
+
+  if (begin < end) {
+    N32Word b0[P] = {}, b1[P] = {};
+    int h = begin;
+    stage(h, lds0, b0, lds1, b1, true);
+#pragma clang loop unroll(disable)
+    for (; h + 2 < end; h += 2) {
+      stage(h + 1, lds1, b1, lds0, b0);
+      stage(h + 2, lds0, b0, lds1, b1);
+    }
+    if (h + 1 < end) {
+      stage(h + 1, lds1, b1, lds0, b0);
+      if (nt < n32) mma(lds1, b1);
+    } else if (nt < n32) {
+      mma(lds0, b0);
+    }
+  }
+
+#pragma unroll
+  for (int mi = 0; mi < T; ++mi) {
+    const int row = mi * 16 + r;
+    if (row >= rows) continue;
+    int dst = row, src = row;
+    if constexpr (INDEXED) {
+      dst = sorted[row];
+      if (unsigned(dst) >= unsigned(source_rows * top_k)) continue;
+      src = dst / top_k;
+    }
+#pragma unroll
+    for (int panel = 0; panel < P; ++panel) {
+      const int col = (nt + panel) * 32 + g * 8;
+      if (col >= n) continue;
+      if constexpr (PARTIAL) {
+        const int64_t offset = dense_partial_offset_w4(nt, splits, split, g, rows, row);
+        partials[offset] = acc[mi][0];
+        partials[offset + 4 * rows] = acc[mi][1];
+      } else {
+        store_dense_w4(acc[mi][2 * panel], acc[mi][2 * panel + 1], sa[src], sb + col,
+                       output + int64_t(dst) * n + col, fp16);
+      }
+    }
+  }
+}
+
+template <bool MACRO_PANEL, bool PARTIAL, int T, int P>
+__global__ __launch_bounds__(256)
+void dense_lds_w4_kernel(
+    const int8_t* a, const N32Word* b, const float* sa, const float* sb, uint16_t* c,
+    I32x4* partials, int rows, int n, int k, bool fp16) {
+  extern __shared__ N32Word lds_a[];
+  // For split producers y indexes K partitions. Direct stores also cover
+  // prefill, where y indexes consecutive M tiles.
+  if constexpr (!PARTIAL) {
+    const int row = int(blockIdx.y) * T * 16;
+    a += int64_t(row) * k;
+    sa += row;
+    c += int64_t(row) * n;
+    rows = min(T * 16, rows - row);
+  }
+  compute_lds_w4<MACRO_PANEL, PARTIAL, T, P>(
+      a, b, sa, sb, c, rows, n, k, blockIdx.x, uint32_t(reinterpret_cast<uintptr_t>(lds_a)), fp16, partials);
+}
+
+template <typename Out, int S>
+__global__ __launch_bounds__(64)
+void reduce_dense_decode_w4_kernel(
+    const I32x4* __restrict__ partials, const float* __restrict__ sa, const float* __restrict__ sb,
+    Out* __restrict__ output, int rows, int n) {
+  const int nt = int(blockIdx.x);
+  const int lane = int(threadIdx.x);
+  const int row = int(blockIdx.y) * 16 + (lane & 15);
+  const int g = lane >> 4;
+  const int col = nt * 32 + g * 8;
+  if (row >= rows || col >= n) return;
+  I32x4 even = {}, odd = {};
+#pragma unroll
+  for (int split = 0; split < S; ++split) {
+    const int64_t offset = dense_partial_offset_w4(nt, S, split, g, rows, row);
+    even += partials[offset];
+    odd += partials[offset + 4 * rows];
+  }
+  store_dense_w4(even, odd, sa[row], sb + col, reinterpret_cast<uint16_t*>(output) + int64_t(row) * n + col,
+                 std::is_same_v<Out, half>);
+}
+
+template <bool MACRO_PANEL, typename Out, int T, int P, int W, int S = 1, bool LDS_A = false>
+int launch_dense_w4(
+    const int8_t* a, const N32Word* b, const float* sa, const float* sb, Out* out,
+    void* workspace, int64_t workspace_bytes, int rows, int n, int k, hipStream_t stream) {
+  // Stage 1 shares code across output types and takes S from gridDim.y.
+  constexpr bool fp16 = std::is_same_v<Out, half>;
+  auto* dst = reinterpret_cast<uint16_t*>(out);
+  auto* partials = static_cast<I32x4*>(workspace);
+  static_assert(!LDS_A || W == 4);
+  constexpr int panels = LDS_A ? 4 * P : P;
+  constexpr int lds_bytes = LDS_A ? 2048 * T : 2048 * T * P * (W - 1);
+  static_assert(lds_bytes <= 64 * 1024);
+  const int n32 = (n + 31) / 32;
+  const int tiles = (n32 + panels - 1) / panels;
+  if constexpr (S > 1) {
+    const int64_t required = int64_t(n32) * S * rows * 32 * 4;
+    if (!partials || (reinterpret_cast<uintptr_t>(partials) & 15) || workspace_bytes < required) {
+      return hipErrorInvalidValue;
+    }
+  }
+  const dim3 grid(tiles, S);
+  if constexpr (LDS_A) {
+    dense_lds_w4_kernel<MACRO_PANEL, (S > 1), T, P>
+        <<<grid, 256, lds_bytes, stream>>>(a, b, sa, sb, dst, partials, rows, n, k, fp16);
+  } else {
+    dense_decode_w4_kernel<MACRO_PANEL, (S > 1), T, P, W>
+        <<<grid, W * 64, lds_bytes, stream>>>(a, b, sa, sb, dst, partials, rows, n, k, fp16);
+  }
+  if constexpr (S > 1) {
+    const hipError_t status = hipGetLastError();
+    if (status != hipSuccess) return status;
+    reduce_dense_decode_w4_kernel<Out, S>
+        <<<dim3(n32, T), 64, 0, stream>>>(partials, sa, sb, out, rows, n);
+  }
+  return hipGetLastError();
+}
+
+template <bool MACRO_PANEL, typename Out, int T>
+int dispatch_decode_w4(
+    const int8_t* a, const N32Word* b, const float* sa, const float* sb, Out* c,
+    void* ws, int64_t bytes, int m, int n, int k, int schedule, hipStream_t stream) {
+  switch (schedule) {
+    case 40: return launch_dense_w4<MACRO_PANEL, Out, T, 1, 1>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    case 41: return launch_dense_w4<MACRO_PANEL, Out, T, 1, 2>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    case 42: return launch_dense_w4<MACRO_PANEL, Out, T, 1, 4>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    case 43: return launch_dense_w4<MACRO_PANEL, Out, T, 1, 8>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    case 44: return launch_dense_w4<MACRO_PANEL, Out, T, 2, 1>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    case 45: return launch_dense_w4<MACRO_PANEL, Out, T, 2, 2>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    case 46: return launch_dense_w4<MACRO_PANEL, Out, T, 2, 4>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    case 47: return launch_dense_w4<MACRO_PANEL, Out, T, 1, 2, 4>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    case 48: return launch_dense_w4<MACRO_PANEL, Out, T, 1, 4, 7>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    case 49: return launch_dense_w4<MACRO_PANEL, Out, T, 1, 2, 7>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    case 50: return launch_dense_w4<MACRO_PANEL, Out, T, 1, 2, 8>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    case 51: return launch_dense_w4<MACRO_PANEL, Out, T, 1, 4, 1, true>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    case 52: return launch_dense_w4<MACRO_PANEL, Out, T, 2, 4, 1, true>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    case 53: return launch_dense_w4<MACRO_PANEL, Out, T, 1, 4, 4, true>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    case 54: return launch_dense_w4<MACRO_PANEL, Out, T, 1, 4, 8, true>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    case 55: return launch_dense_w4<MACRO_PANEL, Out, T, 1, 2, 2>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    case 56: return launch_dense_w4<MACRO_PANEL, Out, T, 1, 4, 2, true>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    default: return hipErrorInvalidValue;
+  }
+}
+
+template <bool MACRO_PANEL, typename Out>
+int dispatch_dense_w4(
+    const int8_t* a, const N32Word* b, const float* sa, const float* sb, void* output,
+    void* ws, int64_t bytes, int m, int n, int k, int schedule, hipStream_t stream) {
+  auto* c = static_cast<Out*>(output);
+  if (schedule == 57 || schedule == 58) {
+    const int bm = schedule == 57 ? 64 : 128;
+    const dim3 grid((n + 127) / 128, (m - 1) / bm + 1);
+    if (grid.y > 65535) return hipErrorInvalidValue;
+    auto* dst = static_cast<uint16_t*>(output);
+    constexpr bool fp16 = std::is_same_v<Out, half>;
+    if (schedule == 57) {
+      dense_lds_w4_kernel<MACRO_PANEL, false, 4, 1><<<grid, 256, 8192, stream>>>(a, b, sa, sb, dst, nullptr, m, n, k, fp16);
+    } else {
+      dense_lds_w4_kernel<MACRO_PANEL, false, 8, 1><<<grid, 256, 16384, stream>>>(a, b, sa, sb, dst, nullptr, m, n, k, fp16);
+    }
+    return hipGetLastError();
+  }
+  if (m > 64) return hipErrorInvalidValue;
+  auto launch = m <= 16 ? dispatch_decode_w4<MACRO_PANEL, Out, 1>
+              : m <= 32 ? dispatch_decode_w4<MACRO_PANEL, Out, 2>
+              : m <= 48 ? dispatch_decode_w4<MACRO_PANEL, Out, 3>
+                        : dispatch_decode_w4<MACRO_PANEL, Out, 4>;
+  return launch(a, b, sa, sb, c, ws, bytes, m, n, k, schedule, stream);
+}
+
+// Compact MoE uses the same one-panel-per-wave LDS pipeline as dense prefill.
+// Reuse the wave prefix sum for counts and CSR, including multiple groups of 64 experts.
+template <typename Out, typename Count, int MODE, int T>
+__global__ __launch_bounds__(256)
+void linear_slider_w4_kernel(
+    const int8_t* a, const N32Word* b, const float* sa, const float* sb, Out* c,
+    const Count* layout, int rows_or_cap, int experts, int n, int k) {
+  extern __shared__ N32Word lds_a[];
+  constexpr int BM = T * 16;
+  constexpr int shift = T == 1 ? 4 : (T == 2 ? 5 : 6);
+  const int lane = threadIdx.x & 63;
+  int first = 0, live = 0, prefix = 0;
+  const int tiles = decode_count_tiles<Count, BM, shift, MODE>(
+      layout, rows_or_cap, experts, lane, first, live, prefix);
+  const int columns = (n + 127) / 128;
+  for (int64_t task = blockIdx.x; task < int64_t(tiles) * columns; task += gridDim.x) {
+    int e = 0, base = 0, count = 0, m = 0;
+    decode_resolve_tile<Count, BM, shift, MODE>(
+        layout, rows_or_cap, experts, lane, first, live, prefix, int(task / columns), e, base, count, m);
+    const int64_t row = base + m;
+    compute_lds_w4<false, false, T, 1>(
+        a + row * k, b + int64_t(e) * (k / 64) * (n / 32) * 64, sa + row, sb + int64_t(e) * n,
+        reinterpret_cast<uint16_t*>(c) + row * n, min(BM, count - m), n, k, int(task % columns),
+        uint32_t(reinterpret_cast<uintptr_t>(lds_a)), std::is_same_v<Out, half>);
+    __syncthreads();
+  }
+}
+
+template <typename Out, typename Count, int MODE>
+int launch_linear_slider_w4(
+    const int8_t* a, const N32Word* b, const float* sa, const float* sb, void* output,
+    const void* layout, int rows, int experts, int n, int k, int blocks, hipStream_t stream) {
+  const int rows_or_cap = MODE == 1 ? rows / experts : rows;
+  const int average = (rows - 1) / experts + 1;
+  const int t = average <= 16 ? 1 : (average <= 32 ? 2 : 4);
+  auto kernel = t == 1 ? linear_slider_w4_kernel<Out, Count, MODE, 1>
+              : t == 2 ? linear_slider_w4_kernel<Out, Count, MODE, 2>
+                       : linear_slider_w4_kernel<Out, Count, MODE, 4>;
+  kernel<<<blocks, 256, t * 2048, stream>>>(
+      a, b, sa, sb, static_cast<Out*>(output), static_cast<const Count*>(layout), rows_or_cap, experts, n, k);
+  return hipGetLastError();
+}
+
+// Schedule 30 keeps four waves x two N32 tiles. A sorted block can contain
+// more than one M tile, padding, and invalid destinations.
+template <typename Out, int T>
+__global__ __launch_bounds__(256)
+void linear_indexed_w4_kernel(
+    const int8_t* a, const N32Word* b, const float* sa, const float* sb, Out* c,
+    const int* sorted, const int* ids, const int* padded, int rows, int experts,
+    int n, int k, int top_k, int block_rows, int sorted_capacity, int blocks) {
+  extern __shared__ N32Word lds_a[];
+  constexpr int BM = T * 16;
+  const int limit = max(0, min(*padded, sorted_capacity));
+  const int active = limit ? min(blocks, (limit - 1) / block_rows + 1) : 0;
+  const int columns = (n + 255) / 256;
+  for (int64_t task = blockIdx.x; task < int64_t(active) * columns; task += gridDim.x) {
+    const int block = int(task / columns);
+    const int e = ids[block];
+    if (unsigned(e) >= unsigned(experts)) continue;
+    const int first = block * block_rows;
+    const int live = min(block_rows, limit - first);
+    for (int m = 0; m < live; m += BM) {
+      compute_lds_w4<false, false, T, 2, true>(
+          a, b + int64_t(e) * (k / 64) * (n / 32) * 64, sa, sb + int64_t(e) * n, reinterpret_cast<uint16_t*>(c),
+          min(BM, live - m), n, k, int(task % columns), uint32_t(reinterpret_cast<uintptr_t>(lds_a)),
+          std::is_same_v<Out, half>, nullptr, sorted + first + m, rows, top_k);
+      __syncthreads();
+    }
+  }
+}
+
+template <typename Out>
+int dispatch_linear_moe_w4(
+    const int8_t* a, const N32Word* b, const float* sa, const float* sb, void* output,
+    const void* layout, const int* sorted, const int* ids, const int* padded, int rows, int experts,
+    int n, int k, int mode, int blocks, int top_k, int block_rows, int sorted_capacity, int wide,
+    hipStream_t stream) {
+  const int route = mode & 15;
+  const int schedule = (mode >> 4) & 255;
+  if (route == 1 || route == 2) {
+    if (schedule != 0 || !layout || (route == 1 && rows % experts)) return hipErrorInvalidValue;
+    auto launch = route == 1 ? (wide ? launch_linear_slider_w4<Out, int64_t, 1> : launch_linear_slider_w4<Out, int32_t, 1>)
+                             : (wide ? launch_linear_slider_w4<Out, int64_t, 2> : launch_linear_slider_w4<Out, int32_t, 2>);
+    return launch(a, b, sa, sb, output, layout, rows, experts, n, k, blocks, stream);
+  }
+  if (route != 3 || (schedule != 0 && schedule != 30) || top_k <= 0 || block_rows <= 0 ||
+      !ids || !sorted || !padded || int64_t(rows) * top_k > 0x7fffffff) return hipErrorInvalidValue;
+  auto* c = static_cast<Out*>(output);
+  const bool standard = block_rows == 16 || block_rows == 32 || block_rows == 64 || block_rows == 128;
+  if (!standard || int64_t(rows) * k >= (1LL << 31)) {
+    if (schedule != 0 || blocks > 65535) return hipErrorInvalidValue;
+    n32_routed<Out, int32_t, true, false, false><<<dim3((n + 127) / 128, blocks), 256, 0, stream>>>(
+        a, b, sa, sb, c, nullptr, sorted, ids, padded, rows, experts, n, k, top_k, block_rows, sorted_capacity);
+    return hipGetLastError();
+  }
+  const int hint = (mode >> 12) & 0xffff;
+  const int grid = int(min(int64_t(blocks) * ((n + 255) / 256), int64_t(hint ? hint : 3 * kDefaultCUs)));
+  const int t = min(4, block_rows / 16);
+  auto kernel = t == 1 ? linear_indexed_w4_kernel<Out, 1>
+              : t == 2 ? linear_indexed_w4_kernel<Out, 2>
+                       : linear_indexed_w4_kernel<Out, 4>;
+  kernel<<<grid, 256, t * 2048, stream>>>(
+      a, b, sa, sb, c, sorted, ids, padded, rows, experts, n, k, top_k, block_rows, sorted_capacity, blocks);
+  return hipGetLastError();
+}
+
 template <class Out, class Count, int LAY_MODE, bool int4>
 int launch_mode_n32(
     const int8_t* input, const N32Word* weight, const float* sa, const float* sw, Out* output,
@@ -3254,6 +3803,12 @@ extern "C" int humming_pack_n32(const unsigned* src, N32Word* dst, int e, int n,
   pack_n32<false><<<dim3(n / 32, k / 64, e), 64, 0, s>>>(src, dst, n, k);
   return hipGetLastError();
 }
+extern "C" int humming_pack_w4a8_linear_n32(const unsigned* src, N32Word* dst, int e, int n, int k, hipStream_t s) {
+  if (!src || !dst || e < 1 || e > 65535 || n <= 0 || n % (e == 1 ? 8 : 32) ||
+      k <= 0 || k % 64 || k >= 131072 || int64_t(n) * k > (1LL << 32)) return hipErrorInvalidValue;
+  pack_n32<false, false><<<dim3((n + 31) / 32, k / 64, e), 64, 0, s>>>(src, dst, n, k);
+  return hipGetLastError();
+}
 extern "C" int humming_pack_i4_n32(const unsigned* src, N32Word* dst, int e, int n, int k, hipStream_t s) {
   pack_n32<true><<<dim3(n / 32, k / 64, e), 64, 0, s>>>(src, dst, n, k);
   return hipGetLastError();
@@ -3279,6 +3834,65 @@ extern "C" int humming_gemm_n32(const int8_t* a, const N32Word* w, const float* 
   return launch_n32<false>(a, w, sa, sw, o, counts, sorted, ids, padded, rows, e, n, k, mode, blocks, top_k,
                            block_rows, sorted_capacity, fp16, wide, stream);
 }
+// The original ABI above remains available to existing macro-panel callers.
+// The extended entry rejects legacy aliases instead of silently remapping explicit IDs.
+static bool valid_macro_schedule_w4(int route, int id, int experts, int block_rows) {
+  if (id == 0) return true;
+  if (route == 3) {
+    return id == 30 && (block_rows == 16 || block_rows == 32 || block_rows == 64 || block_rows == 128);
+  }
+  switch (id) {
+    case 1: case 2: case 3: case 7: case 10: case 11: case 14: case 15: case 16: case 17: case 23: return true;
+    case 4: return route != 0;
+    case 5: return route == 1 && experts <= 256;
+    case 6: return route == 0;
+    case 12: case 13: case 19: case 20: case 21: case 22: return route != 1;
+    default: return false;
+  }
+}
+
+extern "C" int humming_gemm_w4a8_n32(
+    const int8_t* a, const N32Word* w, const float* sa, const float* sw, void* o,
+    const void* counts, const int* sorted, const int* ids, const int* padded, int rows,
+    int e, int n, int k, int mode, int blocks, int top_k, int block_rows, int sorted_capacity,
+    int fp16, int wide, int macro_panel, void* workspace, int64_t workspace_bytes, hipStream_t stream) {
+  const int route = mode & 15;
+  const int id = (mode >> 4) & 255;
+  if (route > 3 || (route != 3 && (mode >> 12)) || rows < 0 || e < 1 || e > 65535 || (route == 0 && e != 1) ||
+      n <= 0 || n % (route == 0 ? 8 : 32) || k <= 0 || k % 64 || k >= 131072 ||
+      ((int64_t(n) + 31) / 32) * 32 * k > (1LL << 32) || (macro_panel && (n % 512 || k % 256))) {
+    return hipErrorInvalidValue;
+  }
+  const bool dense_pipeline = route == 0 && ((id >= 40 && id <= 58) || (!macro_panel && !id));
+  if (dense_pipeline) {
+    if (id && id < 57 && rows > 64) return hipErrorInvalidValue;
+  } else if (macro_panel) {
+    if (!valid_macro_schedule_w4(route, id, e, block_rows)) return hipErrorInvalidValue;
+  } else if (id && !(route == 3 && id == 30)) {
+    return hipErrorInvalidValue;
+  }
+  if (!rows || (route == 3 && (!blocks || !sorted_capacity))) return hipSuccess;
+  if (!a || !w || !sa || !sw || !o || blocks <= 0) return hipErrorInvalidValue;
+  if ((route == 1 || route == 2) && (!counts || (route == 1 && rows % e))) return hipErrorInvalidValue;
+  if (route == 3 && (!sorted || !ids || !padded || block_rows <= 0 || top_k <= 0 || sorted_capacity < 0 ||
+                     int64_t(rows) * top_k > 0x7fffffff || int64_t(blocks) * block_rows < sorted_capacity)) {
+    return hipErrorInvalidValue;
+  }
+  if (dense_pipeline) {
+    const int schedule = id ? id : (rows <= 64 ? 42 : 57);
+    auto launch = macro_panel ? (fp16 ? dispatch_dense_w4<true, half> : dispatch_dense_w4<true, hip_bfloat16>)
+                              : (fp16 ? dispatch_dense_w4<false, half> : dispatch_dense_w4<false, hip_bfloat16>);
+    return launch(a, w, sa, sw, o, workspace, workspace_bytes, rows, n, k, schedule, stream);
+  }
+  if (macro_panel) {
+    return humming_gemm_n32(a, w, sa, sw, o, counts, sorted, ids, padded, rows, e, n, k, mode,
+                            blocks, top_k, block_rows, sorted_capacity, fp16, wide, stream);
+  }
+  auto launch = fp16 ? dispatch_linear_moe_w4<half> : dispatch_linear_moe_w4<hip_bfloat16>;
+  return launch(a, w, sa, sw, o, counts, sorted, ids, padded, rows, e, n, k, mode, blocks,
+                top_k, block_rows, sorted_capacity, wide, stream);
+}
+
 extern "C" int humming_gemm_i4_n32(const int8_t* a, const N32Word* w, const float* sa, const float* sw, void* o,
                                    const void* counts, const int* sorted, const int* ids, const int* padded,
                                    int rows, int e, int n, int k, int mode, int blocks, int top_k, int block_rows,

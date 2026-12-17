@@ -32,6 +32,13 @@ ACTIVATIONS = (
 
 def use_w4a8_layout(c):
     n, k = c.shape_n - c.pad_shape_n, c.shape_k - c.pad_shape_k
+    is_dense = not c.num_experts
+    n32_aligned = (
+        k % 64 == 0
+        and n % (8 if is_dense else 32) == 0
+        and ceil_div(n, 32) * 32 * k // 2 <= 2**31
+    )
+    mmac_aligned = n % 64 == 0 and k % 32 == 0
     return (
         c.a_dtype == dtypes.int8
         and c.b_dtype in (dtypes.uint4, dtypes.float4e0m3)
@@ -41,9 +48,9 @@ def use_w4a8_layout(c):
         and not c.has_zero_point
         and not c.has_bias
         and not (c.is_tensor_weight_scale_2 or c.is_channel_weight_scale_2)
-        and n % 64 == 0
-        and k % 32 == 0
+        and n > 0
         and 0 < k < 131072
+        and (n32_aligned or mmac_aligned)
     )
 
 
@@ -415,8 +422,11 @@ def _mixed_out(
         raise ValueError("invalid packed weight dimensions")
     prefix = (experts,) if c.num_experts else ()
     packed_shape = (*prefix, n, k * w.num_bits // 32)
-    if ((weight.ndim == 7 and c.num_experts) or (weight.ndim == 6 and not c.num_experts)) and use_w4a8_layout(c):
-        packed_shape = (*prefix, k // 256, n // 512, 4, 16, 64, 4)
+    if use_w4a8_layout(c):
+        if (weight.ndim == 7 and c.num_experts) or (weight.ndim == 6 and not c.num_experts):
+            packed_shape = (*prefix, k // 256, n // 512, 4, 16, 64, 4)
+        elif (weight.ndim == 5 and c.num_experts) or (weight.ndim == 4 and not c.num_experts):
+            packed_shape = (*prefix, k // 64, ceil_div(n, 32), 64, 4)
     w8a8_shape = (*prefix, k // 64, ceil_div(n, 32), 2, 64, 4)
     w8a8_n32 = (
         ((weight.ndim == 6 and c.num_experts) or (weight.ndim == 5 and not c.num_experts))
@@ -465,7 +475,8 @@ def _mixed_out(
         wide = expert_layout.dtype == torch.int64
     tuning = _parse_json(tuning_config)
     if isinstance(tuning, list):
-        m = max(1, valid_shape_m or rows)
+        # Dense piecewise schedules must be keyed on physical rows so Decode (40..56) is never picked for M > 64.
+        m = max(1, rows if mode == 0 else (valid_shape_m or rows))
         tuning = next(cfg for lo, hi, cfg in tuning if lo < m and (hi <= 0 or m <= hi))
     # Historical descriptors used arbitrary CUDA tile hints with a fixed 64-column HIP kernel.
     tile = tuning.get("hip_block_n", 64)
@@ -579,6 +590,9 @@ def _mixed_out(
         from humming.ops.hip_w8a8 import hip_w8a8_gemm
 
         b_torch = torch.int8 if w == dtypes.uint8 else dtypes.torch_dtype_map[w]
+        w8_sched = int(tuning.get("hcu_w4a8_schedule", 0) or 0)
+        if mode == 0 and rows > 64 and 40 <= w8_sched <= 56:
+            w8_sched = 0
         hip_w8a8_gemm(
             inputs,
             weight,
@@ -597,7 +611,7 @@ def _mixed_out(
             weight_dtype=b_torch,
             workspace=workspace,
             valid_shape_m=valid_shape_m,
-            schedule_id=int(tuning.get("hcu_w4a8_schedule", 0) or 0),
+            schedule_id=w8_sched,
             persistent_ctas=int(tuning.get("hcu_persistent_ctas", 0) or 0),
         )
         return
@@ -605,6 +619,9 @@ def _mixed_out(
         from humming.ops.hip_w4a8 import hip_w4a8_gemm
 
         use_gate_lds = mode == 1 and tuning.get("use_gate_lds", False)
+        w4_sched = int(tuning.get("hcu_w4a8_schedule", 0) or 0)
+        if mode == 0 and rows > 64 and 40 <= w4_sched <= 56:
+            w4_sched = 0
         hip_w4a8_gemm(
             inputs,
             weight,
@@ -622,8 +639,9 @@ def _mixed_out(
             weight_format="mmac",
             use_gate_lds=use_gate_lds,
             valid_shape_m=valid_shape_m,
-            schedule_id=int(tuning.get("hcu_w4a8_schedule", 0) or 0),
+            schedule_id=w4_sched,
             persistent_ctas=int(tuning.get("hcu_persistent_ctas", 0) or 0),
+            workspace=workspace,
         )
         return
     if not rows or not blocks:
@@ -802,7 +820,9 @@ def _registered_out(
         return
     from humming.jit.hip import registered_config
 
-    meta = registered_config(configs, valid_shape_m or inputs.size(0))
+    is_dense = expert_layout is None and sorted_ids is None
+    query_m = inputs.size(0) if is_dense else (valid_shape_m or inputs.size(0))
+    meta = registered_config(configs, query_m)
     _mixed_out(
         inputs, weight, weight_scale, outputs, meta["layer"], meta["compute"], meta["tuning"],
         input_scale, input_scale_2, zero_point, bias, weight_scale_2, expert_layout,
@@ -820,7 +840,9 @@ def _launch_registered(
         from humming.jit.hip import registered_config
         from humming.ops.gemm import _get_humming_gemm_output_meta
 
-        meta = registered_config(configs, valid_shape_m or inputs.size(0))
+        is_dense = expert_layout is None and sorted_ids is None
+        query_m = inputs.size(0) if is_dense else (valid_shape_m or inputs.size(0))
+        meta = registered_config(configs, query_m)
         n, dtype, indexed = _get_humming_gemm_output_meta(meta["layer"], meta["compute"])
         outputs = inputs.new_empty((inputs.size(0) * (top_k if indexed else 1), n), dtype=dtype)
     launch = torch.ops.humming.hip_registered_gemm_out if _should_use_torch_op(inputs) else _registered_out

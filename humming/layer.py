@@ -413,11 +413,11 @@ class HummingLayer(torch.nn.Module):
         self.register_buffer("locks", locks)
 
     def _refresh_hip_weight(self, module, incompatible_keys):
-        from humming.ops.hip_w4a8 import _pack_layer_w4a8, can_pack_mmac
+        from humming.ops.hip_w4a8 import _pack_layer_w4a8, can_pack_layer_w4a8
 
         if self._hip_weight_name is not None:
             weight = getattr(self, self._hip_weight_name)
-            if can_pack_mmac(weight, self.weight_scale):
+            if can_pack_layer_w4a8(weight, self.weight_scale):
                 self._hip_mmac_weight = _pack_layer_w4a8(weight)
                 self._hip_mmac_scale = self.weight_scale.detach().float()
             else:
@@ -643,8 +643,9 @@ class HummingLayer(torch.nn.Module):
             can_keep_checkpoint = weight_name is not None and not self.has_bias
             can_keep_checkpoint &= self.pad_n_to_multiple == self.pad_k_to_multiple == 1
             if self.num_experts:
-                can_keep_checkpoint &= (
-                    self.shape_n % 64 == 0 and self.shape_k % 32 == 0 and self.shape_k < 131072
+                can_keep_checkpoint &= self.shape_k < 131072 and (
+                    (self.shape_n % 64 == 0 and self.shape_k % 32 == 0)
+                    or (self.shape_n % 32 == 0 and self.shape_k % 64 == 0)
                 )
             if can_keep_checkpoint and supports_hip_w4a8(
                 self.input_schema.to_humming_schema(self.torch_dtype),
@@ -811,8 +812,9 @@ class HummingLayer(torch.nn.Module):
             schedule_id = 0
             persistent_ctas = 0
             if tuning:
+                phys_rows = inputs.numel() // inputs.shape[-1]
                 if isinstance(tuning, list):
-                    m = valid_shape_m or inputs.numel() // inputs.shape[-1]
+                    m = phys_rows if not self.num_experts else (valid_shape_m or phys_rows)
                     choices = (cfg for lo, hi, cfg in tuning if lo < max(1, m) and (hi <= 0 or m <= hi))
                     tuning = next(choices, {}) if (masked or gemm_type != "indexed") else next(choices)
                 if isinstance(tuning, dict):
@@ -821,6 +823,8 @@ class HummingLayer(torch.nn.Module):
                     if gemm_type == "indexed":
                         block_size = tuning.get("block_shape", [None])[0]
                     schedule_id = int(tuning.get("hcu_w4a8_schedule", 0) or 0)
+                    if not self.num_experts and phys_rows > 64 and 40 <= schedule_id <= 56:
+                        schedule_id = 0
                     persistent_ctas = int(tuning.get("hcu_persistent_ctas", 0) or 0)
             return hip_w4a8_gemm(
                 inputs,
@@ -843,6 +847,7 @@ class HummingLayer(torch.nn.Module):
                 valid_shape_m=valid_shape_m,
                 schedule_id=schedule_id,
                 persistent_ctas=persistent_ctas,
+                workspace=workspace,
             )
 
         assert self.humming_config is not None, "call transform() before forward()"
