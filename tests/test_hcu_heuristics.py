@@ -501,7 +501,7 @@ def test_gfx938_w8a8_dense_buckets_and_dispatch(monkeypatch):
 
 def test_gfx938_w8a8_decode_table_isolation():
     assert set(GFX938_W8A8_DENSE_SCHEDULES) == set(range(40, 57))
-    assert len(GFX938_W8A8_INT8_DECODE_TABLE) == 29
+    assert len(GFX938_W8A8_INT8_DECODE_TABLE) == 49
     assert _DEFAULT_WORKSPACE_BYTES == 16 * 1024 * 1024
     assert w8a8_workspace_bytes(48, 7168, 53) == 5_505_024
     assert w8a8_workspace_bytes(48, 9216, 53) == 7_077_888
