@@ -5,14 +5,19 @@ import torch
 
 from humming import dtypes
 from humming.config import ComputeConfig, GemmType, LayerConfig
+from humming.ops.hip_w8a8 import _DEFAULT_WORKSPACE_BYTES, w8a8_workspace_bytes
 from humming.testing.tuning import generate_heuristics_configs
 from humming.tune import workload_policy
 from humming.tune.hcu import (
+    GFX938_W8A8_DENSE_SCHEDULES,
+    GFX938_W8A8_FP8_DENSE_TABLE,
+    GFX938_W8A8_INT8_DECODE_TABLE,
     Gfx936Heuristics,
     Gfx938Heuristics,
     Gfx946Heuristics,
     W4A8ScheduleId,
     W8A8ScheduleId,
+    _n32_schedule_spec,
     hcu_heuristics_map,
 )
 
@@ -377,6 +382,136 @@ def test_gfx936_w8a8_q_gemv_schedule(monkeypatch):
     configs = Gfx936Heuristics.get_configs(layer, gemm_type=GemmType.DENSE)
     assert [(low, high) for low, high, cfg in configs
             if cfg["hcu_w4a8_schedule"] == W4A8ScheduleId.W8_PROJECT_GEMV] == [(0, 2)]
+
+
+@pytest.mark.parametrize("n", [8, 280, 304, 352])
+def test_gfx938_w8a8_dense_n32_alignment(n):
+    supports = Gfx938Heuristics.supports_w8a8_n32
+    assert supports(1, n, 7168) and supports(0, n, 64)
+    assert not supports(1, n, 7168, is_fp8=True)
+    assert not supports(1, n, 7168, is_dense=False)
+    assert not supports(2, n, 7168)
+    assert not supports(1, n + 1, 7168)
+    assert not supports(1, n, 96)
+    assert not supports(1, 0, 7168)
+    assert not Gfx936Heuristics.supports_w8a8_n32(1, n, 7168)
+
+
+def test_gfx938_w8a8_dense_buckets_and_dispatch(monkeypatch):
+    monkeypatch.setattr("humming.tune.hcu.current_device", None)
+    policy = Gfx938Heuristics
+    layer = LayerConfig(
+        shape_n=280, shape_k=7168, a_dtype=dtypes.int8, b_dtype=dtypes.uint8,
+        c_dtype=dtypes.bfloat16, as_dtype=dtypes.float32, bs_dtype=dtypes.float32, hip_arch="gfx938",
+    )
+    assert policy._m_bucket_boundaries(layer, GemmType.DENSE) == [
+        1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64, 128, 512, 2048,
+    ]
+    configs = policy.get_configs(layer, gemm_type=GemmType.DENSE)
+    for m in (1, 8, 12, 24, 48):
+        cfg = next(cfg for low, high, cfg in configs if low < m <= high)
+        assert cfg["hcu_w4a8_schedule"] == W8A8ScheduleId.W8_DENSE_N32_W4_S7
+        assert cfg["block_shape"] == (16 * ((m + 15) // 16), 32, 64)
+    select = policy.select_w8a8_n32_schedule
+    for n, k, m, expected in (
+        (352, 7168, 4, 48), (1536, 7168, 16, 43), (1536, 7168, 48, 49),
+        (2048, 7168, 24, 50), (2048, 7168, 32, 54), (2048, 7168, 48, 54), (3072, 7168, 32, 54),
+        (7168, 8192, 8, 42), (7168, 12288, 32, 53), (9216, 7168, 48, 53),
+        (65536, 1536, 24, 52), (36864, 7168, 16, 44), (36864, 7168, 48, 51), (7168, 768, 1, 42),
+        (6144, 7168, 1, 6), (65536, 1536, 48, 15), (21504, 7168, 24, 8), (65536, 1536, 16, 1),
+        # Untuned shapes exercise the fallback for narrow, medium and wide N.
+        (512, 8192, 8, 47), (4096, 7168, 48, 53), (32768, 8192, 48, 51),
+    ):
+        args = dict(gemm_type="dense", experts=1, n=n, rows=m, cu_count=64)
+        ctas = policy.resolve_w8a8_persistent_ctas(expected, **args)
+        assert select(k=k, **args) == (expected, ctas)
+    args = dict(gemm_type="dense", experts=1, n=7168, k=8192, cu_count=64)
+    assert select(rows=49, valid_shape_m=8, **args)[0] < 40
+    assert select(gemm_type="dense", experts=1, n=280, k=7168, rows=80, cu_count=64)[0] == 8
+    assert select(rows=16, is_fp8=True, **args)[0] < 40
+    assert select(rows=16, bf16_output=False, **args)[0] < 40
+    assert Gfx936Heuristics.select_w8a8_n32_schedule(rows=16, **args)[0] < 40
+    assert all(sid < 40 for table in GFX938_W8A8_FP8_DENSE_TABLE.values() for _, sid, _ in table)
+    for a, b, c in (
+        (dtypes.int8, dtypes.uint8, dtypes.float16),
+        (dtypes.float8e4m3, dtypes.float8e4m3, dtypes.bfloat16),
+    ):
+        other = LayerConfig(
+            shape_n=7168, shape_k=8192, a_dtype=a, b_dtype=b, c_dtype=c,
+            as_dtype=dtypes.float32, bs_dtype=dtypes.float32, hip_arch="gfx938",
+        )
+        assert policy._m_bucket_boundaries(other, GemmType.DENSE) == [16, 32, 64, 128, 512, 2048]
+
+
+def test_gfx938_w8a8_decode_table_isolation():
+    assert set(GFX938_W8A8_DENSE_SCHEDULES) == set(range(40, 55))
+    assert len(GFX938_W8A8_INT8_DECODE_TABLE) == 27
+    assert _DEFAULT_WORKSPACE_BYTES == 8 * 1024 * 1024
+    assert w8a8_workspace_bytes(48, 7168, 53) == 5_505_024
+    assert w8a8_workspace_bytes(48, 9216, 53) == 7_077_888
+    select = Gfx938Heuristics.select_w8a8_n32_schedule
+    for (n, k), buckets in GFX938_W8A8_INT8_DECODE_TABLE.items():
+        assert buckets[-1][0] == 48
+        previous_m, previous_sid = 0, None
+        for upper, sid, _ in buckets:
+            assert previous_m < upper and sid != previous_sid
+            for m in range(previous_m + 1, upper + 1):
+                args = dict(gemm_type="dense", experts=1, n=n, k=k, rows=m, cu_count=64)
+                assert select(**args)[0] == sid
+                assert select(**args, is_fp8=True)[0] < 40
+                assert select(**args, bf16_output=False)[0] < 40
+                assert w8a8_workspace_bytes(m, n, sid) <= _DEFAULT_WORKSPACE_BYTES
+            previous_m, previous_sid = upper, sid
+        assert select(gemm_type="dense", experts=1, n=n, k=k, rows=64, valid_shape_m=16)[0] < 40
+
+
+def test_gfx938_w8a8_shared_schedule_family(monkeypatch):
+    monkeypatch.setattr("humming.tune.hcu.current_device", None)
+    for n, k, m in ((65536, 1536, 16), (6144, 7168, 1), (21504, 7168, 24), (65536, 1536, 48)):
+        layer = LayerConfig(
+            shape_n=n, shape_k=k, a_dtype=dtypes.int8, b_dtype=dtypes.uint8,
+            c_dtype=dtypes.bfloat16, as_dtype=dtypes.float32, bs_dtype=dtypes.float32, hip_arch="gfx938",
+        )
+        decision = Gfx938Heuristics.get_tuning_decision(layer, shape_m=m, gemm_type=GemmType.DENSE)
+        assert decision.family == "hcu_w8a8_n32"
+
+
+@pytest.mark.parametrize(
+    "sid,bn,waves,splits",
+    [
+        (40, 32, 1, 1), (41, 32, 2, 1), (42, 32, 4, 1), (43, 32, 8, 1),
+        (44, 64, 1, 1), (45, 64, 2, 1), (46, 64, 4, 1),
+        (47, 32, 2, 4), (48, 32, 4, 7), (49, 32, 2, 7), (50, 32, 2, 8),
+        (51, 128, 4, 1), (52, 256, 4, 1), (53, 128, 4, 4), (54, 128, 4, 8),
+    ],
+)
+def test_gfx938_w8a8_dense_schedule_resources(sid, bn, waves, splits, monkeypatch):
+    schedule = W8A8ScheduleId(sid)
+    panels = 2 if bn in (64, 256) else 1
+    share_a = bn >= 128
+    assert GFX938_W8A8_DENSE_SCHEDULES[schedule] == (panels, waves, splits)
+    for m in (1, 8, 16, 24, 32, 48):
+        tiles = (m + 15) // 16
+        spec = _n32_schedule_spec(schedule, m, 280, 7168)
+        assert spec.name == schedule.name.lower()
+        assert (spec.block_m, spec.block_n, spec.block_k) == (16 * tiles, bn, 64)
+        assert (spec.n_waves, spec.split_count) == (waves, splits)
+        assert spec.is_split_k == (splits > 1 or (waves > 1 and not share_a))
+        assert spec.smem_bytes == 2048 * tiles * (1 if share_a else panels * (waves - 1)) <= 65536
+        assert spec.use_stream_weights and not spec.is_persistent
+        for n in (8, 128, 136, 280, 304, 352, 520, 1536, 7168, 65536):
+            partials = ((n + 31) // 32) * 32 * m * splits * 4 if splits > 1 else 0
+            assert w8a8_workspace_bytes(m, n, sid) == partials
+
+    monkeypatch.setattr("humming.tune.hcu.workload_schedule", lambda *_: (sid, 0))
+    # Bypass the shared LRU so a synthetic override never escapes this case.
+    select = Gfx938Heuristics.select_w8a8_n32_schedule.__wrapped__
+    args = dict(gemm_type="dense", experts=1, n=7168, k=16384, cu_count=64)
+    assert select(Gfx938Heuristics, rows=48, **args) == (sid, 0)
+    assert select(Gfx938Heuristics, rows=49, **args)[0] != sid
+    assert select(Gfx938Heuristics, rows=48, is_fp8=True, **args)[0] != sid
+    assert select(Gfx938Heuristics, rows=48, bf16_output=False, **args)[0] != sid
+    assert select(Gfx936Heuristics, rows=48, **args)[0] != sid
 
 
 def test_w8a8_dual_arch_heuristics_and_fp8_gating():

@@ -289,6 +289,7 @@ class HummingLayerMethod:
         sublayer_name: str = "",
         hadamard_block_size: int | None = None,
         use_pdl: bool | None = None,
+        workspace: torch.Tensor | None = None,
     ):
         meta = cls._get_meta(layer, sublayer_name)
         if input_scale is None:
@@ -311,6 +312,7 @@ class HummingLayerMethod:
             num_tokens_padded=num_tokens_padded,
             expert_layout=expert_layout,
             locks=getattr(layer, "locks", None),
+            workspace=workspace,
             top_k=top_k,
             valid_shape_m=valid_shape_m,
             compute_config=compute_config,
@@ -775,6 +777,7 @@ class HummingLayer(torch.nn.Module):
         tuning_config: dict | list | str | None = None,
         hadamard_block_size: int | None = None,
         use_pdl: bool | None = None,
+        workspace: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if torch.version.hip is not None and self._hip_weight_name is not None:
             from humming.ops.hip_w4a8 import hip_w4a8_gemm
@@ -863,6 +866,7 @@ class HummingLayer(torch.nn.Module):
             num_tokens_padded=num_tokens_padded,
             expert_layout=expert_layout,
             locks=getattr(self, "locks", None),
+            workspace=workspace,
             top_k=top_k,
             valid_shape_m=valid_shape_m,
             compute_config=compute_config,

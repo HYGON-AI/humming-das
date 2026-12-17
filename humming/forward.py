@@ -174,6 +174,7 @@ def humming_forward(
     tuning_config: dict | list | str | None = None,
     hadamard_block_size: int | None = None,
     use_pdl: bool | None = None,
+    workspace: torch.Tensor | None = None,
 ) -> torch.Tensor:
     compute_config, tuning_config, m_major_scale, masked = _prepare_forward_configs(compute_config, tuning_config)
 
@@ -228,6 +229,7 @@ def humming_forward(
         num_tokens_padded=num_tokens_padded,
         expert_layout=expert_layout,
         locks=locks,
+        workspace=workspace,
         top_k=top_k,
         valid_shape_m=valid_shape_m,
     )

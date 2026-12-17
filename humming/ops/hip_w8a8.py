@@ -5,17 +5,77 @@
 
 from __future__ import annotations
 
+import threading
+
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
 from humming.jit.hip import device_arch, device_cu_count, launch
 from humming.ops.utils import register_op
-from humming.tune.hcu import W8A8ScheduleId, hcu_heuristics_map
+from humming.tune.hcu import (
+    GFX938_W8A8_DENSE_SCHEDULES,
+    W8A8ScheduleId,
+    hcu_heuristics_map,
+)
+from humming.utils.math import ceil_div
 
 _FP8_E4M3 = torch.float8_e4m3fn
 _FP8_E5M2 = torch.float8_e5m2
 _FP8_DTYPES = (_FP8_E4M3, _FP8_E5M2)
 _MODES = ("dense", "grouped_masked", "grouped_contiguous", "indexed", "grouped_strided")
+_DEFAULT_WORKSPACE_BYTES = 8 * 1024 * 1024
+_workspace_lock = threading.Lock()
+_stream_workspaces: dict[tuple[int, int], torch.Tensor] = {}
+_device_reserves: dict[int, torch.Tensor] = {}
+# An instantiated graph retains the original address even after a larger warmup.
+_retired_workspaces: list[torch.Tensor] = []
+
+
+def ensure_w8a8_workspace(
+    device: torch.device | str | int, min_bytes: int = _DEFAULT_WORKSPACE_BYTES,
+) -> torch.Tensor | None:
+    """Warm up stream-local scratch and a spare for a private graph capture stream.
+
+    Capture may claim the spare once and never allocates on a miss. Concurrent
+    graphs captured on the same stream must pass distinct explicit workspaces.
+    """
+    if min_bytes <= 0:
+        raise ValueError("min_bytes must be positive")
+    with torch.cuda.device(device), _workspace_lock:
+        index = torch.cuda.current_device()
+        key = (index, torch.cuda.current_stream().cuda_stream)
+        cached = _stream_workspaces.get(key)
+        reserve = _device_reserves.get(index)
+        if torch.cuda.is_current_stream_capturing():
+            if cached is not None and cached.nbytes >= min_bytes:
+                return cached
+            if reserve is None or reserve.nbytes < min_bytes:
+                return None
+            replacement = _device_reserves.pop(index)
+        else:
+            capacity = max(_DEFAULT_WORKSPACE_BYTES, 1 << (min_bytes - 1).bit_length())
+            target = torch.device("cuda", index)
+            # Replenish even on a stream cache hit. Capture can switch streams
+            # after warmup, and a previous capture may have claimed the spare.
+            if reserve is None or reserve.nbytes < capacity:
+                _device_reserves[index] = torch.empty(capacity // 4, device=target, dtype=torch.int32)
+                if reserve is not None:
+                    _retired_workspaces.append(reserve)
+            if cached is not None and cached.nbytes >= min_bytes:
+                return cached
+            replacement = torch.empty(capacity // 4, device=target, dtype=torch.int32)
+        if cached is not None:
+            _retired_workspaces.append(cached)
+        _stream_workspaces[key] = replacement
+        return replacement
+
+
+def w8a8_workspace_bytes(rows: int, n: int, schedule_id: int) -> int:
+    """Size of [N32, splits, 2, 4, rows, 4] INT32 partials for a resolved schedule."""
+    if schedule_id not in GFX938_W8A8_DENSE_SCHEDULES:
+        return 0
+    splits = GFX938_W8A8_DENSE_SCHEDULES[W8A8ScheduleId(schedule_id)][2]
+    return ceil_div(n, 32) * 32 * rows * splits * 4 if splits > 1 else 0
 
 
 def _normalize_b_dtype(
@@ -66,7 +126,7 @@ def can_pack_w8a8_n32(
     *,
     canonical_offset_binary: bool = False,
 ) -> bool:
-    if not weight.is_cuda or not weight.is_contiguous() or weight.ndim not in (2, 3):
+    if weight.device.type not in ("cpu", "cuda") or not weight.is_contiguous() or weight.ndim not in (2, 3):
         return False
     if canonical_offset_binary:
         if weight.dtype != torch.int32:
@@ -77,7 +137,11 @@ def can_pack_w8a8_n32(
         if weight.dtype not in (torch.int8, torch.uint8, _FP8_E4M3, _FP8_E5M2):
             return False
         n, k = weight.shape[-2:]
-    if n <= 0 or k <= 0 or (n % 32 != 0) or (k % 64 != 0):
+    dense_int8 = weight.ndim == 2 and weight.dtype not in _FP8_DTYPES
+    if not weight.is_cuda and not dense_int8:
+        return False
+    allow_tail = dense_int8 and (not weight.is_cuda or device_arch(weight.device) == "gfx938")
+    if n <= 0 or k <= 0 or n % (8 if allow_tail else 32) or k % 64:
         return False
     if scale is not None and scale.dtype not in (torch.float32, torch.bfloat16, torch.float16):
         return False
@@ -106,16 +170,23 @@ def pack_w8a8_n32(
             if arch != "gfx938":
                 raise ValueError(f"native W8A8 FP8 packing requires gfx938, got {arch}")
     experts = weight.size(0) if weight.ndim == 3 else 1
-    if experts <= 0 or n <= 0 or k <= 0 or (n % 32 != 0) or (k % 64 != 0):
-        raise ValueError("native W8A8 N32 packing requires N divisible by 32 and K divisible by 64")
+    dense_int8 = weight.ndim == 2 and weight.dtype not in _FP8_DTYPES
+    cpu = weight.device.type == "cpu"
+    allow_tail = dense_int8 and (cpu or device_arch(weight.device) == "gfx938")
+    alignment = 8 if allow_tail else 32
+    if experts <= 0 or n <= 0 or k <= 0 or n % alignment or k % 64:
+        raise ValueError(f"native W8A8 N32 packing requires N divisible by {alignment} and K divisible by 64")
+    n_tiles = ceil_div(n, 32)
     prefix = (experts,) if weight.ndim == 3 else ()
-    if weight.device.type == "cpu":
-        # Match pack_w8a8_n32_kernel's lane mapping while staging large MoE
-        # weights off GPU.  The input and output have the same byte count.
+    if cpu:
+        # Match GPU packing. Offset-binary zero becomes signed zero after XOR.
         words = weight if canonical_offset_binary else weight.view(torch.int32)
+        if n % 32:
+            fill = -2139062144 if canonical_offset_binary else 0
+            words = torch.nn.functional.pad(words, (0, 0, 0, n_tiles * 32 - n), value=fill)
         p = len(prefix)
         packed = (
-            words.view(*prefix, n // 32, 4, 4, 2, k // 64, 4, 2, 2)
+            words.view(*prefix, n_tiles, 4, 4, 2, k // 64, 4, 2, 2)
             .permute(
                 *range(p),
                 p + 4,  # k tile
@@ -128,12 +199,17 @@ def pack_w8a8_n32(
                 p + 7,
             )
             .contiguous()
-            .view(*prefix, k // 64, n // 32, 2, 64, 4)
+            .view(*prefix, k // 64, n_tiles, 2, 64, 4)
         )
         if canonical_offset_binary:
             packed.bitwise_xor_(-2139062144)  # 0x80808080
         return packed
-    result = torch.empty((*prefix, k // 64, n // 32, 2, 64, 4), dtype=torch.int32, device=weight.device)
+    if allow_tail:
+        with torch.cuda.device(weight.device):
+            if torch.cuda.is_current_stream_capturing():
+                raise ValueError("pack dense W8A8 weights before graph capture")
+        ensure_w8a8_workspace(weight.device)
+    result = torch.empty((*prefix, k // 64, n_tiles, 2, 64, 4), dtype=torch.int32, device=weight.device)
     launch(
         "w8a8_n32",
         "humming_pack_w8a8_n32",
@@ -260,11 +336,18 @@ def hip_w8a8_gemm(
     valid_shape_m: int = 0,
     schedule_id: int = 0,
     persistent_ctas: int = 0,
+    workspace: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """W8A8 GEMM/MoE (INT8 on gfx936/gfx938, FP8 on gfx938).
 
     grouped_strided directly projects [M,G,K] onto [M,G,N] with packed
     [G,N,K] weights and scales [M,G] and [G,N], without a transpose.
+
+    For capture, pass packed weights, FP32 scales and fixed outputs. Keep an
+    explicit workspace alive for the graph lifetime if replays can overlap.
+    Each concurrent graph needs separate contiguous, 16-byte aligned INT32
+    scratch. No initialization is needed. Split-K overwrites every valid slot.
+    Without an explicit workspace, warm up outside capture to reserve scratch.
     """
     is_packed_nd = weight_format in ("mmac", "mmac_n32") and weight.ndim in (5, 6) and weight.dtype == torch.int32
     if is_packed_nd:
@@ -272,20 +355,38 @@ def hip_w8a8_gemm(
         if tuple(tile) != (2, 64, 4) or k_tiles * 64 != inputs.size(-1):
             raise ValueError("invalid HCU N32 packed W8A8 weights")
         prefix = (weight.shape[0],) if weight.ndim == 6 else ()
-        n_out = n_tiles * 32
-        weight_flat = weight.view(*prefix, n_out, k_tiles * 16)
+        physical_n = n_tiles * 32
+        weight_flat = weight.view(*prefix, physical_n, k_tiles * 16)
         eff_format = "mmac_n32"
     else:
-        n_out = weight.size(-2)
         weight_flat = weight
         eff_format = "raw" if (weight_format == "mmac" and weight.element_size() == 1) else weight_format
+
+    # This also covers the flattened weight passed through the compiled out op.
+    physical_n = weight_flat.size(-2)
+    n = physical_n
+    if eff_format == "mmac_n32" and (
+        weight_flat.dtype != torch.int32 or physical_n % 32 or inputs.size(-1) % 64
+        or weight_flat.size(-1) * 4 != inputs.size(-1)
+    ):
+        raise ValueError("invalid flattened HCU N32 packed W8A8 weights")
+    if eff_format == "mmac_n32" and weight_flat.ndim == 2:
+        n = weight_scale.numel()
+        if weight_scale.shape not in ((n,), (n, 1), (1, n)):
+            raise ValueError("expected a vector of dense channel scales")
+        if n <= 0 or n % 8 or ceil_div(n, 32) * 32 != physical_n:
+            raise ValueError("logical N does not match packed W8A8 N32 storage")
+        if outputs is not None and (
+            outputs.shape != (*inputs.shape[:-1], n) or outputs.dtype != output_dtype
+        ):
+            raise ValueError("invalid W8A8 output shape or dtype")
 
     if torch.compiler.is_compiling() or isinstance(inputs, FakeTensor):
         if outputs is None:
             shape = (
-                (inputs.size(0) * top_k, n_out)
+                (inputs.size(0) * top_k, n)
                 if gemm_type == "indexed"
-                else (*inputs.shape[:-1], n_out)
+                else (*inputs.shape[:-1], n)
             )
             outputs = inputs.new_empty(shape, dtype=output_dtype)
         w_dtype_str = (
@@ -309,6 +410,7 @@ def hip_w8a8_gemm(
             valid_shape_m,
             schedule_id,
             persistent_ctas,
+            workspace,
         )
         return outputs
 
@@ -337,8 +439,16 @@ def hip_w8a8_gemm(
     fmt = _resolve_w8a8_fmt(arch, inputs.dtype, b_dtype)
 
     experts = weight_flat.shape[0] if grouped else 1
-    n, packed_k = weight_flat.shape[-2:]
+    packed_k = weight_flat.size(-1)
     k = inputs.shape[-1]
+    dense_i8 = arch == "gfx938" and not grouped and fmt == 0
+    if n != physical_n and not dense_i8:
+        raise ValueError("partial N32 panels require gfx938 dense INT8")
+    if schedule_id in GFX938_W8A8_DENSE_SCHEDULES and not (
+        dense_i8 and output_dtype == torch.bfloat16 and 0 < inputs.size(0) <= 48
+    ):
+        schedule_id = 0
+        persistent_ctas = 0
 
     if eff_format == "raw":
         valid_packing = weight_flat.element_size() == 1 and packed_k == k
@@ -399,8 +509,11 @@ def hip_w8a8_gemm(
         row_shapes.update({(experts, capacity), (experts, capacity, 1)})
     if strided:
         row_shapes.update({(inputs.size(0), experts), (inputs.size(0), experts, 1)})
-    channel_shape = weight_flat.shape[:-1]
-    if input_scale.shape not in row_shapes or weight_scale.shape not in (channel_shape, (*channel_shape, 1)):
+    channel_shape = (experts, n) if grouped else (n,)
+    channel_shapes = {channel_shape, (*channel_shape, 1)}
+    if not grouped:
+        channel_shapes.add((1, n))
+    if input_scale.shape not in row_shapes or weight_scale.shape not in channel_shapes:
         raise ValueError("expected one scale per physical input row and per expert output channel")
     if weight_scale.dtype not in (torch.bfloat16, torch.float16, torch.float32):
         raise ValueError("unsupported channel scale dtype")
@@ -408,6 +521,15 @@ def hip_w8a8_gemm(
         raise ValueError("expected BF16 or FP16 output")
 
     shape = (rows * top_k, n) if indexed else (*inputs.shape[:-1], n)
+    capturing = False
+    if dense_i8:
+        with torch.cuda.device(inputs.device):
+            capturing = torch.cuda.is_current_stream_capturing()
+        if capturing:
+            if outputs is None or eff_format != "mmac_n32" or weight_scale.dtype != torch.float32:
+                raise ValueError("capture requires prepacked weights, FP32 scales and preallocated outputs")
+            if inputs.data_ptr() % 16 or weight_flat.data_ptr() % 16:
+                raise ValueError("capture requires 16-byte aligned activations and packed weights")
     if outputs is None:
         outputs = torch.empty(shape, device=inputs.device, dtype=output_dtype)
     elif outputs.shape != shape or outputs.dtype != output_dtype:
@@ -425,12 +547,12 @@ def hip_w8a8_gemm(
 
     policy = hcu_heuristics_map[arch]
     is_fp8 = fmt != 0
-    can_n32 = (n % 32 == 0) and (k % 64 == 0) and experts <= 65535
+    can_n32 = n % (8 if dense_i8 else 32) == 0 and k % 64 == 0 and experts <= 65535
     if eff_format != "mmac_n32":
-        if can_n32 and policy.supports_w8a8_n32(experts, n, k, is_fp8=is_fp8):
+        if can_n32 and policy.supports_w8a8_n32(experts, n, k, is_fp8=is_fp8, is_dense=not grouped):
             packed_nd = pack_w8a8_n32(weight_flat, canonical_offset_binary=(eff_format == "humming"))
             prefix = (experts,) if grouped else ()
-            weight_flat = packed_nd.view(*prefix, n, k // 4)
+            weight_flat = packed_nd.view(*prefix, ceil_div(n, 32) * 32, k // 4)
             eff_format = "mmac_n32"
         else:
             return _reference_w8a8_fallback(
@@ -495,6 +617,27 @@ def hip_w8a8_gemm(
             cu_count=cu_cnt,
         )
 
+    if dense_i8 and output_dtype == torch.bfloat16 and rows <= 48:
+        required = w8a8_workspace_bytes(rows, n, resolved_schedule)
+        if workspace is None:
+            if required or not capturing:
+                workspace = ensure_w8a8_workspace(inputs.device, required or _DEFAULT_WORKSPACE_BYTES)
+        elif workspace.device != inputs.device or workspace.dtype != torch.int32:
+            raise ValueError("W8A8 workspace must be INT32 on the input device")
+        elif not workspace.is_contiguous() or workspace.data_ptr() % 16:
+            raise ValueError("W8A8 workspace must be contiguous and 16-byte aligned")
+        elif required and workspace.nbytes >= required:
+            address = workspace.data_ptr()
+            if any(t.data_ptr() < address + required and address < t.data_ptr() + t.nbytes for t in tensors):
+                raise ValueError("W8A8 workspace overlaps an input or output tensor")
+        if required and (workspace is None or workspace.nbytes < required):
+            if not capturing:
+                raise ValueError(f"W8A8 schedule {resolved_schedule} requires {required} workspace bytes")
+            resolved_schedule = W8A8ScheduleId.W8_DENSE_N32_W4
+            workspace = None
+    else:
+        workspace = None
+
     packed_mode = _MODES.index(gemm_type) | ((resolved_schedule & 0xFF) << 4)
     if indexed and resolved_ctas > 0:
         packed_mode |= (resolved_ctas & 0xFFFF) << 12
@@ -504,7 +647,7 @@ def hip_w8a8_gemm(
     launch(
         "w8a8_n32",
         "humming_gemm_w8a8_n32",
-        "p" * 9 + "i" * 12,
+        "p" * 9 + "i" * 12 + "pq",
         inputs.device,
         inputs,
         weight_flat,
@@ -525,11 +668,13 @@ def hip_w8a8_gemm(
         int(output_dtype == torch.float16),
         int(expert_layout is not None and expert_layout.dtype == torch.int64),
         fmt,
+        workspace,
+        workspace.nbytes if workspace is not None else 0,
     )
     return outputs
 
 
-@register_op("humming::hip_w8a8_out", mutates_args=["outputs"])
+@register_op("humming::hip_w8a8_out", mutates_args=["outputs", "workspace"])
 def _hip_w8a8_out(
     inputs: torch.Tensor,
     weight: torch.Tensor,
@@ -548,8 +693,16 @@ def _hip_w8a8_out(
     valid_shape_m: int = 0,
     schedule_id: int = 0,
     persistent_ctas: int = 0,
+    workspace: torch.Tensor | None = None,
 ) -> None:
     if isinstance(inputs, FakeTensor):
+        if weight_format == "mmac_n32" and weight.ndim == 2:
+            n = weight_scale.numel()
+            if (
+                n <= 0 or n % 8 or weight.size(0) != ceil_div(n, 32) * 32
+                or weight_scale.shape not in ((n,), (n, 1), (1, n)) or outputs.shape != (inputs.size(0), n)
+            ):
+                raise ValueError("invalid logical N or output shape for packed W8A8")
         return
     hip_w8a8_gemm(
         inputs,
@@ -570,4 +723,5 @@ def _hip_w8a8_out(
         valid_shape_m=valid_shape_m,
         schedule_id=schedule_id,
         persistent_ctas=persistent_ctas,
+        workspace=workspace,
     )
