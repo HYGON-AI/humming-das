@@ -23,7 +23,15 @@ _FP8_E4M3 = torch.float8_e4m3fn
 _FP8_E5M2 = torch.float8_e5m2
 _FP8_DTYPES = (_FP8_E4M3, _FP8_E5M2)
 _MODES = ("dense", "grouped_masked", "grouped_contiguous", "indexed", "grouped_strided")
-_DEFAULT_WORKSPACE_BYTES = 8 * 1024 * 1024
+_DEFAULT_WORKSPACE_BYTES = 16 * 1024 * 1024
+_DENSE_SPLITS = {int(sid): spec[2] for sid, spec in GFX938_W8A8_DENSE_SCHEDULES.items()}
+_W8A8_COMMON_LEGACY_IDS = frozenset({
+    1, 2, 3, 4, 5, 6, 7, 8,
+    10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 33, 34, 35,
+})
+_W8A8_PROJ_LEGACY_IDS = frozenset({24, 25, 26, 27, 28, 29, 31, 32, 36})
+_W8A8_RAW_DTYPES = (torch.int8, _FP8_E4M3, _FP8_E5M2)
+_W8A8_MAX_PACK_K = 65535 * 64
 _workspace_lock = threading.Lock()
 _stream_workspaces: dict[tuple[int, int], torch.Tensor] = {}
 _device_reserves: dict[int, torch.Tensor] = {}
@@ -59,8 +67,6 @@ def ensure_w8a8_workspace(
             # after warmup, and a previous capture may have claimed the spare.
             if reserve is None or reserve.nbytes < capacity:
                 _device_reserves[index] = torch.empty(capacity // 4, device=target, dtype=torch.int32)
-                if reserve is not None:
-                    _retired_workspaces.append(reserve)
             if cached is not None and cached.nbytes >= min_bytes:
                 return cached
             replacement = torch.empty(capacity // 4, device=target, dtype=torch.int32)
@@ -71,11 +77,72 @@ def ensure_w8a8_workspace(
 
 
 def w8a8_workspace_bytes(rows: int, n: int, schedule_id: int) -> int:
-    """Size of [N32, splits, 2, 4, rows, 4] INT32 partials for a resolved schedule."""
-    if schedule_id not in GFX938_W8A8_DENSE_SCHEDULES:
-        return 0
-    splits = GFX938_W8A8_DENSE_SCHEDULES[W8A8ScheduleId(schedule_id)][2]
+    """Bytes for [N32, splits, 2, 4, rows, 4] INT32 or FP32 partials."""
+    splits = _DENSE_SPLITS.get(schedule_id, 1)
     return ceil_div(n, 32) * 32 * rows * splits * 4 if splits > 1 else 0
+
+
+def _supports_dense_schedule(arch: str, fmt: int, bf16: bool, rows: int, schedule: int) -> bool:
+    """Mirror the instantiation tiers in dispatch_decode_w8, independent of AUTO policy."""
+    if schedule in (57, 58):
+        return True
+    if rows > 64:
+        return False
+    if rows > 48:
+        if fmt >= 2:
+            return schedule in (42, 51)
+        return schedule in ((41, 42, 51, 53, 56) if bf16 else (42, 51, 53))
+    if fmt >= 2:
+        return schedule in (42, 44, 47, 51, 55)
+    if not bf16:
+        return schedule in (41, 42, 44, 46, 47, 51, 53, 55, 56)
+    if arch == "gfx938" and fmt == 0:
+        return 40 <= schedule <= 56
+    return schedule in (41, 42, 43, 44, 46, 47, 50, 51, 52, 53, 55, 56) or (fmt == 1 and schedule == 48)
+
+
+def _supports_compact_schedule(
+    mode: str, rows: int, n: int, k: int, block_size: int | None, schedule: int,
+) -> bool:
+    """Exact legacy kernels in dispatch_w8_compact for FMT 2 through 4."""
+    if mode == "dense":
+        if rows <= 64:
+            return schedule == 7 or (schedule == 6 and k % 256 == 0)
+        return schedule == 10 and n % 256 == 0
+    if n % 256:
+        return False
+    if mode == "indexed":
+        return schedule == 30 and block_size in (16, 32, 64, 128)
+    return (mode == "grouped_masked" and schedule == 4) or (mode == "grouped_contiguous" and schedule == 16)
+
+
+def _w8a8_a_span_ok(gemm_type: str, rows: int, experts: int, k: int) -> bool:
+    """Check that the A buffer descriptor span fits 32-bit offsets for the active tile."""
+    if rows <= 0 or k <= 0:
+        return True
+    if gemm_type == "grouped_strided":
+        m = rows // max(1, experts)
+        tile_rows = min(max(1, m), 128)
+        return ((tile_rows - 1) * max(1, experts) + 1) * k < 2**31
+    if gemm_type == "grouped_masked":
+        tile_rows = min(max(1, rows // max(1, experts)), 128)
+    else:
+        tile_rows = min(max(1, rows), 256)
+    return tile_rows * k < 2**31
+
+
+def _supports_legacy_w8_schedule(
+    arch: str, fmt: int, bf16: bool, mode: str, n: int, block_size: int | None, schedule: int,
+) -> bool:
+    if schedule == 0:
+        return True
+    if mode == "indexed":
+        return schedule == 30 and block_size in (16, 32, 64, 128) and n % 256 == 0
+    if schedule == 30:
+        return False
+    if schedule in _W8A8_PROJ_LEGACY_IDS:
+        return arch == "gfx936" and fmt == 0 and bf16 and mode in ("dense", "grouped_strided")
+    return schedule in _W8A8_COMMON_LEGACY_IDS
 
 
 def _normalize_b_dtype(
@@ -134,14 +201,16 @@ def can_pack_w8a8_n32(
         n, words = weight.shape[-2:]
         k = words * 4
     else:
-        if weight.dtype not in (torch.int8, torch.uint8, _FP8_E4M3, _FP8_E5M2):
+        if weight.dtype not in _W8A8_RAW_DTYPES:
             return False
         n, k = weight.shape[-2:]
-    dense_int8 = weight.ndim == 2 and weight.dtype not in _FP8_DTYPES
-    if not weight.is_cuda and not dense_int8:
+    if weight.is_cuda and weight.dtype in _FP8_DTYPES and device_arch(weight.device) != "gfx938":
         return False
-    allow_tail = dense_int8 and (not weight.is_cuda or device_arch(weight.device) == "gfx938")
-    if n <= 0 or k <= 0 or n % (8 if allow_tail else 32) or k % 64:
+    if weight.ndim == 3 and weight.size(0) == 0:
+        return False
+    if n <= 0 or k <= 0 or k > _W8A8_MAX_PACK_K or n % (8 if weight.ndim == 2 else 32) or k % 64:
+        return False
+    if weight.data_ptr() % 4 != 0:
         return False
     if scale is not None and scale.dtype not in (torch.float32, torch.bfloat16, torch.float16):
         return False
@@ -162,20 +231,30 @@ def pack_w8a8_n32(
         n, words = weight.shape[-2:]
         k = words * 4
     else:
-        if weight.dtype not in (torch.int8, torch.uint8, _FP8_E4M3, _FP8_E5M2):
-            raise ValueError(f"unsupported raw W8A8 weight dtype {weight.dtype}")
+        if weight.dtype not in _W8A8_RAW_DTYPES:
+            raise ValueError(
+                f"unsupported raw W8A8 weight dtype {weight.dtype}; "
+                "use int8/fp8 for raw weights or weight_format='humming' for canonical offset-binary uint8"
+            )
         n, k = weight.shape[-2:]
-        if weight.dtype == _FP8_E4M3 or weight.dtype == _FP8_E5M2:
+        if weight.is_cuda and weight.dtype in _FP8_DTYPES:
             arch = device_arch(weight.device)
             if arch != "gfx938":
                 raise ValueError(f"native W8A8 FP8 packing requires gfx938, got {arch}")
     experts = weight.size(0) if weight.ndim == 3 else 1
-    dense_int8 = weight.ndim == 2 and weight.dtype not in _FP8_DTYPES
+    dense = weight.ndim == 2
     cpu = weight.device.type == "cpu"
-    allow_tail = dense_int8 and (cpu or device_arch(weight.device) == "gfx938")
-    alignment = 8 if allow_tail else 32
-    if experts <= 0 or n <= 0 or k <= 0 or n % alignment or k % 64:
-        raise ValueError(f"native W8A8 N32 packing requires N divisible by {alignment} and K divisible by 64")
+    alignment = 8 if dense else 32
+    if experts <= 0 or n <= 0 or k <= 0 or k > _W8A8_MAX_PACK_K or n % alignment or k % 64:
+        raise ValueError(
+            f"native W8A8 N32 packing requires N divisible by {alignment}, K divisible by 64, and K <= {_W8A8_MAX_PACK_K}"
+        )
+    if weight.data_ptr() % 4 != 0:
+        if not cpu:
+            with torch.cuda.device(weight.device):
+                if torch.cuda.is_current_stream_capturing():
+                    raise ValueError("pack W8A8 weights requires 4-byte alignment during capture")
+        weight = weight.clone()
     n_tiles = ceil_div(n, 32)
     prefix = (experts,) if weight.ndim == 3 else ()
     if cpu:
@@ -204,7 +283,7 @@ def pack_w8a8_n32(
         if canonical_offset_binary:
             packed.bitwise_xor_(-2139062144)  # 0x80808080
         return packed
-    if allow_tail:
+    if dense:
         with torch.cuda.device(weight.device):
             if torch.cuda.is_current_stream_capturing():
                 raise ValueError("pack dense W8A8 weights before graph capture")
@@ -346,7 +425,9 @@ def hip_w8a8_gemm(
     For capture, pass packed weights, FP32 scales and fixed outputs. Keep an
     explicit workspace alive for the graph lifetime if replays can overlap.
     Each concurrent graph needs separate contiguous, 16-byte aligned INT32
-    scratch. No initialization is needed. Split-K overwrites every valid slot.
+    storage (FP32 storage also works for FP8). Split-K writes every valid slot.
+    Dense N must be divisible by 8, grouped N by 32, and K by 64 for N32.
+    Schedules 40-56 cover up to 64 rows. 57/58 use 64/128 rows per CTA.
     Without an explicit workspace, warm up outside capture to reserve scratch.
     """
     is_packed_nd = weight_format in ("mmac", "mmac_n32") and weight.ndim in (5, 6) and weight.dtype == torch.int32
@@ -441,18 +522,27 @@ def hip_w8a8_gemm(
     experts = weight_flat.shape[0] if grouped else 1
     packed_k = weight_flat.size(-1)
     k = inputs.shape[-1]
-    dense_i8 = arch == "gfx938" and not grouped and fmt == 0
-    if n != physical_n and not dense_i8:
-        raise ValueError("partial N32 panels require gfx938 dense INT8")
-    if schedule_id in GFX938_W8A8_DENSE_SCHEDULES and not (
-        dense_i8 and output_dtype == torch.bfloat16 and 0 < inputs.size(0) <= 48
-    ):
-        schedule_id = 0
-        persistent_ctas = 0
+    if isinstance(schedule_id, bool) or not isinstance(schedule_id, int) or not 0 <= schedule_id <= 255:
+        raise ValueError(f"invalid W8A8 schedule {schedule_id}")
+    if isinstance(persistent_ctas, bool) or not isinstance(persistent_ctas, int) or not 0 <= persistent_ctas <= 65535:
+        raise ValueError("persistent_ctas must fit an unsigned 16-bit integer (0..65535)")
 
     if eff_format == "raw":
-        valid_packing = weight_flat.element_size() == 1 and packed_k == k
-    elif eff_format in ("humming", "mmac_n32"):
+        if weight_flat.dtype == torch.uint8 and weight_dtype is not None and b_dtype == torch.int8:
+            weight_flat = weight_flat.view(torch.int8)
+        elif weight_flat.dtype not in _W8A8_RAW_DTYPES:
+            raise ValueError(
+                f"unsupported raw W8A8 weight dtype {weight_flat.dtype}; "
+                "use int8/fp8 for raw weights or weight_format='humming' for canonical offset-binary uint8"
+            )
+        if b_dtype != weight_flat.dtype:
+            raise ValueError(f"raw W8A8 weight_dtype ({b_dtype}) must match weight.dtype ({weight_flat.dtype})")
+        valid_packing = packed_k == k
+    elif eff_format == "humming":
+        if fmt != 0:
+            raise ValueError("canonical offset-binary W8A8 (weight_format='humming') requires INT8 operands")
+        valid_packing = weight_flat.dtype == torch.int32 and packed_k * 4 == k
+    elif eff_format == "mmac_n32":
         valid_packing = weight_flat.dtype == torch.int32 and packed_k * 4 == k
     else:
         raise ValueError(f"unknown W8A8 weight format {weight_format!r}")
@@ -461,13 +551,14 @@ def hip_w8a8_gemm(
     if fmt == 0 and k > (2**31 - 1) // 16384:
         raise ValueError("K exceeds the safe INT32 accumulation range for W8A8")
 
+    rows = inputs.numel() // k
     if strided:
         if inputs.ndim != 3 or inputs.size(1) != experts:
             raise ValueError("grouped_strided expects inputs [M,G,K] and weights [G,N,K]")
         if arch != "gfx936" or fmt != 0 or output_dtype != torch.bfloat16:
             raise ValueError("grouped_strided requires gfx936 INT8 with BF16 output")
-        # The A buffer descriptor spans up to 128 interleaved rows in 32 bits.
-        if (experts > 65535 or n % 256 or k % 256 or 128 * experts * k >= 2**32
+        # The A buffer descriptor spans up to 128 interleaved rows within 31-bit signed offsets.
+        if (experts > 65535 or n % 256 or k % 256 or not _w8a8_a_span_ok("grouped_strided", rows, experts, k)
                 or experts * n >= 2**31 or n * k >= 2**31):
             raise ValueError("unsupported grouped_strided projection dimensions")
         if schedule_id not in (
@@ -475,7 +566,6 @@ def hip_w8a8_gemm(
             W8A8ScheduleId.W8_PROJECT_SPLITK, W8A8ScheduleId.W8_PROJECT_ROWS,
         ):
             raise ValueError("unsupported grouped_strided schedule")
-    rows = inputs.numel() // k
     if masked and (rows % experts or (inputs.ndim == 3 and inputs.shape[0] != experts)):
         raise ValueError("masked inputs must have equal physical capacity per expert")
     if (masked or contiguous) != (expert_layout is not None):
@@ -520,44 +610,76 @@ def hip_w8a8_gemm(
     if output_dtype not in (torch.bfloat16, torch.float16):
         raise ValueError("expected BF16 or FP16 output")
 
+    sorted_capacity = sorted_ids.numel() if indexed else 0
+    if max(rows, n, k, top_k, rows * top_k, block_size or 1, sorted_capacity) > 2**31 - 1:
+        raise ValueError("W8A8 dimensions exceed HIP int32 arguments")
+    if indexed and expert_ids.numel() > 2**31 - 1:
+        raise ValueError("W8A8 indexed expert_ids exceeds HIP int32 arguments")
+
+    packed_n = ceil_div(n, 32) * 32
+    can_n32 = (
+        n % (32 if grouped else 8) == 0
+        and k % 64 == 0
+        and k <= _W8A8_MAX_PACK_K
+        and packed_n * k <= 2**31
+        and experts <= 65535
+        and _w8a8_a_span_ok(gemm_type, rows, experts, k)
+    )
+    if eff_format == "mmac_n32" and not can_n32:
+        raise ValueError("unsupported packed W8A8 dimensions")
+
     shape = (rows * top_k, n) if indexed else (*inputs.shape[:-1], n)
-    capturing = False
-    if dense_i8:
-        with torch.cuda.device(inputs.device):
-            capturing = torch.cuda.is_current_stream_capturing()
-        if capturing:
+    with torch.cuda.device(inputs.device):
+        capturing = torch.cuda.is_current_stream_capturing()
+    if capturing:
+        if not grouped:
             if outputs is None or eff_format != "mmac_n32" or weight_scale.dtype != torch.float32:
                 raise ValueError("capture requires prepacked weights, FP32 scales and preallocated outputs")
             if inputs.data_ptr() % 16 or weight_flat.data_ptr() % 16:
                 raise ValueError("capture requires 16-byte aligned activations and packed weights")
+        elif eff_format != "mmac_n32" and not (can_n32 and arch == "gfx938" and experts == 1 and fmt == 0):
+            raise ValueError("grouped capture requires prepacked mmac_n32 weights")
     if outputs is None:
         outputs = torch.empty(shape, device=inputs.device, dtype=output_dtype)
     elif outputs.shape != shape or outputs.dtype != output_dtype:
         raise ValueError("invalid output shape or dtype")
 
-    tensors = [inputs, weight_flat, input_scale, weight_scale, outputs]
+    readonly_tensors = [inputs, weight_flat, input_scale, weight_scale]
     if expert_layout is not None:
-        tensors.append(expert_layout)
-    tensors.extend(t for t in routing if t is not None)
+        readonly_tensors.append(expert_layout)
+    readonly_tensors.extend(t for t in routing if t is not None)
+    tensors = [*readonly_tensors, outputs]
     if any(t.device != inputs.device or not t.is_contiguous() for t in tensors):
         raise ValueError("all tensors must be contiguous and on the same HIP device")
+    if outputs.nbytes > 0 and not isinstance(outputs, FakeTensor):
+        out_lo = outputs.data_ptr()
+        out_hi = out_lo + outputs.nbytes
+        for t in readonly_tensors:
+            if t.nbytes > 0 and not isinstance(t, FakeTensor) and t.data_ptr() < out_hi and out_lo < t.data_ptr() + t.nbytes:
+                raise ValueError("W8A8 outputs must not overlap inputs, weights, scales, or routing metadata")
+
+    if schedule_id >= 40:
+        supported = not grouped and can_n32 and _supports_dense_schedule(
+            arch, fmt, output_dtype == torch.bfloat16, rows, schedule_id,
+        )
+        if not supported:
+            raise ValueError(
+                f"unsupported W8A8 schedule {schedule_id} for {arch} FMT={fmt} {output_dtype} M={rows}"
+            )
+    elif fmt >= 2 and schedule_id:
+        if not can_n32 or not _supports_compact_schedule(gemm_type, rows, n, k, block_size, schedule_id):
+            raise ValueError(f"unsupported W8A8 schedule {schedule_id} for FMT={fmt} {gemm_type}")
+    elif schedule_id:
+        if not can_n32 or not _supports_legacy_w8_schedule(
+            arch, fmt, output_dtype == torch.bfloat16, gemm_type, n, block_size, schedule_id,
+        ):
+            raise ValueError(f"unsupported W8A8 schedule {schedule_id} for {arch} FMT={fmt} {gemm_type}")
 
     if rows == 0 or (indexed and expert_ids.numel() == 0):
         return outputs
 
-    policy = hcu_heuristics_map[arch]
-    is_fp8 = fmt != 0
-    can_n32 = n % (8 if dense_i8 else 32) == 0 and k % 64 == 0 and experts <= 65535
     if eff_format != "mmac_n32":
-        # Direct single-expert calls can pack whole panels on device without
-        # opting routed layers into the dense layout or reading routing data on CPU.
-        packed_n = ceil_div(n, 32) * 32
-        if arch == "gfx938" and grouped and experts == 1 and not is_fp8:
-            # The routed kernel advances a uint32_t byte offset within each expert.
-            can_pack = packed_n * k <= 0xFFFFFFFF
-        else:
-            can_pack = policy.supports_w8a8_n32(experts, n, k, is_fp8=is_fp8, is_dense=not grouped)
-        if can_n32 and can_pack:
+        if can_n32:
             packed_nd = pack_w8a8_n32(weight_flat, canonical_offset_binary=(eff_format == "humming"))
             prefix = (experts,) if grouped else ()
             weight_flat = packed_nd.view(*prefix, packed_n, k // 4)
@@ -598,6 +720,8 @@ def hip_w8a8_gemm(
     else:
         blocks = min((capacity + 15) // 16, 1024)
 
+    policy = hcu_heuristics_map[arch]
+    is_fp8 = fmt != 0
     resolved_schedule = schedule_id
     resolved_ctas = persistent_ctas
     cu_cnt = device_cu_count(inputs.device)
@@ -613,10 +737,19 @@ def hip_w8a8_gemm(
             cu_count=cu_cnt,
             is_fp8=is_fp8,
             bf16_output=output_dtype == torch.bfloat16,
+            is_compact_fp8=fmt >= 2,
         )
+        if fmt >= 2:
+            resolved_schedule = 0
         if resolved_ctas <= 0 and auto_ctas > 0:
             resolved_ctas = auto_ctas
-    elif resolved_schedule != 0 and resolved_ctas <= 0 and hasattr(policy, "resolve_w8a8_persistent_ctas"):
+        if not grouped and fmt < 2 and rows > 64 and n % 256 and resolved_schedule == 0:
+            # Preserve calibrated prefill overrides (e.g., ID 8) and aligned fast paths.
+            resolved_schedule = 57 if rows <= 128 else 58
+    elif (
+        0 < resolved_schedule < 40 and resolved_ctas <= 0
+        and hasattr(policy, "resolve_w8a8_persistent_ctas")
+    ):
         resolved_ctas = policy.resolve_w8a8_persistent_ctas(
             resolved_schedule,
             gemm_type=gemm_type,
@@ -627,24 +760,26 @@ def hip_w8a8_gemm(
             cu_count=cu_cnt,
         )
 
-    if dense_i8 and output_dtype == torch.bfloat16 and rows <= 48:
+    if not grouped and rows <= 64:
         required = w8a8_workspace_bytes(rows, n, resolved_schedule)
         if workspace is None:
             if required or not capturing:
                 workspace = ensure_w8a8_workspace(inputs.device, required or _DEFAULT_WORKSPACE_BYTES)
-        elif workspace.device != inputs.device or workspace.dtype != torch.int32:
-            raise ValueError("W8A8 workspace must be INT32 on the input device")
+        elif workspace.device != inputs.device or not (
+            workspace.dtype == torch.int32 or (is_fp8 and workspace.dtype == torch.float32)
+        ):
+            raise ValueError("W8A8 workspace must be INT32 (or FP32 for FP8) on the input device")
         elif not workspace.is_contiguous() or workspace.data_ptr() % 16:
             raise ValueError("W8A8 workspace must be contiguous and 16-byte aligned")
-        elif required and workspace.nbytes >= required:
-            address = workspace.data_ptr()
-            if any(t.data_ptr() < address + required and address < t.data_ptr() + t.nbytes for t in tensors):
-                raise ValueError("W8A8 workspace overlaps an input or output tensor")
         if required and (workspace is None or workspace.nbytes < required):
-            if not capturing:
+            if not capturing or (fmt >= 2 and schedule_id):
                 raise ValueError(f"W8A8 schedule {resolved_schedule} requires {required} workspace bytes")
             resolved_schedule = W8A8ScheduleId.W8_DENSE_N32_W4
             workspace = None
+        if required and workspace is not None:
+            address = workspace.data_ptr()
+            if any(t.nbytes > 0 and t.data_ptr() < address + required and address < t.data_ptr() + t.nbytes for t in tensors):
+                raise ValueError("W8A8 workspace overlaps an input or output tensor")
     else:
         workspace = None
 

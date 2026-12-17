@@ -51,8 +51,8 @@ def compile_library(unit: str, arch: str) -> Path:
 
 
 def _select_compiler(unit: str, arch: str) -> tuple[str, tuple[str, ...]]:
-    arch_def = (f"-DHUMMING_TARGET_{arch.upper()}=1",) if unit in ("w8a8_n32", "w4a16_n32") else ()
-    if arch in ("gfx936", "gfx938") and unit in ("w4a8_n32", "w4a8", "w8a8_n32", "w4a16_n32"):
+    arch_def = (f"-DHUMMING_TARGET_{arch.upper()}=1",) if unit in ("w8a8_n32", "w4a16_n32", "w16a16_n32") else ()
+    if arch in ("gfx936", "gfx938") and unit in ("w4a8_n32", "w4a8", "w8a8_n32", "w4a16_n32", "w16a16_n32"):
         aicc = shutil.which("aicc")
         if aicc is not None:
             return aicc, ("-mllvm", "-support-768-vgprs=true", *arch_def)
@@ -65,27 +65,38 @@ def _select_compiler(unit: str, arch: str) -> tuple[str, tuple[str, ...]]:
     return compiler, arch_def
 
 
-def _compile(unit: str, source: bytes, arch: str) -> Path:
-    if arch not in TARGETS:
-        raise ValueError(f"unknown HIP target {arch}")
-    extra_flags: tuple[str, ...] = ()
-    if arch in ("gfx936", "gfx938") and unit in ("w4a8_n32", "w4a8", "w8a8_n32", "w4a16_n32"):
+def _bundled_flag_candidates(unit: str, arch: str) -> tuple[tuple[str, ...], ...]:
+    arch_def = (f"-DHUMMING_TARGET_{arch.upper()}=1",) if unit in ("w8a8_n32", "w4a16_n32", "w16a16_n32") else ()
+    if arch in ("gfx936", "gfx938") and unit in ("w4a8_n32", "w4a8", "w8a8_n32", "w4a16_n32", "w16a16_n32"):
+        aicc_flags = ("-mllvm", "-support-768-vgprs=true", *arch_def)
+        hipcc_flags = ("-mllvm", "-enable-num-vgprs-768=true", *arch_def)
         if shutil.which("aicc") is not None:
-            extra_flags = ("-mllvm", "-support-768-vgprs=true")
-        elif shutil.which("hipcc") is not None:
-            extra_flags = ("-mllvm", "-enable-num-vgprs-768=true")
-    if unit in ("w8a8_n32", "w4a16_n32"):
-        extra_flags = (*extra_flags, f"-DHUMMING_TARGET_{arch.upper()}=1")
+            return (aicc_flags, hipcc_flags, arch_def)
+        if shutil.which("hipcc") is not None:
+            return (hipcc_flags, aicc_flags, arch_def)
+        return (aicc_flags, hipcc_flags, arch_def)
+    return (arch_def,)
+
+
+def _artifact_relpath(unit: str, source: bytes, arch: str, extra_flags: tuple[str, ...]) -> Path:
     flags = (*COMPILER_FLAGS, *extra_flags)
     signature = hashlib.sha256(source)
     signature.update(_header_signature())
     signature.update(repr(flags).encode())
-    artifact = Path(arch) / signature.hexdigest() / f"{unit}.so"
-    bundled = Path(os.environ.get("HUMMING_HIP_KERNEL_DIR", PACKAGE / "_native")) / artifact
-    if bundled.is_file():
-        return bundled
+    return Path(arch) / signature.hexdigest() / f"{unit}.so"
+
+
+def _compile(unit: str, source: bytes, arch: str) -> Path:
+    if arch not in TARGETS:
+        raise ValueError(f"unknown HIP target {arch}")
+    bundled_root = Path(os.environ.get("HUMMING_HIP_KERNEL_DIR", PACKAGE / "_native"))
+    for cand_flags in _bundled_flag_candidates(unit, arch):
+        bundled = bundled_root / _artifact_relpath(unit, source, arch, cand_flags)
+        if bundled.is_file():
+            return bundled
     compiler, extra_flags = _select_compiler(unit, arch)
     flags = (*COMPILER_FLAGS, *extra_flags)
+    artifact = _artifact_relpath(unit, source, arch, extra_flags)
     toolchain = hashlib.sha256(subprocess.check_output([compiler, "--version"])).hexdigest()
     directory = Path(get_humming_cache_dir()) / "hip" / toolchain / artifact.parent
     directory.mkdir(parents=True, exist_ok=True)

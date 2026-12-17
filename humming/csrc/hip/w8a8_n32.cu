@@ -563,6 +563,7 @@ template <int M_TILES, int BUF, int BUF_BYTES = M_TILES * 1024>
 __device__ __forceinline__ void w8_read_a_lds(
     W8Reg16 (&a_reg)[M_TILES], uint32_t lds_base, int row, int cg) {
   const uint32_t off = lds_base + uint32_t(BUF * BUF_BYTES + row * 64 + ((cg ^ ((row >> 1) & 3)) * 16));
+  static_assert((M_TILES >= 1 && M_TILES <= 4) || M_TILES == 8);
   if constexpr (M_TILES == 8) {
     asm volatile(
         "ds_read_b128 %0, %8 offset:0\n\t"
@@ -584,7 +585,6 @@ __device__ __forceinline__ void w8_read_a_lds(
         "ds_read_b128 %3, %4 offset:3072\n"
         : "=&v"(a_reg[0].u4), "=&v"(a_reg[1].u4), "=&v"(a_reg[2].u4), "=&v"(a_reg[3].u4)
         : "v"(off) : "memory");
-#if defined(HUMMING_TARGET_GFX938)
   } else if constexpr (M_TILES == 3) {
     asm volatile(
         "ds_read_b128 %0, %3 offset:0\n\t"
@@ -592,7 +592,6 @@ __device__ __forceinline__ void w8_read_a_lds(
         "ds_read_b128 %2, %3 offset:2048\n"
         : "=&v"(a_reg[0].u4), "=&v"(a_reg[1].u4), "=&v"(a_reg[2].u4)
         : "v"(off) : "memory");
-#endif
   } else if constexpr (M_TILES == 2) {
     asm volatile(
         "ds_read_b128 %0, %2 offset:0\n\t"
@@ -2038,16 +2037,16 @@ void dense_splitk_w8_kernel(
   }
 }
 
-#if defined(HUMMING_TARGET_GFX938)
-// Dense INT8 decode. Each lane owns four even and four odd accumulators.
-__device__ __forceinline__ void store_dense_w8_bf16(
-    I32x4 even, I32x4 odd, float sx, const float* sb, hip_bfloat16* dst) {
+// Dense decode. Each lane owns four even and four odd accumulators.
+template <typename Acc, typename Out>
+__device__ __forceinline__ void store_dense_w8(
+    Acc even, Acc odd, float sx, const float* sb, Out* dst) {
   N32Word packed;
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
     const float lo = w8_rescale<false>(float(even[j]), sx, sb[2 * j]);
     const float hi = w8_rescale<false>(float(odd[j]), sx, sb[2 * j + 1]);
-    packed[j] = pack_out_pair_w8<hip_bfloat16>(lo, hi);
+    packed[j] = pack_out_pair_w8<Out>(lo, hi);
   }
   if ((reinterpret_cast<uintptr_t>(dst) & 15) == 0) {
     *reinterpret_cast<U16x8*>(dst) = __builtin_bit_cast(U16x8, packed);
@@ -2056,7 +2055,7 @@ __device__ __forceinline__ void store_dense_w8_bf16(
   }
 }
 
-// [N32][split][even/odd][column group][row] of I32x4. Adjacent lanes in
+// [N32][split][even/odd][column group][row] of INT32x4 or FP32x4. Adjacent lanes in
 // each group access consecutive vectors, with no padding along M.
 template <int S>
 __device__ __forceinline__ int64_t dense_partial_offset_w8(
@@ -2066,10 +2065,10 @@ __device__ __forceinline__ int64_t dense_partial_offset_w8(
 
 // Specialize the final odd panel outside the loop. Every stage then issues
 // exactly 2*P B vectors and T A vectors without a branch on outstanding loads.
-template <int P, int W, int T, int C>
-__device__ __forceinline__ void accumulate_dense_gfx938_w8(
+template <int FMT, int P, int W, int T, int C>
+__device__ __forceinline__ void accumulate_dense_w8(
     const uint32_t (&a_offsets)[T], N32Word ar, N32Word br,
-    uint32_t b_base, uint32_t b_stride, int lane, int h, int end, I32x4 (&acc)[T][C]) {
+    uint32_t b_base, uint32_t b_stride, int lane, int h, int end, typename W8Fmt<FMT>::Acc (&acc)[T][C]) {
   static_assert(C >= 2 * P);
   if (h >= end) return;
   auto load = [&](W8Reg16 (&av)[T], W8Reg16 (&bv)[2 * P], int h) __attribute__((always_inline)) {
@@ -2100,7 +2099,7 @@ __device__ __forceinline__ void accumulate_dense_gfx938_w8(
           const I32x2 weight = bv[2 * panel + half].half[parity];
 #pragma unroll
           for (int mi = 0; mi < T; ++mi) {
-            acc[mi][index] = mmac_i8(av[mi].half[half], weight, acc[mi][index]);
+            acc[mi][index] = W8Fmt<FMT>::mma(av[mi].half[half], weight, acc[mi][index]);
           }
         }
       }
@@ -2138,14 +2137,15 @@ __device__ __forceinline__ void accumulate_dense_gfx938_w8(
   }
 }
 
-template <int T, int P, int W, int S>
+template <int FMT, typename Out, int T, int P, int W, int S>
 __global__ __launch_bounds__(64 * W)
-void dense_gfx938_w8_kernel(
+void dense_decode_w8_kernel(
     const uint8_t* __restrict__ a, const N32Word* __restrict__ b,
     const float* __restrict__ sa, const float* __restrict__ sb,
-    hip_bfloat16* __restrict__ output, I32x4* __restrict__ partials,
+    Out* __restrict__ output, typename W8Fmt<FMT>::Acc* __restrict__ partials,
     int rows, int n, int k) {
-  static_assert(T >= 1 && T <= 3 && (P == 1 || P == 2));
+  using Acc = typename W8Fmt<FMT>::Acc;
+  static_assert(T >= 1 && T <= 4 && (P == 1 || P == 2));
   static_assert(W == 1 || W == 2 || W == 4 || W == 8);
   static_assert(S == 1 || P == 1);
   const int nt = int(blockIdx.x) * P;
@@ -2168,16 +2168,17 @@ void dense_gfx938_w8_kernel(
     a_offsets[mi] = uint32_t(min(mi * 16 + r, rows - 1)) * k + g * 16;
   }
 
-  I32x4 acc[T][2 * P] = {};
+  Acc acc[T][2 * P] = {};
   if (P == 2 && nt + 1 < n32) {
-    accumulate_dense_gfx938_w8<P, W>(
+    accumulate_dense_w8<FMT, P, W>(
         a_offsets, ar, br, b_base, b_stride, lane, begin + wave, end, acc);
   } else {
-    accumulate_dense_gfx938_w8<1, W>(
+    accumulate_dense_w8<FMT, 1, W>(
         a_offsets, ar, br, b_base, b_stride, lane, begin + wave, end, acc);
   }
 
-  extern __shared__ I32x4 dense_partials[];
+  extern __shared__ N32Word dense_storage[];
+  auto* dense_partials = reinterpret_cast<Acc*>(dense_storage);
   if constexpr (W > 1) {
 #pragma unroll
     for (int mi = 0; mi < T; ++mi) {
@@ -2200,8 +2201,8 @@ void dense_gfx938_w8_kernel(
     for (int panel = 0; panel < P; ++panel) {
       const int col = (nt + panel) * 32 + g * 8;
       if (col >= n) continue;
-      I32x4 even = acc[mi][2 * panel];
-      I32x4 odd = acc[mi][2 * panel + 1];
+      Acc even = acc[mi][2 * panel];
+      Acc odd = acc[mi][2 * panel + 1];
       if constexpr (W > 1) {
 #pragma unroll
         for (int q = 0; q < W - 1; ++q) {
@@ -2216,7 +2217,7 @@ void dense_gfx938_w8_kernel(
         partials[offset] = even;
         partials[offset + 4 * rows] = odd;
       } else {
-        store_dense_w8_bf16(even, odd, sa[row], sb + col, output + int64_t(row) * n + col);
+        store_dense_w8(even, odd, sa[row], sb + col, output + int64_t(row) * n + col);
       }
     }
   }
@@ -2224,14 +2225,15 @@ void dense_gfx938_w8_kernel(
 
 // Four waves consume the same A tile. Each of the first T waves transfers
 // 16 rows directly to LDS, using the inverse of w8_read_a_lds's XOR swizzle.
-template <int T, int P, int S>
+template <int FMT, typename Out, int T, int P, int S>
 __global__ __launch_bounds__(256)
-void dense_gfx938_bn_lds_w8_kernel(
+void dense_lds_w8_kernel(
     const uint8_t* __restrict__ a, const N32Word* __restrict__ b,
     const float* __restrict__ sa, const float* __restrict__ sb,
-    hip_bfloat16* __restrict__ output, I32x4* __restrict__ partials,
+    Out* __restrict__ output, typename W8Fmt<FMT>::Acc* __restrict__ partials,
     int rows, int n, int k) {
-  static_assert(T >= 1 && T <= 3 && (P == 1 || P == 2));
+  using Acc = typename W8Fmt<FMT>::Acc;
+  static_assert(T >= 1 && T <= 4 && (P == 1 || P == 2));
   static_assert(S == 1 || P == 1);
   extern __shared__ N32Word lds_a[];
   const uint32_t lds0 = uint32_t(reinterpret_cast<uintptr_t>(lds_a));
@@ -2252,7 +2254,7 @@ void dense_gfx938_bn_lds_w8_kernel(
   const int producer_row = tid >> 2;
   const int producer_group = (tid & 3) ^ ((producer_row >> 1) & 3);
   const uint32_t a_offset = uint32_t(min(producer_row, rows - 1)) * k + producer_group * 16;
-  I32x4 acc[T][2 * P] = {};
+  Acc acc[T][2 * P] = {};
 
   auto mma = [&](uint32_t base, W8Reg16 (&bv)[2 * P]) __attribute__((always_inline)) {
     W8Reg16 av[T];
@@ -2261,12 +2263,12 @@ void dense_gfx938_bn_lds_w8_kernel(
     __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
     for (int mi = 0; mi < T; ++mi) asm volatile("" : "+v"(av[mi].u4) :: "memory");
-    w8_mma_half<0, T, P, 0, 0, false>(av, bv[0], bv[1], acc);
-    w8_mma_half<0, T, P, 0, 1, false>(av, bv[0], bv[1], acc);
+    w8_mma_half<FMT, T, P, 0, 0, false>(av, bv[0], bv[1], acc);
+    w8_mma_half<FMT, T, P, 0, 1, false>(av, bv[0], bv[1], acc);
     if constexpr (P == 2) {
       if (nt + 1 < n32) {
-        w8_mma_half<0, T, P, 1, 0, false>(av, bv[2], bv[3], acc);
-        w8_mma_half<0, T, P, 1, 1, false>(av, bv[2], bv[3], acc);
+        w8_mma_half<FMT, T, P, 1, 0, false>(av, bv[2], bv[3], acc);
+        w8_mma_half<FMT, T, P, 1, 1, false>(av, bv[2], bv[3], acc);
       }
     }
 #pragma unroll
@@ -2337,38 +2339,43 @@ void dense_gfx938_bn_lds_w8_kernel(
         partials[offset] = acc[mi][0];
         partials[offset + 4 * rows] = acc[mi][1];
       } else {
-        store_dense_w8_bf16(acc[mi][2 * panel], acc[mi][2 * panel + 1], sa[row], sb + col,
-                            output + int64_t(row) * n + col);
+        store_dense_w8(acc[mi][2 * panel], acc[mi][2 * panel + 1], sa[row], sb + col,
+                       output + int64_t(row) * n + col);
       }
     }
   }
 }
 
-template <int S>
+template <typename Acc, typename Out, int S>
 __global__ __launch_bounds__(64)
-void reduce_dense_gfx938_w8_kernel(
-    const I32x4* __restrict__ partials, const float* __restrict__ sa, const float* __restrict__ sb,
-    hip_bfloat16* __restrict__ output, int rows, int n) {
+void reduce_dense_decode_w8_kernel(
+    const Acc* __restrict__ partials, const float* __restrict__ sa, const float* __restrict__ sb,
+    Out* __restrict__ output, int rows, int n) {
   const int nt = int(blockIdx.x);
   const int lane = int(threadIdx.x);
   const int row = int(blockIdx.y) * 16 + (lane & 15);
   const int g = lane >> 4;
   const int col = nt * 32 + g * 8;
   if (row >= rows || col >= n) return;
-  I32x4 even = {}, odd = {};
+  Acc even = {}, odd = {};
 #pragma unroll
   for (int split = 0; split < S; ++split) {
     const int64_t offset = dense_partial_offset_w8<S>(nt, split, g, rows, row);
     even += partials[offset];
     odd += partials[offset + 4 * rows];
   }
-  store_dense_w8_bf16(even, odd, sa[row], sb + col, output + int64_t(row) * n + col);
+  store_dense_w8(even, odd, sa[row], sb + col, output + int64_t(row) * n + col);
 }
 
-template <int T, int P, int W, int S = 1, bool LDS_A = false>
-int launch_dense_gfx938_w8(
-    const uint8_t* a, const N32Word* b, const float* sa, const float* sb, hip_bfloat16* out,
-    I32x4* partials, int64_t workspace_bytes, int rows, int n, int k, hipStream_t stream) {
+template <int FMT, typename Out, int T, int P, int W, int S = 1, bool LDS_A = false>
+int launch_dense_w8(
+    const uint8_t* a, const N32Word* b, const float* sa, const float* sb, Out* out,
+    void* workspace, int64_t workspace_bytes, int rows, int n, int k, hipStream_t stream) {
+  using Acc = typename W8Fmt<FMT>::Acc;
+  // Split producers have no output conversion. Both output dtypes share the
+  // same kernel, and all FP8 formats share the FP32 reduction for each S.
+  using KernelOut = std::conditional_t<(S > 1), void, Out>;
+  auto* partials = static_cast<Acc*>(workspace);
   static_assert(!LDS_A || W == 4);
   constexpr int panels = LDS_A ? 4 * P : P;
   constexpr int lds_bytes = LDS_A ? 2048 * T : 2048 * T * P * (W - 1);
@@ -2383,51 +2390,107 @@ int launch_dense_gfx938_w8(
   }
   const dim3 grid(tiles, S);
   if constexpr (LDS_A) {
-    dense_gfx938_bn_lds_w8_kernel<T, P, S>
+    dense_lds_w8_kernel<FMT, KernelOut, T, P, S>
         <<<grid, 256, lds_bytes, stream>>>(a, b, sa, sb, out, partials, rows, n, k);
   } else {
-    dense_gfx938_w8_kernel<T, P, W, S>
+    dense_decode_w8_kernel<FMT, KernelOut, T, P, W, S>
         <<<grid, W * 64, lds_bytes, stream>>>(a, b, sa, sb, out, partials, rows, n, k);
   }
   if constexpr (S > 1) {
     const hipError_t status = hipGetLastError();
     if (status != hipSuccess) return status;
-    reduce_dense_gfx938_w8_kernel<S>
+    reduce_dense_decode_w8_kernel<Acc, Out, S>
         <<<dim3(n32, T), 64, 0, stream>>>(partials, sa, sb, out, rows, n);
   }
   return hipGetLastError();
 }
 
-template <int T>
-int dispatch_dense_gfx938_w8(
+template <int FMT, typename Out, int T>
+int dispatch_decode_w8(
+    const uint8_t* a, const N32Word* b, const float* sa, const float* sb, Out* c,
+    void* ws, int64_t bytes, int m, int n, int k, int schedule, hipStream_t stream) {
+  constexpr bool bf16 = std::is_same_v<Out, hip_bfloat16>;
+#if defined(HUMMING_TARGET_GFX936)
+  constexpr bool full = false;
+#else
+  constexpr bool full = FMT == 0 && bf16;
+#endif
+  // Only instantiate the enabled (architecture, format, output, BM) tiers.
+  // P counts N32 panels per wave. With LDS-A, four waves cover 4*P panels.
+  if (schedule == 42) return launch_dense_w8<FMT, Out, T, 1, 4>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+  if (schedule == 51) return launch_dense_w8<FMT, Out, T, 1, 4, 1, true>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+  if constexpr (T <= 3) {
+    if (schedule == 44) return launch_dense_w8<FMT, Out, T, 2, 1>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    if (schedule == 47) return launch_dense_w8<FMT, Out, T, 1, 2, 4>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    if (schedule == 55) return launch_dense_w8<FMT, Out, T, 1, 2, 2>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+  }
+  if constexpr (FMT <= 1) {
+    if (schedule == 53) return launch_dense_w8<FMT, Out, T, 1, 4, 4, true>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+  }
+  if constexpr (FMT <= 1 && (T <= 3 || bf16)) {
+    if (schedule == 41) return launch_dense_w8<FMT, Out, T, 1, 2>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    if (schedule == 56) return launch_dense_w8<FMT, Out, T, 1, 4, 2, true>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+  }
+  if constexpr (FMT <= 1 && T <= 3) {
+    if (schedule == 46) return launch_dense_w8<FMT, Out, T, 2, 4>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+  }
+  if constexpr (FMT <= 1 && bf16 && T <= 3) {
+    if (schedule == 43) return launch_dense_w8<FMT, Out, T, 1, 8>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    if (schedule == 50) return launch_dense_w8<FMT, Out, T, 1, 2, 8>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    if (schedule == 52) return launch_dense_w8<FMT, Out, T, 2, 4, 1, true>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+  }
+  if constexpr ((full || (FMT == 1 && bf16)) && T <= 3) {
+    if (schedule == 48) return launch_dense_w8<FMT, Out, T, 1, 4, 7>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+  }
+  if constexpr (full && T <= 3) {
+    if (schedule == 40) return launch_dense_w8<FMT, Out, T, 1, 1>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    if (schedule == 45) return launch_dense_w8<FMT, Out, T, 2, 2>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    if (schedule == 49) return launch_dense_w8<FMT, Out, T, 1, 2, 7>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+    if (schedule == 54) return launch_dense_w8<FMT, Out, T, 1, 4, 8, true>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
+  }
+  return hipErrorInvalidValue;
+}
+
+// One N32 panel per wave. Unlike a two-panel load, the last active wave
+// never has to slide its B window back onto the preceding panel.
+template <int FMT, typename Out, int T>
+__global__ __launch_bounds__(256)
+void dense_prefill_w8_kernel(
+    const uint8_t* a, const N32Word* b, const float* sa, const float* sb, Out* c,
+    int m, int n, int k) {
+  static_assert(T == 4 || T == 8);
+  extern __shared__ uint8_t smem[];
+  constexpr int BM = T * 16;
+  const int row = int(blockIdx.y) * BM;
+  compute_w8a8_tile<FMT, Out, 4, T, 1, 0x0u>(
+      a, b, sa, sb, c, 0, row, min(BM, m - row), int(blockIdx.x), n, k, smem);
+}
+
+template <int FMT, typename Out>
+int dispatch_dense_w8(
     const void* input, const void* weight, const float* sa, const float* sb, void* output,
-    void* workspace, int64_t bytes, int m, int n, int k, int schedule, hipStream_t stream) {
+    void* ws, int64_t bytes, int m, int n, int k, int schedule, hipStream_t stream) {
   const auto* a = static_cast<const uint8_t*>(input);
   const auto* b = static_cast<const N32Word*>(weight);
-  auto* c = static_cast<hip_bfloat16*>(output);
-  auto* ws = static_cast<I32x4*>(workspace);
-  constexpr bool lds_a = true;
-  // Keep these IDs in sync with GFX938_W8A8_DENSE_SCHEDULES in tune/hcu.py.
-  switch (schedule) {
-    case 40: return launch_dense_gfx938_w8<T, 1, 1>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
-    case 41: return launch_dense_gfx938_w8<T, 1, 2>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
-    case 42: return launch_dense_gfx938_w8<T, 1, 4>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
-    case 43: return launch_dense_gfx938_w8<T, 1, 8>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
-    case 44: return launch_dense_gfx938_w8<T, 2, 1>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
-    case 45: return launch_dense_gfx938_w8<T, 2, 2>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
-    case 46: return launch_dense_gfx938_w8<T, 2, 4>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
-    case 47: return launch_dense_gfx938_w8<T, 1, 2, 4>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
-    case 48: return launch_dense_gfx938_w8<T, 1, 4, 7>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
-    case 49: return launch_dense_gfx938_w8<T, 1, 2, 7>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
-    case 50: return launch_dense_gfx938_w8<T, 1, 2, 8>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
-    case 51: return launch_dense_gfx938_w8<T, 1, 4, 1, lds_a>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
-    case 52: return launch_dense_gfx938_w8<T, 2, 4, 1, lds_a>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
-    case 53: return launch_dense_gfx938_w8<T, 1, 4, 4, lds_a>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
-    case 54: return launch_dense_gfx938_w8<T, 1, 4, 8, lds_a>(a, b, sa, sb, c, ws, bytes, m, n, k, stream);
-    default: return hipErrorInvalidValue;
+  auto* c = static_cast<Out*>(output);
+  if (schedule == 57 || schedule == 58) {
+    const int bm = schedule == 57 ? 64 : 128;
+    const dim3 grid((n + 127) / 128, (m - 1) / bm + 1);
+    if (grid.y > 65535) return hipErrorInvalidValue;
+    if (schedule == 57) {
+      dense_prefill_w8_kernel<FMT, Out, 4><<<grid, 256, 8192, stream>>>(a, b, sa, sb, c, m, n, k);
+    } else {
+      dense_prefill_w8_kernel<FMT, Out, 8><<<grid, 256, 16384, stream>>>(a, b, sa, sb, c, m, n, k);
+    }
+    return hipGetLastError();
   }
+  if (m > 64) return hipErrorInvalidValue;
+  auto launch = m <= 16 ? dispatch_decode_w8<FMT, Out, 1>
+              : m <= 32 ? dispatch_decode_w8<FMT, Out, 2>
+              : m <= 48 ? dispatch_decode_w8<FMT, Out, 3>
+                        : dispatch_decode_w8<FMT, Out, 4>;
+  return launch(a, b, sa, sb, c, ws, bytes, m, n, k, schedule, stream);
 }
-#endif
 
 template <int FMT, typename Out, typename Count>
 __global__ __launch_bounds__(256, 4)
@@ -3070,19 +3133,19 @@ void kernel_indexed_slider_w8(
     int num_blocks) {
   extern __shared__ uint8_t smem[];
   const int n_blocks = (n + 255) >> 8;
-  const int valid_padded = min(*padded, sorted_capacity);
-  const int active_m_blocks = min(num_blocks, (valid_padded + block_rows - 1) / block_rows);
-  const int total_tasks = active_m_blocks * n_blocks;
+  const int64_t valid_padded = max(int64_t{0}, min(int64_t(*padded), int64_t(sorted_capacity)));
+  const int64_t active_m_blocks = min(int64_t(num_blocks), (valid_padded + block_rows - 1) / block_rows);
+  const int64_t total_tasks = active_m_blocks * n_blocks;
   if (total_tasks <= 0 || rows <= 0) return;
 
   const int lane = int(threadIdx.x) & 63;
   const int64_t row_limit = int64_t(rows) * top_k;
 
-  for (int task = int(blockIdx.x); task < total_tasks; task += int(gridDim.x)) {
-    const int m_blk = task / n_blocks;
-    const int bx = task - m_blk * n_blocks;
+  for (int64_t task = int64_t(blockIdx.x); task < total_tasks; task += int64_t(gridDim.x)) {
+    const int m_blk = int(task / n_blocks);
+    const int bx = int(task - int64_t(m_blk) * n_blocks);
     const int first = m_blk * block_rows;
-    const int live = min(block_rows, valid_padded - first);
+    const int live = int(min(int64_t(block_rows), valid_padded - int64_t(first)));
     if (live > 0) {
       const int e = __builtin_amdgcn_readfirstlane(ids[m_blk]);
       if (e >= 0 && e < experts) {
@@ -3130,12 +3193,12 @@ void kernel_indexed_slider_w8(
 }
 
 // General arbitrary-block_rows fallback for indexed / non-standard routing
-template <int FMT, typename Out, typename Count, bool INDEXED>
+template <int FMT, typename Out, typename Count, int LAY_MODE>
 __global__ __launch_bounds__(256)
 void w8_routed_fallback(
     const uint8_t* __restrict__ a, const N32Word* __restrict__ w,
     const float* __restrict__ sa, const float* __restrict__ sw,
-    Out* __restrict__ out, const Count* __restrict__ offsets,
+    Out* __restrict__ out, const Count* __restrict__ layout,
     const int* __restrict__ sorted, const int* __restrict__ ids, const int* __restrict__ padded,
     int rows, int experts, int n, int k, int top_k, int block_rows, int sorted_capacity) {
   using Trait = W8Fmt<FMT>;
@@ -3143,19 +3206,29 @@ void w8_routed_fallback(
   const int tile = int(blockIdx.x) * 4 + int(threadIdx.x) / 64;
   const int lane = int(threadIdx.x) & 63;
   const int r = lane & 15, g = lane >> 4;
-  const int n32 = n >> 5;
+  constexpr bool INDEXED = LAY_MODE == 3;
+  const int n32 = (n + 31) >> 5;
   if (tile >= n32) return;
 
   int e = int(blockIdx.z), first = 0, live = rows;
   if constexpr (INDEXED) {
-    first = int(blockIdx.y) * block_rows;
-    live = min(block_rows, min(*padded, sorted_capacity) - first);
-    if (live <= 0) return;
-    e = ids[blockIdx.y];
+    // The last Z slice can contain extra blocks. Check the sorted capacity
+    // before looking up an expert or reading any sorted token IDs.
+    const int64_t block = int64_t(blockIdx.z) * gridDim.y + blockIdx.y;
+    const int limit = min(*padded, sorted_capacity);
+    if (block * block_rows >= limit) return;
+    first = int(block * block_rows);
+    live = min(block_rows, limit - first);
+    e = ids[block];
     if (e < 0 || e >= experts) return;
-  } else if (offsets) {
-    first = int(min(int64_t(rows), max(int64_t{0}, int64_t(offsets[e]))));
-    live = int(min(int64_t(rows), int64_t(offsets[e + 1]))) - first;
+  } else if constexpr (LAY_MODE == 1) {
+    // E counts, each bounded by the physical capacity of one expert.
+    slider_expert_span_w8<Count, 16, 4, 1>(layout, rows / experts, e, first, live);
+  } else if constexpr (LAY_MODE == 2) {
+    // E+1 offsets into the shared rows buffer.
+    slider_expert_span_w8<Count, 16, 4, 2>(layout, rows, e, first, live);
+  } else {
+    static_assert(LAY_MODE == 0);  // Dense has no routing metadata.
   }
 
   const int chunks = k >> 6;
@@ -3180,18 +3253,9 @@ void w8_routed_fallback(
       sum[0] = Trait::mma(av.half[1], bv1.half[0], sum[0]);
       sum[1] = Trait::mma(av.half[1], bv1.half[1], sum[1]);
     }
-    if (valid) {
-      const int col = tile * 32 + g * 8;
-      const float sx = sa[src];
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-#pragma unroll
-        for (int p = 0; p < 2; ++p) {
-          float y = float(sum[p][j]) * sx * sw[int64_t(e) * n + col + j * 2 + p];
-          if constexpr (std::is_same_v<Out, __half>) asm("" : "+v"(y));
-          out[int64_t(dst) * n + col + j * 2 + p] = static_cast<Out>(y);
-        }
-      }
+    const int col = tile * 32 + g * 8;
+    if (valid && col < n) {
+      store_dense_w8(sum[0], sum[1], sa[src], sw + int64_t(e) * n + col, out + int64_t(dst) * n + col);
     }
   }
 }
@@ -3554,9 +3618,12 @@ int launch_mode_w8(
     }
   }
 
-  // One-panel waves handle odd N32 counts and partially populated N32 tails,
-  // including explicit legacy schedules, FP16 output and prefill.
-  if ((n & 63) && eff_sched != 6) eff_sched = 8;
+  // One-panel waves handle odd N32 counts and partially populated N32 tails
+  // for recognized legacy schedules, FP16 output, and prefill.
+  const bool known_legacy =
+      (eff_sched >= 1 && eff_sched <= 8) || (eff_sched >= 10 && eff_sched <= 17) ||
+      (eff_sched >= 19 && eff_sched <= 23) || (eff_sched >= 33 && eff_sched <= 35);
+  if ((n & 63) && eff_sched != 6 && known_legacy) eff_sched = 8;
   switch (eff_sched) {
     case 1:
       kernel_slider_bm16_w8<FMT, Out, Count, LAY_MODE>
@@ -3719,6 +3786,41 @@ int launch_mode_w8(
   return hipErrorInvalidValue;
 }
 
+template <int FMT, class Out>
+int launch_indexed_w8(
+    const uint8_t* input, const N32Word* weight, const float* sa, const float* sw, Out* output,
+    const int* sorted, const int* ids, const int* padded, int rows, int experts, int n, int k,
+    int mode, int blocks, int top_k, int block_rows, int sorted_capacity, hipStream_t stream) {
+  const int sched_id = (mode >> 4) & 0xff;
+  if ((sched_id == 30 || sched_id == 0) && (k % 64 == 0) && (n % 256 == 0) &&
+      (block_rows == 16 || block_rows == 32 || block_rows == 64 || block_rows == 128)) {
+    const int persistent_hint = (mode >> 12) & 0xFFFF;
+    const int64_t max_tasks = int64_t(blocks) * ((n + 255) >> 8);
+    const int grid_x = int(max(int64_t{1}, min(max_tasks, int64_t(persistent_hint > 0 ? persistent_hint : (3 * kDefaultW8CUs)))));
+    if (block_rows == 16) {
+      kernel_indexed_slider_w8<FMT, Out, 1, 0x0u><<<dim3(grid_x), dim3(256), 2048, stream>>>(
+          input, weight, sa, sw, output, sorted, ids, padded, rows, experts, n, k, top_k, 16, sorted_capacity, blocks);
+    } else if (block_rows == 32) {
+      kernel_indexed_slider_w8<FMT, Out, 2, 0x0u><<<dim3(grid_x), dim3(256), 4096, stream>>>(
+          input, weight, sa, sw, output, sorted, ids, padded, rows, experts, n, k, top_k, 32, sorted_capacity, blocks);
+    } else if (block_rows == 64) {
+      kernel_indexed_slider_w8<FMT, Out, 4, 0x0u><<<dim3(grid_x), dim3(256), 8192, stream>>>(
+          input, weight, sa, sw, output, sorted, ids, padded, rows, experts, n, k, top_k, 64, sorted_capacity, blocks);
+    } else {
+      kernel_indexed_slider_w8<FMT, Out, 8, 0x0u><<<dim3(grid_x), dim3(256), 16384, stream>>>(
+          input, weight, sa, sw, output, sorted, ids, padded, rows, experts, n, k, top_k, 128, sorted_capacity, blocks);
+    }
+    return hipGetLastError();
+  }
+
+  if (FMT >= 2 && sched_id != 0) return hipErrorInvalidValue;
+  const dim3 grid((n + 127) / 128, min(blocks, 65535), (blocks - 1) / 65535 + 1);
+  w8_routed_fallback<FMT, Out, int32_t, 3><<<grid, 256, 0, stream>>>(
+      input, weight, sa, sw, output, nullptr, sorted, ids, padded, rows, experts, n, k,
+      top_k, block_rows, sorted_capacity);
+  return hipGetLastError();
+}
+
 template <int FMT, class Out, class Count>
 int dispatch_w8(
     const uint8_t* input, const N32Word* weight, const float* sa, const float* sw, Out* output,
@@ -3774,34 +3876,12 @@ int dispatch_w8(
         input, weight, sa, sw, output, nullptr, rows, 1, n, k, auto_sched, 2 * kDefaultW8CUs, stream);
   }
 
-  if (routing_mode == 3 && (sched_id == 30 || sched_id == 0) && (k % 64 == 0) && (n % 256 == 0) &&
-      (block_rows == 16 || block_rows == 32 || block_rows == 64 || block_rows == 128)) {
-    const int persistent_hint = (mode >> 12) & 0xFFFF;
-    const int grid_x = max(1, min(blocks * ((n + 255) >> 8),
-                                  persistent_hint > 0 ? persistent_hint : (3 * kDefaultW8CUs)));
-    if (block_rows == 16) {
-      kernel_indexed_slider_w8<FMT, Out, 1, 0x0u><<<dim3(grid_x), dim3(256), 2048, stream>>>(
-          input, weight, sa, sw, output, sorted, ids, padded, rows, experts, n, k, top_k, 16, sorted_capacity, blocks);
-    } else if (block_rows == 32) {
-      kernel_indexed_slider_w8<FMT, Out, 2, 0x0u><<<dim3(grid_x), dim3(256), 4096, stream>>>(
-          input, weight, sa, sw, output, sorted, ids, padded, rows, experts, n, k, top_k, 32, sorted_capacity, blocks);
-    } else if (block_rows == 64) {
-      kernel_indexed_slider_w8<FMT, Out, 4, 0x0u><<<dim3(grid_x), dim3(256), 8192, stream>>>(
-          input, weight, sa, sw, output, sorted, ids, padded, rows, experts, n, k, top_k, 64, sorted_capacity, blocks);
-    } else {
-      kernel_indexed_slider_w8<FMT, Out, 8, 0x0u><<<dim3(grid_x), dim3(256), 16384, stream>>>(
-          input, weight, sa, sw, output, sorted, ids, padded, rows, experts, n, k, top_k, 128, sorted_capacity, blocks);
-    }
-    return hipGetLastError();
+  if (routing_mode == 3) {
+    return launch_indexed_w8<FMT, Out>(
+        input, weight, sa, sw, output, sorted, ids, padded, rows, experts, n, k,
+        mode, blocks, top_k, block_rows, sorted_capacity, stream);
   }
-
-  auto fallback = (routing_mode == 3)
-      ? w8_routed_fallback<FMT, Out, Count, true>
-      : w8_routed_fallback<FMT, Out, Count, false>;
-  fallback<<<dim3((n + 127) / 128, blocks, routing_mode == 3 ? 1 : experts), dim3(256), 0, stream>>>(
-      input, weight, sa, sw, output, counts, sorted, ids, padded, rows, experts, n, k,
-      top_k, block_rows, sorted_capacity);
-  return hipGetLastError();
+  return hipErrorInvalidValue;
 }
 
 template <int FMT>
@@ -3832,11 +3912,12 @@ int dispatch_w8_compact(
   const int routing_mode = mode & 0xF;
   const int sched_id = (mode >> 4) & 0xFF;
 
-  if (routing_mode == 0 && rows > 0 && (n % 32 == 0) && (k % 64 == 0)) {
+  // Only AUTO may choose a different kernel; explicit schedule IDs must match the actual launch.
+  if (routing_mode == 0) {
     const int n_blocks4 = (n + 255) >> 8;
     const int m_tile_shift = (rows + 127) >> 7;
-    if ((sched_id == 6 || (sched_id == 0 && rows <= 64)) && rows <= 64 && (k % 256 == 0)) {
-      const int n32 = n >> 5;
+    if ((sched_id == 6 || sched_id == 0) && rows <= 64 && k % 256 == 0) {
+      const int n32 = (n + 31) >> 5;
       if (rows <= 16) {
         dense_splitk_w8_kernel<FMT, Out, 1><<<dim3(n32 * ((rows + 15) >> 4)), dim3(256), 6144, stream>>>(
             input, weight, sa, sw, output, rows, n, k);
@@ -3849,20 +3930,20 @@ int dispatch_w8_compact(
       }
       return hipGetLastError();
     }
-    if (rows <= 64) {
+    if ((sched_id == 7 || sched_id == 0) && rows <= 64) {
       const int grid_x = max(1, min(blocks > 0 ? blocks : (3 * kDefaultW8CUs), ((n + 127) >> 7) * ((rows + 15) >> 4)));
       kernel_slider_bm16_bn128_w8<FMT, Out, int32_t, 0><<<dim3(grid_x), dim3(256), 2048, stream>>>(
           input, weight, sa, sw, output, nullptr, rows, 1, n, k);
       return hipGetLastError();
     }
-    if (n % 256 == 0) {
+    if ((sched_id == 10 || sched_id == 0) && rows > 64 && n % 256 == 0) {
       kernel_bm128_w8<FMT, Out, int32_t, 4, false, 0x0u, 0><<<dim3(m_tile_shift * n_blocks4), dim3(256), 16384, stream>>>(
           input, weight, sa, sw, output, nullptr, rows, 1, n, k);
       return hipGetLastError();
     }
   }
 
-  if (routing_mode == 1 && rows > 0 && (n % 256 == 0) && (k % 64 == 0)) {
+  if (routing_mode == 1 && (sched_id == 4 || sched_id == 0) && n % 256 == 0) {
     const int cap = rows / experts;
     if (cap <= 0) return hipSuccess;
     const int grid_x = max(1, min(blocks > 0 ? blocks : (3 * kDefaultW8CUs), experts * ((n + 255) >> 8) * ((cap + 15) >> 4)));
@@ -3871,40 +3952,31 @@ int dispatch_w8_compact(
     return hipGetLastError();
   }
 
-  if (routing_mode == 2 && rows > 0 && (n % 256 == 0) && (k % 64 == 0)) {
+  if (routing_mode == 2 && (sched_id == 16 || sched_id == 0) && n % 256 == 0) {
     const int grid_x = max(1, min(blocks > 0 ? blocks : (2 * kDefaultW8CUs), (experts + ((rows + 127) >> 7)) * ((n + 255) >> 8)));
     kernel_slider_bm128_w8<FMT, Out, Count, 4, 2, 0x0u, 2><<<dim3(grid_x), dim3(256), 16384, stream>>>(
         input, weight, sa, sw, output, counts, rows, experts, n, k);
     return hipGetLastError();
   }
 
-  if (routing_mode == 3 && (sched_id == 30 || sched_id == 0) && (k % 64 == 0) && (n % 256 == 0) &&
-      (block_rows == 16 || block_rows == 32 || block_rows == 64 || block_rows == 128)) {
-    const int persistent_hint = (mode >> 12) & 0xFFFF;
-    const int grid_x = max(1, min(blocks * ((n + 255) >> 8),
-                                  persistent_hint > 0 ? persistent_hint : (3 * kDefaultW8CUs)));
-    if (block_rows == 16) {
-      kernel_indexed_slider_w8<FMT, Out, 1, 0x0u><<<dim3(grid_x), dim3(256), 2048, stream>>>(
-          input, weight, sa, sw, output, sorted, ids, padded, rows, experts, n, k, top_k, 16, sorted_capacity, blocks);
-    } else if (block_rows == 32) {
-      kernel_indexed_slider_w8<FMT, Out, 2, 0x0u><<<dim3(grid_x), dim3(256), 4096, stream>>>(
-          input, weight, sa, sw, output, sorted, ids, padded, rows, experts, n, k, top_k, 32, sorted_capacity, blocks);
-    } else if (block_rows == 64) {
-      kernel_indexed_slider_w8<FMT, Out, 4, 0x0u><<<dim3(grid_x), dim3(256), 8192, stream>>>(
-          input, weight, sa, sw, output, sorted, ids, padded, rows, experts, n, k, top_k, 64, sorted_capacity, blocks);
-    } else {
-      kernel_indexed_slider_w8<FMT, Out, 8, 0x0u><<<dim3(grid_x), dim3(256), 16384, stream>>>(
-          input, weight, sa, sw, output, sorted, ids, padded, rows, experts, n, k, top_k, 128, sorted_capacity, blocks);
-    }
-    return hipGetLastError();
+  if (routing_mode == 3) {
+    return launch_indexed_w8<FMT, Out>(
+        input, weight, sa, sw, output, sorted, ids, padded, rows, experts, n, k,
+        mode, blocks, top_k, block_rows, sorted_capacity, stream);
   }
-
-  auto fallback = (routing_mode == 3)
-      ? w8_routed_fallback<FMT, Out, Count, true>
-      : w8_routed_fallback<FMT, Out, Count, false>;
-  fallback<<<dim3((n + 127) / 128, max(1, blocks), routing_mode == 3 ? 1 : experts), dim3(256), 0, stream>>>(
-      input, weight, sa, sw, output, counts, sorted, ids, padded, rows, experts, n, k,
-      top_k, block_rows, sorted_capacity);
+  if (sched_id != 0) return hipErrorInvalidValue;
+  const dim3 grid((n + 127) / 128, max(1, min(65535, blocks)), experts);
+  if (routing_mode == 0) {
+    w8_routed_fallback<FMT, Out, int32_t, 0><<<grid, 256, 0, stream>>>(
+        input, weight, sa, sw, output, nullptr, sorted, ids, padded, rows, experts, n, k,
+        top_k, block_rows, sorted_capacity);
+  } else {
+    auto fallback = routing_mode == 1 ? w8_routed_fallback<FMT, Out, Count, 1>
+                                      : w8_routed_fallback<FMT, Out, Count, 2>;
+    fallback<<<grid, 256, 0, stream>>>(
+        input, weight, sa, sw, output, counts, sorted, ids, padded, rows, experts, n, k,
+        top_k, block_rows, sorted_capacity);
+  }
   return hipGetLastError();
 }
 
@@ -3932,6 +4004,7 @@ extern "C" int humming_pack_w8a8_n32(
     const void* src, void* dst, int e, int n, int k, int xor_sign, hipStream_t stream) {
   using namespace humming::hip;
   if (e <= 0 || n <= 0 || k <= 0) return hipSuccess;
+  if ((n & 7) != 0 || (k & 63) != 0 || (k / 64) > 65535) return hipErrorInvalidValue;
   auto s_ptr = static_cast<const uint32_t*>(src);
   auto d_ptr = static_cast<N32Word*>(dst);
   const int n_tiles = (n + 31) / 32;
@@ -3956,24 +4029,41 @@ extern "C" int humming_gemm_w8a8_n32(
     int rows, int e, int n, int k, int mode, int blocks, int top_k, int block_rows,
     int sorted_capacity, int fp16, int wide, int fmt, void* workspace, int64_t bytes, hipStream_t stream) {
   using namespace humming::hip;
-  const int dense_schedule = (mode >> 4) & 0xff;
-  if (dense_schedule >= 40 && dense_schedule <= 54) {
-#if defined(HUMMING_TARGET_GFX938)
-    const bool dense_i8 = (mode & 0xf) == 0 && e == 1 && fmt == 0 && !fp16;
-    if (dense_i8 && rows > 0 && rows <= 48) {
-      if (n <= 0 || n % 8 || k <= 0 || k % 64 || (int64_t(n) + 31) / 32 * 32 * k > (1ll << 31)) {
-        return hipErrorInvalidValue;
-      }
-      auto launch = rows <= 16 ? dispatch_dense_gfx938_w8<1>
-                              : (rows <= 32 ? dispatch_dense_gfx938_w8<2> : dispatch_dense_gfx938_w8<3>);
-      return launch(a, w, sa, sw, o, workspace, bytes, rows, n, k, dense_schedule, stream);
-    }
-#endif
-    mode &= ~(0xff << 4);
-  }
-#if defined(HUMMING_TARGET_GFX936)
   const int routing = mode & 0xf;
   const int schedule = (mode >> 4) & 0xff;
+  if (routing > 4 || e <= 0 || e > 65535 || n <= 0 || n % (routing == 0 ? 8 : 32) || k <= 0 || k % 64 ||
+      (k / 64) > 65535 || (int64_t(n) + 31) / 32 * 32 * k > (1ll << 31)) return hipErrorInvalidValue;
+  if (rows <= 0) return hipSuccess;
+  if (routing == 0 && e != 1) return hipErrorInvalidValue;
+  if ((routing == 1 || routing == 2) && !counts) return hipErrorInvalidValue;
+  if (routing == 1 && rows % e) return hipErrorInvalidValue;
+  {
+    const int tile_rows = (routing == 1) ? min(rows / e, 128) : (routing == 4 ? min(rows / e, 128) : min(rows, 256));
+    const int row_step = (routing == 4) ? e : 1;
+    if ((int64_t(max(1, tile_rows) - 1) * row_step + 1) * int64_t(k) >= (1ll << 31)) {
+      return hipErrorInvalidValue;
+    }
+  }
+  if (routing == 3 && (blocks <= 0 || block_rows <= 0 || top_k <= 0 ||
+                       sorted_capacity < 0 || int64_t(blocks) * block_rows < sorted_capacity)) {
+    return hipErrorInvalidValue;
+  }
+  if (schedule >= 40) {
+    if (routing != 0 || schedule > 58) return hipErrorInvalidValue;
+    auto launch = fp16 ? dispatch_dense_w8<0, half> : dispatch_dense_w8<0, hip_bfloat16>;
+    switch (fmt) {
+      case 0: break;
+#if !defined(HUMMING_TARGET_GFX936)
+      case 1: launch = fp16 ? dispatch_dense_w8<1, half> : dispatch_dense_w8<1, hip_bfloat16>; break;
+      case 2: launch = fp16 ? dispatch_dense_w8<2, half> : dispatch_dense_w8<2, hip_bfloat16>; break;
+      case 3: launch = fp16 ? dispatch_dense_w8<3, half> : dispatch_dense_w8<3, hip_bfloat16>; break;
+      case 4: launch = fp16 ? dispatch_dense_w8<4, half> : dispatch_dense_w8<4, hip_bfloat16>; break;
+#endif
+      default: return hipErrorInvalidDeviceFunction;
+    }
+    return launch(a, w, sa, sw, o, workspace, bytes, rows, n, k, schedule, stream);
+  }
+#if defined(HUMMING_TARGET_GFX936)
   const bool dense_only = schedule == kProjectVocab || schedule == kProjectShortK || schedule == kProjectGemv;
   const bool projection = schedule >= kProject && schedule <= kProjectPersistent;
   if (dense_only && routing != 0) return hipErrorInvalidValue;
@@ -3988,7 +4078,7 @@ extern "C" int humming_gemm_w8a8_n32(
                              static_cast<hip_bfloat16*>(o), rows / groups, groups, n, k, schedule, blocks, stream);
   }
 #endif
-  if ((mode & 0xf) == 4) return hipErrorInvalidValue;
+  if (routing == 4) return hipErrorInvalidValue;
   switch (fmt) {
     case 0:
       return launch_w8_fmt<0>(a, w, sa, sw, o, counts, sorted, ids, padded,

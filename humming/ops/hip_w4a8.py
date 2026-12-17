@@ -1,6 +1,7 @@
 """HCU W4A8 with a wave64 MMAC layout and canonical packed-weight support."""
 
 import math
+import threading
 
 import torch
 import triton
@@ -10,6 +11,129 @@ from torch._subclasses.fake_tensor import FakeTensor
 from humming.jit.hip import device_arch, device_cu_count, launch
 from humming.ops.utils import register_op
 from humming.tune.hcu import hcu_heuristics_map
+from humming.utils.math import ceil_div
+
+_DEFAULT_WORKSPACE_BYTES = 16 * 1024 * 1024
+_DENSE_SPLITS = {47: 4, 48: 7, 49: 7, 50: 8, 53: 4, 54: 8, 55: 2, 56: 2}
+_N32_FORMATS = ("mmac_n32", "mmac_n32_linear")
+_workspace_lock = threading.Lock()
+_stream_workspaces: dict[tuple[int, int], torch.Tensor] = {}
+_device_reserves: dict[int, torch.Tensor] = {}
+# An instantiated graph retains the original address even after a larger warmup.
+_retired_workspaces: list[torch.Tensor] = []
+
+
+def ensure_w4a8_workspace(
+    device: torch.device | str | int, min_bytes: int = _DEFAULT_WORKSPACE_BYTES,
+) -> torch.Tensor | None:
+    """Warm up stream-local scratch and a spare for a private graph capture stream.
+
+    Capture may claim the spare once and never allocates on a miss. Concurrent
+    graphs captured on the same stream must pass distinct explicit workspaces.
+    """
+    if min_bytes <= 0:
+        raise ValueError("min_bytes must be positive")
+    with torch.cuda.device(device), _workspace_lock:
+        index = torch.cuda.current_device()
+        key = (index, torch.cuda.current_stream().cuda_stream)
+        cached = _stream_workspaces.get(key)
+        reserve = _device_reserves.get(index)
+        if torch.cuda.is_current_stream_capturing():
+            if cached is not None and cached.nbytes >= min_bytes:
+                return cached
+            if reserve is None or reserve.nbytes < min_bytes:
+                return None
+            replacement = _device_reserves.pop(index)
+        else:
+            capacity = max(_DEFAULT_WORKSPACE_BYTES, 1 << (min_bytes - 1).bit_length())
+            target = torch.device("cuda", index)
+            # Replenish even on a stream cache hit. Capture can switch streams
+            # after warmup, and a previous capture may have claimed the spare.
+            if reserve is None or reserve.nbytes < capacity:
+                _device_reserves[index] = torch.empty(capacity // 4, device=target, dtype=torch.int32)
+            if cached is not None and cached.nbytes >= min_bytes:
+                return cached
+            replacement = torch.empty(capacity // 4, device=target, dtype=torch.int32)
+        if cached is not None:
+            _retired_workspaces.append(cached)
+        _stream_workspaces[key] = replacement
+        return replacement
+
+
+def w4a8_workspace_bytes(rows: int, n: int, schedule_id: int) -> int:
+    """Bytes for [N32, splits, 2, 4, rows, 4] INT32 partials."""
+    splits = _DENSE_SPLITS.get(schedule_id, 1)
+    return ceil_div(n, 32) * 32 * rows * splits * 4 if splits > 1 else 0
+
+
+def _supports_schedule(
+    schedule: int, mode: str, macro_panel: bool, rows: int, experts: int, block_size: int, k: int,
+) -> bool:
+    if schedule == 0:
+        return True
+    if mode == "indexed":
+        supported_block = block_size in (16, 32, 64, 128)
+        return schedule == 30 and supported_block and (macro_panel or rows * k < 2**31)
+    if 40 <= schedule <= 58:
+        return mode == "dense" and (rows <= 64 or schedule >= 57)
+    if not macro_panel:
+        return False
+    if schedule in (1, 2, 3, 7, 10, 11, 14, 15, 16, 17, 23):
+        return True
+    if schedule == 4:
+        return mode != "dense"
+    if schedule == 5:
+        return mode == "grouped_masked" and experts <= 256
+    if schedule == 6:
+        return mode == "dense"
+    return mode != "grouped_masked" and schedule in (12, 13, 19, 20, 21, 22)
+
+
+def _dense_schedule(rows: int, n: int, k: int, cus: int) -> int:
+    """Initial candidates for direct AUTO launches, before device calibration."""
+    if rows > 64:
+        return 57 if rows <= 128 or ceil_div(rows, 128) * ceil_div(n, 128) < cus else 58
+    tiles = ceil_div(n, 32)
+    chunks = k // 64
+    if tiles * 2 < cus and chunks >= 32:
+        return 50 if tiles * 4 < cus and chunks >= 64 else 47
+    if tiles < cus and chunks >= 16:
+        return 55
+    if chunks <= 4:
+        return 40 if tiles < 2 * cus else 44
+    if rows > 32 and chunks >= 64 and 2 * cus <= tiles < 4 * cus:
+        return 56
+    if tiles >= 4 * cus:
+        return 51
+    return 41 if chunks < 16 else 42
+
+
+def _dense_workspace(
+    inputs: torch.Tensor,
+    tensors: list[torch.Tensor],
+    workspace: torch.Tensor | None,
+    rows: int,
+    n: int,
+    schedule: int,
+    capturing: bool,
+) -> tuple[int, torch.Tensor | None]:
+    required = w4a8_workspace_bytes(rows, n, schedule)
+    if workspace is None:
+        if required or not capturing:
+            workspace = ensure_w4a8_workspace(inputs.device, required or _DEFAULT_WORKSPACE_BYTES)
+    elif workspace.device != inputs.device or workspace.dtype != torch.int32:
+        raise ValueError("W4A8 workspace must be INT32 on the input device")
+    elif not workspace.is_contiguous() or workspace.data_ptr() % 16:
+        raise ValueError("W4A8 workspace must be contiguous and 16-byte aligned")
+    if required:
+        if workspace is None or workspace.nbytes < required:
+            if capturing:
+                return 42, None
+            raise ValueError(f"W4A8 schedule {schedule} requires {required} workspace bytes")
+        address = workspace.data_ptr()
+        if any(t.data_ptr() < address + required and address < t.data_ptr() + t.nbytes for t in tensors):
+            raise ValueError("W4A8 workspace overlaps an input or output tensor")
+    return schedule, workspace if required else None
 
 
 @triton.jit
@@ -84,6 +208,26 @@ def can_pack_mmac(weight: torch.Tensor, scale: torch.Tensor) -> bool:
     )
 
 
+def can_pack_layer_w4a8(weight: torch.Tensor, scale: torch.Tensor) -> bool:
+    """Return True if checkpoint words can enter either W4A8 N32 (macro/linear) or legacy MMAC."""
+    if can_pack_mmac(weight, scale):
+        return True
+    if not (
+        weight.is_cuda
+        and weight.dtype == torch.int32
+        and weight.is_contiguous()
+        and weight.ndim in (2, 3)
+        and scale.dtype in (torch.float32, torch.bfloat16, torch.float16)
+    ):
+        return False
+    arch = device_arch(weight.device)
+    n, words = weight.shape[-2:]
+    experts = weight.size(0) if weight.ndim == 3 else 1
+    return hcu_heuristics_map[arch].supports_w4a8_n32(
+        experts, n, words * 8, is_dense=(weight.ndim == 2),
+    )
+
+
 def pack_mmac_w4a8(weight: torch.Tensor) -> torch.Tensor:
     """Convert canonical checkpoint words to wave64 operand order once at load time."""
     if weight.ndim not in (2, 3) or not weight.is_contiguous() or weight.dtype != torch.int32:
@@ -97,18 +241,79 @@ def pack_mmac_w4a8(weight: torch.Tensor) -> torch.Tensor:
     return result
 
 
+def _validate_n32_shape(experts: int, n: int, k: int, grouped: bool) -> None:
+    if not 1 <= experts <= 65535 or n <= 0 or n % (32 if grouped else 8) or k <= 0 or k % 64:
+        raise ValueError("W4A8 requires N % 8 == 0 (N % 32 for MoE), K % 64 == 0 and 1..65535 experts")
+    # Each MMAC sees a signed INT4 shifted left by four, so the maximum product is 16384.
+    if k >= 131072:
+        raise ValueError("W4A8 N32 K exceeds the safe scaled INT32 accumulation range")
+    if ceil_div(n, 32) * 32 * k // 2 > 2**31:
+        raise ValueError("W4A8 N32 weights exceed the 2 GiB buffer range per expert")
+
+
+def pack_w4a8_n32(weight: torch.Tensor) -> torch.Tensor:
+    """Pack contiguous offset-binary INT32 words [E?, N, K/8] on CPU or HIP.
+
+    Aligned matrices keep the 64 KiB macro-panel. Otherwise the result is
+    [E?, K/64, ceil(N/32), 64, 4] with zeroed tail columns. Keep logical
+    per-channel scales unpadded and unmodified for both layouts.
+    """
+    if weight.ndim not in (2, 3) or weight.dtype != torch.int32 or not weight.is_contiguous():
+        raise ValueError("expected contiguous INT32 checkpoint words in [E,] N,K/8 order")
+    prefix = weight.shape[:-2]
+    experts = weight.size(0) if prefix else 1
+    n, words = weight.shape[-2:]
+    k = words * 8
+    _validate_n32_shape(experts, n, k, bool(prefix))
+    macro_panel = n % 512 == 0 and k % 256 == 0
+    tiles = ceil_div(n, 32)
+    if weight.device.type == "cpu":
+        signed = weight ^ -2004318072  # 0x88888888
+        packed = torch.zeros_like(signed)
+        for j in range(4):
+            hi = (signed >> (4 * j)) & 15
+            lo = (signed >> (16 + 4 * j)) & 15
+            packed |= ((hi << 4) | lo) << (8 * j)
+        if n % 32:
+            packed = torch.nn.functional.pad(packed, (0, 0, 0, tiles * 32 - n))
+        p = len(prefix)
+        # lane = group * 16 + r, column = tile * 32 + r % 4 * 8 + r // 4 * 2 + parity
+        packed = (
+            packed.view(*prefix, tiles, 4, 4, 2, k // 64, 4, 2)
+            .permute(*range(p), p + 4, p, p + 5, p + 2, p + 1, p + 3, p + 6)
+            .contiguous()
+            .view(*prefix, k // 64, tiles, 64, 4)
+        )
+        if macro_panel:
+            packed = packed.view(*prefix, k // 256, 4, n // 512, 16, 64, 4)
+            packed = packed.transpose(p + 1, p + 2).contiguous()
+        return packed
+    if not weight.is_cuda or torch.version.hip is None:
+        raise ValueError("pack_w4a8_n32 requires CPU or HIP weights")
+    with torch.cuda.device(weight.device):
+        if torch.cuda.is_current_stream_capturing():
+            raise ValueError("pack W4A8 weights before graph capture")
+    if not prefix:
+        ensure_w4a8_workspace(weight.device)
+    if macro_panel:
+        result = weight.new_empty((*prefix, k // 256, n // 512, 4, 16, 64, 4))
+        symbol = "humming_pack_n32"
+    else:
+        result = weight.new_empty((*prefix, k // 64, tiles, 64, 4))
+        symbol = "humming_pack_w4a8_linear_n32"
+    launch("w4a8_n32", symbol, "ppiii", weight.device, weight, result, experts, n, k)
+    return result
+
+
 def _pack_layer_w4a8(weight: torch.Tensor) -> torch.Tensor:
     arch = device_arch(weight.device)
     if weight.ndim in (2, 3):
         n, words = weight.shape[-2:]
         experts = weight.size(0) if weight.ndim == 3 else 1
-        if hcu_heuristics_map[arch].supports_w4a8_n32(experts, n, words * 8):
-            # Shape tags the physical layout, so persisted legacy MMAC weights
-            # retain their meaning and all routes can consume this single buffer.
-            prefix = (experts,) if weight.ndim == 3 else ()
-            result = weight.new_empty((*prefix, words // 32, n // 512, 4, 16, 64, 4))
-            launch("w4a8_n32", "humming_pack_n32", "ppiii", weight.device, weight, result, experts, n, words * 8)
-            return result
+        if hcu_heuristics_map[arch].supports_w4a8_n32(
+            experts, n, words * 8, is_dense=(weight.ndim == 2),
+        ):
+            return pack_w4a8_n32(weight)
     return pack_mmac_w4a8(weight)
 
 
@@ -132,6 +337,7 @@ def hip_w4a8_gemm(
     valid_shape_m: int = 0,
     schedule_id: int = 0,
     persistent_ctas: int = 0,
+    workspace: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Quantized GEMM. Masked counts, contiguous offsets and indexed routes are device data.
 
@@ -140,20 +346,47 @@ def hip_w4a8_gemm(
     HIPC repacking. Both take the original (unadjusted) per-channel scales.
     Only valid output rows are written. Supply outputs to preserve padding.
     use_gate_lds selects shared activation loads for supported masked Gate + Up shapes.
+    For dense N32 graph capture use prepacked weights, FP32 scales and fixed outputs.
+    Warm up the stream or supply a private INT32 workspace for concurrent replays.
+    Capture without sufficient scratch uses the non-split schedule 42.
     """
-    if weight_format == "mmac" and weight.ndim in (6, 7):
-        k_panels, n_panels, *tile = weight.shape[-6:]
-        if tuple(tile) != (4, 16, 64, 4) or k_panels * 256 != inputs.size(-1):
-            raise ValueError("invalid HCU N32/K64 packed weights")
-        prefix = (weight.shape[0],) if weight.ndim == 7 else ()
-        weight = weight.view(*prefix, n_panels * 512, k_panels * 32)
-        weight_format = "mmac_n32"
+    if weight.ndim < 2:
+        raise ValueError("expected a packed weight matrix or expert batch")
+    if weight.ndim in (4, 5, 6, 7) and weight_format in ("humming", "mmac", "mmac_n32"):
+        if not weight.is_contiguous():
+            raise ValueError("expected contiguous packed W4A8 N32 weights")
+        prefix = (weight.size(0),) if weight.ndim in (5, 7) else ()
+        if weight.ndim in (6, 7):
+            k_panels, n_panels, *tile = weight.shape[-6:]
+            if tuple(tile) != (4, 16, 64, 4) or k_panels * 256 != inputs.size(-1):
+                raise ValueError("invalid W4A8 macro-panel shape")
+            weight = weight.view(*prefix, n_panels * 512, k_panels * 32)
+            weight_format = "mmac_n32"
+        else:
+            chunks, tiles, lanes, words = weight.shape[-4:]
+            if (lanes, words) != (64, 4) or chunks * 64 != inputs.size(-1):
+                raise ValueError("invalid W4A8 linear N32 shape")
+            weight = weight.view(*prefix, tiles * 32, chunks * 8)
+            weight_format = "mmac_n32_linear"
+    is_n32 = weight_format in _N32_FORMATS
+    macro_panel = weight_format == "mmac_n32"
+    logical_n = weight.size(-2)
+    if weight_format == "mmac_n32_linear" and weight.ndim == 2:
+        logical_n = weight_scale.numel()
+        if logical_n <= 0 or logical_n % 8 or weight.size(0) != ceil_div(logical_n, 32) * 32:
+            raise ValueError("invalid logical N for W4A8 linear N32 weights")
+    if schedule_id and not is_n32:
+        raise ValueError("explicit W4A8 schedule requires N32 packed weights")
+    if not isinstance(schedule_id, int) or not 0 <= schedule_id <= 255:
+        raise ValueError(f"unsupported W4A8 schedule {schedule_id}")
+    if not 0 <= persistent_ctas <= 65535:
+        raise ValueError("persistent_ctas must fit an unsigned 16-bit integer")
     if torch.compiler.is_compiling() or isinstance(inputs, FakeTensor):
         if outputs is None:
             shape = (
-                (inputs.size(0) * top_k, weight.size(-2))
+                (inputs.size(0) * top_k, logical_n)
                 if gemm_type == "indexed"
-                else (*inputs.shape[:-1], weight.size(-2))
+                else (*inputs.shape[:-1], logical_n)
             )
             outputs = inputs.new_empty(shape, dtype=output_dtype)
         torch.ops.humming.hip_w4a8_out(
@@ -174,6 +407,7 @@ def hip_w4a8_gemm(
             valid_shape_m,
             schedule_id,
             persistent_ctas,
+            workspace,
         )
         return outputs
     if not inputs.is_cuda or torch.version.hip is None:
@@ -188,7 +422,7 @@ def hip_w4a8_gemm(
     contiguous = gemm_type == "grouped_contiguous"
     indexed = gemm_type == "indexed"
     grouped = gemm_type != "dense"
-    if (indexed or contiguous) and weight_format not in ("mmac", "mmac_n32"):
+    if (indexed or contiguous) and weight_format != "mmac" and not is_n32:
         raise ValueError("indexed and contiguous routing require native-packed weights")
     if top_k < 1 or (not indexed and top_k != 1):
         raise ValueError("top_k applies only to indexed routing")
@@ -197,11 +431,11 @@ def hip_w4a8_gemm(
     if weight.ndim != (3 if grouped else 2) or (inputs.ndim == 3 and not masked):
         raise ValueError("expected [N,packed_K] dense or [E,N,packed_K] masked weights")
     experts = weight.shape[0] if grouped else 1
-    n, packed_k = weight.shape[-2:]
+    n, packed_k = logical_n, weight.size(-1)
     k = inputs.shape[-1]
     if weight_format == "spark":
         valid_packing = weight.dtype in (torch.uint8, torch.int8) and packed_k * 2 == k
-    elif weight_format in ("humming", "mmac", "mmac_n32"):
+    elif weight_format in ("humming", "mmac") or is_n32:
         valid_packing = weight.dtype == torch.int32 and packed_k * 8 == k
     else:
         raise ValueError(f"unknown INT4 weight format {weight_format!r}")
@@ -240,34 +474,60 @@ def hip_w4a8_gemm(
     row_shapes = {(rows,), (rows, 1)}
     if masked:
         row_shapes.update({(experts, capacity), (experts, capacity, 1)})
-    channel_shape = weight.shape[:-1]
-    if input_scale.shape not in row_shapes or weight_scale.shape not in (channel_shape, (*channel_shape, 1)):
+    channel_shape = (experts, n) if grouped else (n,)
+    channel_shapes = {channel_shape, (*channel_shape, 1)}
+    if not grouped:
+        channel_shapes.add((1, n))
+    if input_scale.shape not in row_shapes or weight_scale.shape not in channel_shapes:
         raise ValueError("expected one scale per physical input row and per expert output channel")
     if weight_scale.dtype not in (torch.bfloat16, torch.float16, torch.float32):
         raise ValueError("unsupported channel scale dtype")
     if output_dtype not in (torch.bfloat16, torch.float16):
         raise ValueError("expected BF16 or FP16 output")
+    capturing = False
+    if is_n32:
+        _validate_n32_shape(experts, n, k, grouped)
+        if macro_panel and (n % 512 or k % 256):
+            raise ValueError("invalid W4A8 macro-panel alignment")
+        if not _supports_schedule(schedule_id, gemm_type, macro_panel, rows, experts, block_size or 1, k):
+            raise ValueError(f"unsupported W4A8 schedule {schedule_id} for {gemm_type} and this shape/layout")
+        if not grouped:
+            with torch.cuda.device(inputs.device):
+                capturing = torch.cuda.is_current_stream_capturing()
+            if capturing:
+                if outputs is None or weight_scale.dtype != torch.float32:
+                    raise ValueError("capture requires FP32 scales and preallocated outputs")
+                if inputs.data_ptr() % 16 or weight.data_ptr() % 16:
+                    raise ValueError("capture requires 16-byte aligned activations and packed weights")
     shape = (rows * top_k, n) if indexed else (*inputs.shape[:-1], n)
     if outputs is None:
         outputs = torch.empty(shape, device=inputs.device, dtype=output_dtype)
     elif outputs.shape != shape or outputs.dtype != output_dtype:
         raise ValueError("invalid output shape or dtype")
-    tensors = [inputs, weight, input_scale, weight_scale, outputs]
+    readonly_tensors = [inputs, weight, input_scale, weight_scale]
     if expert_layout is not None:
-        tensors.append(expert_layout)
-    tensors.extend(t for t in routing if t is not None)
+        readonly_tensors.append(expert_layout)
+    readonly_tensors.extend(t for t in routing if t is not None)
+    tensors = [*readonly_tensors, outputs]
     if any(t.device != inputs.device or not t.is_contiguous() for t in tensors):
         raise ValueError("all tensors must be contiguous and on the same HIP device")
-    if weight_format in ("mmac", "mmac_n32"):
-        if not can_pack_mmac(weight, weight_scale) or weight_scale.dtype != torch.float32:
+    if outputs.nbytes > 0:
+        out_lo = outputs.data_ptr()
+        out_hi = out_lo + outputs.nbytes
+        for t in readonly_tensors:
+            if t.nbytes > 0 and t.data_ptr() < out_hi and out_lo < t.data_ptr() + t.nbytes:
+                raise ValueError("W4A8 outputs must not overlap inputs, weights, scales, or routing metadata")
+    if weight_format == "mmac" or is_n32:
+        if (not is_n32 and not can_pack_mmac(weight, weight_scale)) or weight_scale.dtype != torch.float32:
             raise ValueError("invalid native W4A8 shape or channel scale format")
         if indexed:
-            blocks = expert_ids.numel()
+            blocks = expert_ids.numel() if sorted_ids.numel() else 0
         elif masked or contiguous:
             blocks = 1
         else:
             blocks = min(triton.cdiv(capacity, 16), 1024)
-        if max(rows, n, k, top_k, rows * top_k, block_size or 1) > 2**31 - 1:
+        sorted_capacity = sorted_ids.numel() if indexed else 0
+        if max(rows, n, k, top_k, rows * top_k, block_size or 1, sorted_capacity) > 2**31 - 1:
             raise ValueError("W4A8 dimensions exceed HIP int32 arguments")
         if blocks > 65535 or experts > 65535:
             raise ValueError("W4A8 grid exceeds HIP grid dimensions")
@@ -276,17 +536,12 @@ def hip_w4a8_gemm(
                 inputs = inputs.clone()
             if weight.data_ptr() % 16:
                 weight = weight.clone()
-            if weight_format == "mmac_n32":
+            if is_n32:
                 policy = hcu_heuristics_map[arch]
-                if not policy.supports_w4a8_n32(experts, n, k):
-                    raise ValueError("unsupported shape or architecture for HCU N32/K64")
-                if contiguous:
-                    blocks = max(1, min(1024, triton.cdiv(rows, 16 * experts)))
+                cus = device_cu_count(inputs.device)
                 resolved_schedule = schedule_id
                 resolved_ctas = persistent_ctas
-                if resolved_schedule == 0 and hasattr(policy, "select_w4a8_n32_schedule"):
-                    from humming.jit.hip import device_cu_count
-
+                if not schedule_id:
                     resolved_schedule, auto_ctas = policy.select_w4a8_n32_schedule(
                         gemm_type=gemm_type,
                         experts=experts,
@@ -295,13 +550,15 @@ def hip_w4a8_gemm(
                         rows=rows,
                         valid_shape_m=valid_shape_m,
                         block_size=block_size or 1,
-                        cu_count=device_cu_count(inputs.device),
+                        cu_count=cus,
                     )
-                    if resolved_ctas <= 0 and auto_ctas > 0:
-                        resolved_ctas = auto_ctas
-                elif resolved_schedule != 0 and resolved_ctas <= 0 and hasattr(policy, "resolve_w4a8_persistent_ctas"):
-                    from humming.jit.hip import device_cu_count
-
+                    if not _supports_schedule(
+                        resolved_schedule, gemm_type, macro_panel, rows, experts, block_size or 1, k,
+                    ):
+                        resolved_schedule = _dense_schedule(rows, n, k, cus) if not grouped else 0
+                        auto_ctas = (3 * cus) if (grouped and not macro_panel) else 0
+                    resolved_ctas = resolved_ctas or auto_ctas
+                elif macro_panel and schedule_id < 40 and not resolved_ctas:
                     resolved_ctas = policy.resolve_w4a8_persistent_ctas(
                         resolved_schedule,
                         gemm_type=gemm_type,
@@ -309,19 +566,30 @@ def hip_w4a8_gemm(
                         n=n,
                         rows=rows,
                         valid_shape_m=valid_shape_m,
-                        cu_count=device_cu_count(inputs.device),
+                        cu_count=cus,
                     )
-                packed_mode = modes.index(gemm_type) | ((resolved_schedule & 0xFF) << 4)
+                elif grouped and not macro_panel and not resolved_ctas:
+                    resolved_ctas = 3 * cus
+                if not grouped and rows <= 64:
+                    resolved_schedule, workspace = _dense_workspace(
+                        inputs, tensors, workspace, rows, n, resolved_schedule, capturing,
+                    )
+                else:
+                    workspace = None
+                if contiguous:
+                    blocks = max(1, min(1024, triton.cdiv(rows, 16 * experts)))
+                packed_mode = modes.index(gemm_type) | (int(resolved_schedule) << 4)
                 if indexed and resolved_ctas > 0:
                     packed_mode |= (resolved_ctas & 0xFFFF) << 12
                 elif not indexed and resolved_ctas > 0:
                     blocks = resolved_ctas
                 launch(
-                    "w4a8_n32", "humming_gemm_n32", "p" * 9 + "i" * 11, inputs.device,
+                    "w4a8_n32", "humming_gemm_w4a8_n32", "p" * 9 + "i" * 12 + "pq", inputs.device,
                     inputs, weight, input_scale, weight_scale, outputs, expert_layout, *routing,
                     rows, experts, n, k, packed_mode, blocks, top_k, block_size or 1,
-                    sorted_ids.numel() if indexed else 0, int(output_dtype == torch.float16),
+                    sorted_capacity, int(output_dtype == torch.float16),
                     int(expert_layout is not None and expert_layout.dtype == torch.int64),
+                    int(macro_panel), workspace, workspace.nbytes if workspace is not None else 0,
                 )
                 return outputs
             if masked and hcu_heuristics_map[arch].supports_masked_w4a8_split_k(experts, n, k):
@@ -445,7 +713,7 @@ def hip_w4a8_prefill_gate_up_swiglu(
         )
 
 
-@register_op("humming::hip_w4a8_out", mutates_args=["outputs"])
+@register_op("humming::hip_w4a8_out", mutates_args=["outputs", "workspace"])
 def _w4a8_out(
     inputs: torch.Tensor,
     weight: torch.Tensor,
@@ -464,6 +732,7 @@ def _w4a8_out(
     valid_shape_m: int = 0,
     schedule_id: int = 0,
     persistent_ctas: int = 0,
+    workspace: torch.Tensor | None = None,
 ) -> None:
     if isinstance(inputs, FakeTensor):
         return
@@ -484,6 +753,7 @@ def _w4a8_out(
         valid_shape_m=valid_shape_m,
         schedule_id=schedule_id,
         persistent_ctas=persistent_ctas,
+        workspace=workspace,
         outputs=outputs,
         output_dtype=outputs.dtype,
     )
