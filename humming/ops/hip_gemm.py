@@ -587,12 +587,15 @@ def _mixed_out(
         )
         return
     if w8a8_n32:
-        from humming.ops.hip_w8a8 import hip_w8a8_gemm
+        from humming.ops.hip_w8a8 import _resolve_w8a8_fmt, _supports_dense_schedule, hip_w8a8_gemm
 
         b_torch = torch.int8 if w == dtypes.uint8 else dtypes.torch_dtype_map[w]
         w8_sched = int(tuning.get("hcu_w4a8_schedule", 0) or 0)
-        if mode == 0 and rows > 64 and 40 <= w8_sched <= 56:
-            w8_sched = 0
+        if mode == 0 and w8_sched >= 40:
+            w8_arch = device_arch(inputs.device)
+            w8_fmt = _resolve_w8a8_fmt(w8_arch, inputs.dtype, b_torch)
+            if not _supports_dense_schedule(w8_arch, w8_fmt, outputs.dtype == torch.bfloat16, rows, w8_sched):
+                w8_sched = 0
         hip_w8a8_gemm(
             inputs,
             weight,

@@ -4,6 +4,7 @@ import torch.nn.functional as F
 
 from humming.layer import HummingLayer
 from humming.ops.hip_w8a8 import (
+    can_pack_w8a8_n32,
     ensure_w8a8_workspace,
     hip_w8a8_gemm,
     pack_w8a8_n32,
@@ -319,13 +320,12 @@ def test_hip_w8a8_humming_layer_end_to_end():
 
 @pytest.mark.parametrize("n", [280, 304, 352])
 @pytest.mark.parametrize("canonical", [False, True])
-def test_gfx938_dense_n32_tail_pack(n, canonical):
-    if _arch() != "gfx938":
-        pytest.skip("requires gfx938 dense INT8")
+def test_dense_n32_tail_pack(n, canonical):
     signed = torch.randint(-128, 128, (n, 768), device="cuda", dtype=torch.int8)
     expected = pack_w8a8_n32(F.pad(signed, (0, 0, 0, -n % 32)))
     weight = _pack_canonical_u8(signed) if canonical else signed
     for source in (weight, weight.cpu()):
+        assert can_pack_w8a8_n32(source, canonical_offset_binary=canonical)
         packed = pack_w8a8_n32(source, canonical_offset_binary=canonical)
         assert torch.equal(packed.cuda(), expected)
 
@@ -399,7 +399,7 @@ def test_gfx938_dense_schedules_graph(m, n, k):
     refs = [_dense_reference(source, w, sa, sb) for source in sources]
     storage = torch.empty(m * n + 64, device="cuda", dtype=torch.bfloat16)
     out = storage[32:-32].view(m, n)
-    for sid in (6, *range(40, 55)):
+    for sid in (6, *range(40, 57)):
         words = w8a8_workspace_bytes(m, n, sid) // 4
         splits = words // (((n + 31) // 32) * 32 * m) if words else 1
         scratch_storage = torch.full((words + 8,), -17, device="cuda", dtype=torch.int32)
@@ -582,9 +582,8 @@ def test_gfx938_dense_auto_layer_graph(m, n, k, splits):
         hip_w8a8_gemm(a, layer.weight, sa, sb[:-32])
 
 
-def test_gfx938_dense_compiled_tail_and_workspace():
-    if _arch() != "gfx938":
-        pytest.skip("requires gfx938 dense INT8")
+def test_dense_compiled_tail_and_workspace():
+    schedule = 54 if _arch() == "gfx938" else 55
     m, n, k = 6, 280, 768
     a, sa, w, sb = _make_quant_tensors((m, k), (n, k), torch.int8, torch.int8)
     packed = pack_w8a8_n32(w)
@@ -596,7 +595,7 @@ def test_gfx938_dense_compiled_tail_and_workspace():
         assert other is not None and other.data_ptr() != workspace.data_ptr()
 
     def run(x, packed_weight, sx, sw, scratch):
-        return hip_w8a8_gemm(x, packed_weight, sx, sw, workspace=scratch, schedule_id=54)
+        return hip_w8a8_gemm(x, packed_weight, sx, sw, workspace=scratch, schedule_id=schedule)
 
     compiled = torch.compile(run, backend="eager", fullgraph=True)
     result = compiled(a, packed, sa, sb.view(n, 1), workspace)
@@ -638,16 +637,16 @@ def test_gfx938_dense_graph_mixed_workspace_layouts():
                 _assert_bf16_ulp(out, ref[:, :n])
 
 
-@pytest.mark.parametrize("sid,splits,capacity_mib", [(53, 4, 8), (54, 8, 16)])
-def test_gfx938_dense_graph_private_stream_reserve(monkeypatch, sid, splits, capacity_mib):
-    if _arch() != "gfx938":
-        pytest.skip("requires gfx938 dense INT8")
+@pytest.mark.parametrize(
+    "sid,splits,m,n,capacity_mib", [(53, 4, 64, 9216, 16), (53, 4, 64, 16384, 16), (50, 8, 48, 12288, 32)],
+)
+def test_dense_graph_private_stream_reserve(monkeypatch, sid, splits, m, n, capacity_mib):
     from humming.ops import hip_w8a8 as w8
 
     monkeypatch.setattr(w8, "_stream_workspaces", {})
     monkeypatch.setattr(w8, "_device_reserves", {})
     monkeypatch.setattr(w8, "_retired_workspaces", [])
-    m, n, k = 48, 7168, 768
+    k = 512
     a, sa, w, sb = _make_quant_tensors((m, k), (n, k), torch.int8, torch.int8)
     packed = pack_w8a8_n32(w)
     out = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
@@ -655,13 +654,17 @@ def test_gfx938_dense_graph_private_stream_reserve(monkeypatch, sid, splits, cap
     index = torch.cuda.current_device()
     warm_stream = torch.cuda.current_stream().cuda_stream
     initial = w8._device_reserves[index]
-    assert initial.nbytes == 8 * 1024**2
+    initial_stream_ws = w8._stream_workspaces[index, warm_stream]
+    assert initial.nbytes == 16 * 1024**2
     required = w8a8_workspace_bytes(m, n, sid)
     hip_w8a8_gemm(a, packed, sa, sb, outputs=out, schedule_id=sid)
     reserve = w8._device_reserves[index]
     assert reserve.nbytes == capacity_mib * 1024**2 >= required > 4 * 1024**2
-    if capacity_mib > 8:
-        assert any(buf is initial for buf in w8._retired_workspaces)
+    if capacity_mib > 16:
+        # Replaced stream workspace stays alive for any already-captured graphs;
+        # unclaimed device reserve does not need permanent retention.
+        assert any(buf is initial_stream_ws for buf in w8._retired_workspaces)
+        assert all(buf is not initial for buf in w8._retired_workspaces)
 
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -686,9 +689,9 @@ def test_gfx938_dense_graph_private_stream_reserve(monkeypatch, sid, splits, cap
         assert (reserve[required // 4:] == 123456789).all().item()
 
 
-@pytest.mark.parametrize("sid", [47, 48, 53, 54])
-def test_gfx938_dense_graph_workspace_fallback(monkeypatch, sid):
-    if _arch() != "gfx938":
+@pytest.mark.parametrize("sid", [47, 48, 53, 54, 55, 56])
+def test_dense_graph_workspace_fallback(monkeypatch, sid):
+    if _arch() != "gfx938" and sid in (48, 54):
         pytest.skip("requires gfx938 dense INT8")
     from humming.ops import hip_w8a8 as w8
 
@@ -803,6 +806,11 @@ def test_hip_w8a8_fp8_arch_behavior():
         out = hip_w8a8_gemm(qa, qw, sa, sb, gemm_type="dense", weight_dtype=dt_b)
         ref = ((qa.float() @ qb.float().t()) * sa.unsqueeze(-1) * sb.unsqueeze(0)).bfloat16()
         assert _cosine(out, ref) > 0.9995
+        # Exercise non-integral FP8 inputs and nonuniform scales in both
+        # pipelines, including a two-stage FP32 reduction.
+        for sid in (42, 47, 51, 55):
+            out = hip_w8a8_gemm(qa, qw, sa, sb, weight_dtype=dt_b, schedule_id=sid)
+            assert _cosine(out, ref) > 0.9995
 
         # Grouped masked & contiguous
         qa_m, sa_m, qb_m, sb_m = _make_quant_tensors((4, 64, 256), (4, 512, 256), dt_a, dt_b, seed=708)
@@ -887,3 +895,417 @@ def test_gfx936_projection_splitk_exact(m, groups, n, k):
     else:
         result = hip_w8a8_gemm(a, pack_w8a8_n32(w), sa, sb, gemm_type="grouped_strided")
     assert torch.equal(result.view(torch.int16).reshape_as(ref), ref.view(torch.int16))
+
+
+_W8_FORMATS = (
+    (torch.int8, torch.int8),
+    (torch.float8_e4m3fn, torch.float8_e4m3fn),
+    (torch.float8_e5m2, torch.float8_e4m3fn),
+    (torch.float8_e4m3fn, torch.float8_e5m2),
+    (torch.float8_e5m2, torch.float8_e5m2),
+)
+_W8_SPLITS = {47: 4, 48: 7, 49: 7, 50: 8, 53: 4, 54: 8, 55: 2, 56: 2}
+
+
+def _exact_operands(fmt, shape_a, shape_b, seed=123):
+    if fmt and _arch() != "gfx938":
+        pytest.skip("native FP8 requires gfx938")
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    # These signed integers are exactly representable even in E5M2. Bound
+    # all partial sums so a float GEMM is an exact reference in any K order.
+    limit = 3 if fmt else (15 if shape_a[-1] > 1024 else 31)
+    assert shape_a[-1] * limit**2 * 9 < 2**24
+
+    def operand(shape, dtype):
+        values = torch.randint(-limit, limit + 1, shape, device="cuda", generator=gen)
+        scale = torch.randint(1, 4, shape[:-1], device="cuda", generator=gen).float() / 64
+        return values.float().to(dtype), scale
+
+    dtype_a, dtype_b = _W8_FORMATS[fmt]
+    a, sa = operand(shape_a, dtype_a)
+    w, sb = operand(shape_b, dtype_b)
+    return a, sa, w, sb
+
+
+def _guarded_output(shape, dtype, guard=32):
+    rows, n = shape
+    storage = torch.full((rows * n + 2 * guard,), -1000, dtype=dtype, device="cuda")
+    return storage, storage[guard:-guard].view(rows, n)
+
+
+def _assert_output(storage, out, expected):
+    guard = (storage.numel() - out.numel()) // 2
+    assert (storage[:guard] == -1000).all().item()
+    assert (storage[-guard:] == -1000).all().item()
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+
+
+def _decode_ids(fmt, dtype, m):
+    if m > 48:
+        if fmt >= 2:
+            return (42, 51)
+        return (41, 42, 51, 53, 56) if dtype == torch.bfloat16 else (42, 51, 53)
+    if fmt >= 2:
+        return (42, 44, 47, 51, 55)
+    if dtype == torch.float16:
+        return (41, 42, 44, 46, 47, 51, 53, 55, 56)
+    if fmt == 1:
+        return (41, 42, 43, 44, 46, 47, 48, 50, 51, 52, 53, 55, 56)
+    if _arch() == "gfx936":
+        return (41, 42, 43, 44, 46, 47, 50, 51, 52, 53, 55, 56)
+    return range(40, 57)
+
+
+def _check_split_slots(workspace, splits, a, w, sentinel):
+    m, k = a.shape
+    n = w.size(0)
+    panels = workspace.view(-1, splits, 2, 4, m, 4)
+    partials = panels.permute(1, 4, 0, 3, 5, 2).reshape(splits, m, -1)
+    for split in range(splits):
+        start = (split * (k // 64) // splits) * 64
+        end = ((split + 1) * (k // 64) // splits) * 64
+        if start == end:
+            assert (partials[split, :, :n] == 0).all().item()
+        else:
+            expected = a[:, start:end].float() @ w[:, start:end].float().t()
+            assert torch.equal(partials[split, :, :n].float(), expected)
+    if sentinel is not None:
+        assert (partials[:, :, n:] == sentinel).all().item()
+
+
+@pytest.mark.parametrize("fmt", range(5))
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize(
+    "m,n,k",
+    [
+        (1, 8, 192), (9, 280, 64), (31, 304, 320), (48, 352, 832),
+        (48, 384, 7168), (49, 280, 192), (64, 384, 704),
+    ],
+)
+def test_dense_decode_tiers(fmt, dtype, m, n, k):
+    a, sa, w, sb = _exact_operands(fmt, (m, k), (n, k))
+    assert can_pack_w8a8_n32(w)
+    packed = pack_w8a8_n32(w)
+    assert torch.equal(packed.cpu(), pack_w8a8_n32(w.cpu()))
+    expected = ((a.float() @ w.float().t()) * sa[:, None] * sb).to(dtype)
+    storage, out = _guarded_output((m, n), dtype, guard=33 if m == 49 else 32)
+    hip_w8a8_gemm(a, w, sa, sb, outputs=out, output_dtype=dtype)
+    _assert_output(storage, out, expected)
+
+    supported = _decode_ids(fmt, dtype, m)
+    for sid in range(40, 57):
+        kwargs = dict(outputs=out, output_dtype=dtype, weight_dtype=w.dtype, schedule_id=sid)
+        if sid not in supported:
+            with pytest.raises(ValueError, match=f"schedule {sid}"):
+                hip_w8a8_gemm(a, packed, sa, sb, **kwargs)
+            continue
+        splits = _W8_SPLITS.get(sid, 1)
+        words = m * ((n + 31) // 32) * 32 * splits if splits > 1 else 0
+        assert w8a8_workspace_bytes(m, n, sid) == 4 * words
+        acc_dtype = torch.float32 if fmt else torch.int32
+        scratch = torch.full((words + 8,), -12345, device="cuda", dtype=acc_dtype)
+        workspace = scratch[4:-4] if words else None
+        out.fill_(float("nan"))
+        hip_w8a8_gemm(a, packed, sa, sb, workspace=workspace, **kwargs)
+        _assert_output(storage, out, expected)
+        if words:
+            _check_split_slots(workspace, splits, a, w, -12345)
+            assert (scratch[:4] == -12345).all().item()
+            assert (scratch[-4:] == -12345).all().item()
+
+
+@pytest.mark.parametrize("fmt", range(5))
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize(
+    "m,n,k",
+    [(49, 96, 64), (64, 160, 192), (65, 384, 320), (128, 1536, 256), (256, 6144, 192), (129, 280, 832)],
+)
+def test_dense_single_panel_prefill(fmt, dtype, m, n, k):
+    a, sa, w, sb = _exact_operands(fmt, (m, k), (n, k))
+    packed = pack_w8a8_n32(w)
+    expected = ((a.float() @ w.float().t()) * sa[:, None] * sb).to(dtype)
+    storage, out = _guarded_output((m, n), dtype, guard=33 if n == 160 else 32)
+    for sid in (0, 57, 58):
+        assert w8a8_workspace_bytes(m, n, sid) == 0
+        out.fill_(float("nan"))
+        hip_w8a8_gemm(
+            a, packed, sa, sb, weight_dtype=w.dtype, outputs=out, output_dtype=dtype, schedule_id=sid,
+        )
+        _assert_output(storage, out, expected)
+    if m > 64:
+        with pytest.raises(ValueError, match="schedule 42"):
+            hip_w8a8_gemm(a, packed, sa, sb, weight_dtype=w.dtype, output_dtype=dtype, schedule_id=42)
+
+
+@pytest.mark.parametrize("fmt", range(5))
+@pytest.mark.parametrize("n,count_dtype", [(96, torch.int32), (160, torch.int64)])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_masked_odd_panels_graph(fmt, n, count_dtype, dtype):
+    experts, cap, k = 4, 19, 192
+    a, sa, w, sb = _exact_operands(fmt, (experts, cap, k), (experts, n, k))
+    packed = pack_w8a8_n32(w)
+    storage, out = _guarded_output((experts * cap, n), dtype)
+    out = out.view(experts, cap, n)
+    counts = torch.zeros(experts, device="cuda", dtype=count_dtype)
+
+    def run(schedule=0):
+        hip_w8a8_gemm(
+            a, packed, sa, sb, expert_layout=counts, gemm_type="grouped_masked",
+            outputs=out, output_dtype=dtype, weight_dtype=w.dtype, schedule_id=schedule,
+        )
+
+    if fmt >= 2:
+        with pytest.raises(ValueError, match="schedule 4"):
+            run(4)
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    # Keep both addresses fixed. A counts array has no E+1 sentinel.
+    for step, lengths in enumerate(([3, 0, 17, 19], [0, 0, 0, 0], [20, 9, -1, 1], [1, 18, 0, 14])):
+        counts.copy_(torch.tensor(lengths, dtype=count_dtype, device="cuda"))
+        a.copy_(_exact_operands(fmt, a.shape, w.shape, seed=step)[0])
+        storage.fill_(-1000)
+        graph.replay()
+        expected = torch.full_like(out, -1000)
+        for expert, length in enumerate(lengths):
+            live = min(cap, max(0, length))
+            if live:
+                acc = a[expert, :live].float() @ w[expert].float().t()
+                expected[expert, :live] = (acc * sa[expert, :live, None] * sb[expert]).to(dtype)
+        _assert_output(storage, out, expected)
+
+
+@pytest.mark.parametrize("fmt", range(5))
+@pytest.mark.parametrize("n,dtype", [(96, torch.bfloat16), (160, torch.float16)])
+def test_contiguous_indexed_odd_panels(fmt, n, dtype):
+    experts, m, k = 3, 23, 320
+    a, sa, w, sb = _exact_operands(fmt, (m, k), (experts, n, k))
+    packed = pack_w8a8_n32(w)
+    refs = [
+        ((a.float() @ b.float().t()) * sa[:, None] * scale).to(dtype)
+        for b, scale in zip(w, sb, strict=True)
+    ]
+    storage, out = _guarded_output((m, n), dtype)
+    offsets = torch.tensor([0, 3, 3, 21], device="cuda", dtype=torch.int64)
+    args = dict(
+        expert_layout=offsets, gemm_type="grouped_contiguous", outputs=out, weight_dtype=w.dtype,
+        output_dtype=dtype,
+    )
+    hip_w8a8_gemm(a, packed, sa, sb, **args)
+    expected = torch.full_like(out, -1000)
+    expected[:3], expected[3:21] = refs[0][:3], refs[2][3:21]
+    _assert_output(storage, out, expected)
+    if fmt >= 2:
+        with pytest.raises(ValueError, match="schedule 16"):
+            hip_w8a8_gemm(a, packed, sa, sb, schedule_id=16, **args)
+
+    # Nonstandard block size, partial last block, invalid expert, padding and
+    # extra metadata after the logical length. Each valid destination is unique.
+    storage, out = _guarded_output((m * 2, n), dtype)
+    sorted_ids = [6, 0, 45, -1, 1, 3, 42, 99, 18, 21, 8, 22, 11, 12, 13, 15]
+    args = dict(
+        sorted_ids=torch.tensor(sorted_ids, dtype=torch.int32, device="cuda"),
+        expert_ids=torch.tensor([2, 0, -1, 1], dtype=torch.int32, device="cuda"),
+        num_tokens_padded=torch.tensor([12], dtype=torch.int32, device="cuda"),
+        gemm_type="indexed", top_k=2, block_size=5, outputs=out, weight_dtype=w.dtype, output_dtype=dtype,
+    )
+    hip_w8a8_gemm(a, packed, sa, sb, **args)
+    expected = torch.full_like(out, -1000)
+    for expert, valid_ids in ((2, (6, 0, 45, 1)), (0, (3, 42, 18, 21))):
+        for dest in valid_ids:
+            expected[dest] = refs[expert][dest // 2]
+    _assert_output(storage, out, expected)
+    if fmt >= 2:
+        with pytest.raises(ValueError, match="schedule 30"):
+            hip_w8a8_gemm(a, packed, sa, sb, schedule_id=30, **args)
+
+
+@pytest.mark.parametrize("fmt", [2, 3, 4])
+def test_compact_schedule_identity(fmt):
+    a, sa, w, sb = _exact_operands(fmt, (65, 192), (160, 192))
+    packed = pack_w8a8_n32(w)
+    for m, sid in ((16, 6), (16, 8), (65, 10), (65, 7), (16, 59), (16, 256 + 42)):
+        with pytest.raises(ValueError, match=f"schedule {sid}"):
+            hip_w8a8_gemm(a[:m], packed, sa[:m], sb, weight_dtype=w.dtype, schedule_id=sid)
+    out = hip_w8a8_gemm(a[:16], packed, sa[:16], sb, weight_dtype=w.dtype, schedule_id=7)
+    assert torch.equal(out, ((a[:16].float() @ w.float().t()) * sa[:16, None] * sb).bfloat16())
+
+
+@pytest.mark.parametrize("fmt", [2, 3, 4])
+def test_compact_aligned_schedules(fmt):
+    m, n, k = 65, 256, 256
+    a, sa, w, sb = _exact_operands(fmt, (m, k), (n, k))
+    packed = pack_w8a8_n32(w)
+    expected = ((a.float() @ w.float().t()) * sa[:, None] * sb).bfloat16()
+    for rows, sid in ((32, 6), (65, 10)):
+        out = hip_w8a8_gemm(a[:rows], packed, sa[:rows], sb, weight_dtype=w.dtype, schedule_id=sid)
+        assert torch.equal(out, expected[:rows])
+
+    counts = torch.tensor([m], dtype=torch.int32, device="cuda")
+    offsets = torch.tensor([0, m], dtype=torch.int64, device="cuda")
+    indexed = dict(
+        sorted_ids=torch.arange(m, dtype=torch.int32, device="cuda"),
+        expert_ids=torch.zeros(5, dtype=torch.int32, device="cuda"),
+        num_tokens_padded=counts, block_size=16,
+    )
+    for mode, sid, metadata in (
+        ("grouped_masked", 4, dict(expert_layout=counts)),
+        ("grouped_contiguous", 16, dict(expert_layout=offsets)),
+        ("indexed", 30, indexed),
+    ):
+        out = hip_w8a8_gemm(
+            a, packed[None], sa, sb[None], weight_dtype=w.dtype, gemm_type=mode, schedule_id=sid, **metadata,
+        )
+        assert torch.equal(out, expected)
+
+
+@pytest.mark.parametrize("fmt", range(5))
+def test_dense_capture_contract(fmt, monkeypatch):
+    a, sa, w, sb = _exact_operands(fmt, (48, 192), (280, 192))
+    packed = pack_w8a8_n32(w)
+    out = torch.empty((48, 280), dtype=torch.float16, device="cuda")
+    words = w8a8_workspace_bytes(48, 280, 55) // 4
+    scratch = torch.empty(words + 4, dtype=torch.int32, device="cuda")
+    kwargs = dict(weight_dtype=w.dtype, output_dtype=out.dtype, schedule_id=55)
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        hip_w8a8_gemm(a, packed, sa, sb, outputs=out, workspace=scratch[1:], **kwargs)
+    # Check failure paths outside a real capture so an unexpected allocation
+    # cannot invalidate the stream used by subsequent tests.
+    half_scale = sb.half()
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    with pytest.raises(ValueError, match="before graph capture"):
+        pack_w8a8_n32(w)
+    with pytest.raises(ValueError, match="prepacked"):
+        hip_w8a8_gemm(a, w, sa, sb, outputs=out, **kwargs)
+    with pytest.raises(ValueError, match="preallocated"):
+        hip_w8a8_gemm(a, packed, sa, sb, **kwargs)
+    with pytest.raises(ValueError, match="FP32 scales"):
+        hip_w8a8_gemm(a, packed, sa, half_scale, outputs=out, **kwargs)
+    if fmt >= 2:
+        with pytest.raises(ValueError, match="workspace bytes"):
+            hip_w8a8_gemm(a, packed, sa, sb, outputs=out, workspace=scratch[:4], **kwargs)
+
+
+def test_dense_splitk_workspace_reuse_graph():
+    # A -> B -> A -> Empty -> C. Snapshot the same storage after each call
+    # so a later producer cannot conceal an incorrect or missing write.
+    fp8 = _arch() == "gfx938"
+    shapes = [(48, 280, 832, 0, 55), (64, 384, 320, int(fp8), 53), (31, 304, 192, 3 if fp8 else 0, 47)]
+    operands = []
+    for m, n, k, fmt, sid in shapes:
+        a, sa, w, sb = _exact_operands(fmt, (m, k), (n, k), seed=sid)
+        operands.append((a, sa, w, sb, pack_w8a8_n32(w)))
+    words = max(w8a8_workspace_bytes(m, n, sid) for m, n, _, _, sid in shapes) // 4
+    scratch = torch.full((words + 8,), -17, dtype=torch.int32, device="cuda")
+    workspace = scratch[4:-4]
+    jobs = []
+    for index, empty, dtype in (
+        (0, False, torch.bfloat16), (1, False, torch.float16), (0, False, torch.float16),
+        (0, True, torch.bfloat16), (2, False, torch.bfloat16),
+    ):
+        a, sa, w, sb, packed = operands[index]
+        m, n, _, _, sid = shapes[index]
+        if empty:
+            m = 0
+        storage, out = _guarded_output((m, n), dtype)
+        jobs.append((a[:m], sa[:m], w, sb, packed, sid, storage, out, torch.empty_like(workspace)))
+
+    def run():
+        for a, sa, w, sb, packed, sid, _, out, snapshot in jobs:
+            hip_w8a8_gemm(
+                a, packed, sa, sb, outputs=out, output_dtype=out.dtype, weight_dtype=w.dtype,
+                schedule_id=sid, workspace=workspace,
+            )
+            snapshot.copy_(workspace)
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for step in range(3):
+        for (a, _, w, _, _), (_, _, _, fmt, sid) in zip(operands, shapes, strict=True):
+            a.copy_(_exact_operands(fmt, a.shape, w.shape, seed=100 * step + sid + 1)[0])
+        for *_, storage, _out, _snapshot in jobs:
+            storage.fill_(-1000)
+        scratch.fill_(-17)
+        graph.replay()
+        assert (scratch[:4] == -17).all().item() and (scratch[-4:] == -17).all().item()
+        previous = torch.full_like(workspace, -17)
+        for a, sa, w, sb, _, sid, storage, out, snapshot in jobs:
+            used = w8a8_workspace_bytes(*out.shape, sid) // 4
+            assert torch.equal(snapshot[used:], previous[used:])
+            previous = snapshot
+            if not used:
+                assert out.numel() == 0 and (storage == -1000).all().item()
+                continue
+            expected = ((a.float() @ w.float().t()) * sa[:, None] * sb).to(out.dtype)
+            _assert_output(storage, out, expected)
+            partials = snapshot[:used]
+            if a.dtype != torch.int8:
+                partials = partials.view(torch.float32)
+            _check_split_slots(partials, _W8_SPLITS[sid], a, w, sentinel=None)
+
+
+def test_w8a8_safety_guards_raw_uint8_alignment_alias_and_legacy_ids():
+    """Verify raw uint8 rejection, misaligned packing, implicit workspace/output aliasing, and legacy ID checks."""
+    from humming.ops.hip_w8a8 import can_pack_w8a8_n32, ensure_w8a8_workspace, hip_w8a8_gemm, pack_w8a8_n32
+
+    dev = torch.device("cuda")
+    m, n, k = 16, 256, 512
+    a = torch.randint(-32, 33, (m, k), dtype=torch.int8, device=dev)
+    w_i8 = torch.randint(-32, 33, (n, k), dtype=torch.int8, device=dev)
+    sa = torch.full((m,), 0.02, dtype=torch.float32, device=dev)
+    sb = torch.full((n,), 0.02, dtype=torch.float32, device=dev)
+
+    # Raw uint8 must be rejected (canonical offset-binary uses weight_format="humming" with int32)
+    w_u8 = torch.full((n, k), 255, dtype=torch.uint8, device=dev)
+    assert not can_pack_w8a8_n32(w_u8)
+    with pytest.raises(ValueError, match="unsupported raw W8A8 weight dtype"):
+        pack_w8a8_n32(w_u8)
+    with pytest.raises(ValueError, match="unsupported raw W8A8 weight dtype"):
+        hip_w8a8_gemm(a, w_u8, sa, sb, weight_format="raw")
+    # Explicit weight_dtype contradicting raw weight.dtype must be rejected
+    with pytest.raises(ValueError, match="weight_dtype .* must match"):
+        hip_w8a8_gemm(a, w_i8, sa, sb, weight_format="raw", weight_dtype="uint8")
+
+    # Misaligned 1-byte offset raw weight packs cleanly on both CPU and GPU
+    for target_dev in (torch.device("cpu"), dev):
+        buf = torch.empty(n * k + 1, dtype=torch.int8, device=target_dev)
+        w_mis = buf[1:].view(n, k)
+        w_mis.copy_(w_i8.to(target_dev))
+        assert not can_pack_w8a8_n32(w_mis)
+        wp_mis = pack_w8a8_n32(w_mis).to(dev)
+        out_mis = hip_w8a8_gemm(a, wp_mis, sa, sb, schedule_id=42)
+        ref = ((a.float() @ w_i8.float().t()) * sa[:, None] * sb).to(torch.bfloat16)
+        torch.testing.assert_close(out_mis, ref, rtol=1e-2, atol=1e-2)
+
+    wp = pack_w8a8_n32(w_i8)
+    # Invalid legacy schedule ID (39) and out-of-range persistent_ctas must be rejected
+    with pytest.raises(ValueError, match="unsupported W8A8 schedule 39"):
+        hip_w8a8_gemm(a, wp, sa, sb, schedule_id=39)
+    with pytest.raises(ValueError, match="persistent_ctas"):
+        hip_w8a8_gemm(a, wp, sa, sb, persistent_ctas=70000)
+
+    # Outputs aliasing inputs must raise ValueError
+    out_alias_a = a.view(torch.bfloat16)
+    with pytest.raises(ValueError, match="must not overlap"):
+        hip_w8a8_gemm(a, wp, sa, sb, outputs=out_alias_a, schedule_id=42)
+
+    # Implicit cached workspace aliasing outputs must raise ValueError for Split-K schedules
+    ws_buf = ensure_w8a8_workspace(dev)
+    out_alias_ws = ws_buf.view(torch.bfloat16)[: m * n].view(m, n)
+    with pytest.raises(ValueError, match="workspace overlaps"):
+        hip_w8a8_gemm(a, wp, sa, sb, outputs=out_alias_ws, schedule_id=47)
+
+    # Grouped raw weight during HIP Graph capture must raise ValueError
+    xm = torch.randint(-32, 33, (2, 16, 128), dtype=torch.int8, device=dev)
+    wm_raw = torch.randint(-32, 33, (2, 40, 128), dtype=torch.int8, device=dev)
+    sam = torch.full((2, 16), 0.02, dtype=torch.float32, device=dev)
+    sbm = torch.full((2, 40), 0.02, dtype=torch.float32, device=dev)
+    cnts = torch.tensor([8, 4], dtype=torch.int32, device=dev)
+    out_m = torch.empty((2, 16, 40), dtype=torch.bfloat16, device=dev)
+    g = torch.cuda.CUDAGraph()
+    with pytest.raises(ValueError, match="grouped capture requires prepacked"):
+        with torch.cuda.graph(g):
+            hip_w8a8_gemm(xm, wm_raw, sam, sbm, expert_layout=cnts, gemm_type="grouped_masked", outputs=out_m)
