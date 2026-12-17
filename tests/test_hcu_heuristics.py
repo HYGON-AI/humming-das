@@ -394,10 +394,20 @@ def test_gfx938_w4a8_grouped_config_boundaries(experts, boundary):
         assert selected == Gfx938Heuristics.get_config(layer, rows, gemm_type=mode)
 
 
-def test_gfx938_w8a8_prefill_config_boundaries():
+@pytest.mark.parametrize(
+    "n,k,bounds",
+    [
+        (1536, 7168, (512, 1024, 2047, 2048)),
+        (7168, 16384, (48, 96, 256, 1023, 8192)),
+        (7168, 21504, (2047, 2048, 8192)),
+        (65536, 1536, (48, 512, 767, 2304, 6143, 8192)),
+    ],
+)
+def test_gfx938_w8a8_prefill_config_boundaries(monkeypatch, n, k, bounds):
+    monkeypatch.setattr("humming.tune.hcu.current_device", None)
     layer = LayerConfig(
-        shape_n=1536,
-        shape_k=7168,
+        shape_n=n,
+        shape_k=k,
         a_dtype=dtypes.int8,
         b_dtype=dtypes.uint8,
         c_dtype=dtypes.bfloat16,
@@ -406,9 +416,10 @@ def test_gfx938_w8a8_prefill_config_boundaries():
         hip_arch="gfx938",
     )
     configs = Gfx938Heuristics.get_configs(layer)
-    for m in (512, 513, 1024, 2047, 2048, 2049):
-        selected = next(cfg for low, high, cfg in configs if low < m <= high)
-        assert selected == Gfx938Heuristics.get_config(layer, m)
+    for boundary in bounds:
+        for m in (boundary, boundary + 1):
+            selected = next(cfg for low, high, cfg in configs if low < m <= high)
+            assert selected == Gfx938Heuristics.get_config(layer, m)
 
 
 @pytest.mark.parametrize("n", [8, 280, 304, 352])
@@ -446,6 +457,10 @@ def test_gfx938_w8a8_dense_buckets_and_dispatch(monkeypatch):
         (7168, 8192, 8, 42), (7168, 12288, 32, 53), (9216, 7168, 48, 53),
         (65536, 1536, 24, 52), (36864, 7168, 16, 44), (36864, 7168, 48, 51), (7168, 768, 1, 42),
         (6144, 7168, 1, 6), (65536, 1536, 48, 15), (21504, 7168, 24, 8), (65536, 1536, 16, 1),
+        (576, 7168, 24, 48), (2176, 7168, 16, 43), (2176, 7168, 17, 54),
+        (7168, 16384, 1024, 14), (7168, 21504, 2049, 14), (65536, 1536, 2048, 10),
+        (65536, 1536, 4096, 19), (65536, 1536, 6144, 10), (65536, 1536, 8192, 10),
+        (65536, 1536, 8193, 19), (36864, 7168, 64, 10),
         # Untuned shapes exercise the fallback for narrow, medium and wide N.
         (512, 8192, 8, 47), (4096, 7168, 48, 53), (32768, 8192, 48, 51),
     ):
@@ -472,7 +487,7 @@ def test_gfx938_w8a8_dense_buckets_and_dispatch(monkeypatch):
 
 def test_gfx938_w8a8_decode_table_isolation():
     assert set(GFX938_W8A8_DENSE_SCHEDULES) == set(range(40, 55))
-    assert len(GFX938_W8A8_INT8_DECODE_TABLE) == 27
+    assert len(GFX938_W8A8_INT8_DECODE_TABLE) == 29
     assert _DEFAULT_WORKSPACE_BYTES == 8 * 1024 * 1024
     assert w8a8_workspace_bytes(48, 7168, 53) == 5_505_024
     assert w8a8_workspace_bytes(48, 9216, 53) == 7_077_888
@@ -494,7 +509,13 @@ def test_gfx938_w8a8_decode_table_isolation():
 
 def test_gfx938_w8a8_shared_schedule_family(monkeypatch):
     monkeypatch.setattr("humming.tune.hcu.current_device", None)
-    for n, k, m in ((65536, 1536, 16), (6144, 7168, 1), (21504, 7168, 24), (65536, 1536, 48)):
+    for n, k, m in (
+        (65536, 1536, 16),
+        (6144, 7168, 1),
+        (21504, 7168, 24),
+        (65536, 1536, 48),
+        (7168, 8192, 64),
+    ):
         layer = LayerConfig(
             shape_n=n, shape_k=k, a_dtype=dtypes.int8, b_dtype=dtypes.uint8,
             c_dtype=dtypes.bfloat16, as_dtype=dtypes.float32, bs_dtype=dtypes.float32, hip_arch="gfx938",

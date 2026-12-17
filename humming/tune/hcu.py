@@ -1317,6 +1317,7 @@ GFX938_W8A8_INT8_DECODE_TABLE: dict[tuple[int, int], W8A8PolicyBuckets] = {
         (16, W8A8ScheduleId.W8_DENSE_N32_W4, 0),
         (48, W8A8ScheduleId.W8_DENSE_N32_W2, 0),
     ),
+    (576, 7168): ((48, W8A8ScheduleId.W8_DENSE_N32_W4_S7, 0),),
     (352, 7168): ((48, W8A8ScheduleId.W8_DENSE_N32_W4_S7, 0),),
     (304, 7168): ((48, W8A8ScheduleId.W8_DENSE_N32_W4_S7, 0),),
     (280, 7168): ((48, W8A8ScheduleId.W8_DENSE_N32_W4_S7, 0),),
@@ -1327,6 +1328,10 @@ GFX938_W8A8_INT8_DECODE_TABLE: dict[tuple[int, int], W8A8PolicyBuckets] = {
         (24, W8A8ScheduleId.W8_DENSE_N32_W2_S7, 0),
         (32, W8A8ScheduleId.W8_DENSE_N32_W8, 0),
         (48, W8A8ScheduleId.W8_DENSE_N32_W2_S7, 0),
+    ),
+    (2176, 7168): (
+        (16, W8A8ScheduleId.W8_DENSE_N32_W8, 0),
+        (48, W8A8ScheduleId.W8_DENSE_N128_S8, 0),
     ),
     (2048, 7168): (
         (8, W8A8ScheduleId.W8_DENSE_N32_W8, 0),
@@ -1414,6 +1419,65 @@ GFX938_W8A8_INT8_DECODE_TABLE: dict[tuple[int, int], W8A8PolicyBuckets] = {
 GFX938_W8A8_INT8_DENSE_TABLE = {
     **GFX938_W8A8_COMMON_DENSE_TABLE,
     **GFX938_W8A8_INT8_DECODE_TABLE,
+}
+
+# Finite overrides after M=48 on 64 CUs. Resume the analytical policy past the last bound.
+_GFX938_W8A8_N7168: W8A8PolicyBuckets = (
+    (96, W8A8ScheduleId.SLIDER_BM32_BN128_BK128, 3),
+    (256, W8A8ScheduleId.SLIDER_BM64_8KB, 2),
+)
+GFX938_W8A8_INT8_PREFILL_TABLE: dict[tuple[int, int], W8A8PolicyBuckets] = {
+    **{(7168, k): _GFX938_W8A8_N7168 for k in (768, 1536, 3072, 4096, 5376, 6144, 8192)},
+    **{
+        (7168, k): (
+            *_GFX938_W8A8_N7168,
+            (2047, W8A8ScheduleId.STATIC_BM128_NW4_GN1, 0),
+            (2048, W8A8ScheduleId.STATIC_BM128_NW4_GN4, 0),
+            (8192, W8A8ScheduleId.STATIC_BM128_NW8_GN1_STREAM, 0),
+        )
+        for k in (10752, 12288, 21504)
+    },
+    (7168, 16384): (
+        *_GFX938_W8A8_N7168,
+        (1023, W8A8ScheduleId.STATIC_BM128_NW4_GN1, 0),
+        (8192, W8A8ScheduleId.STATIC_BM128_NW8_GN1_STREAM, 0),
+    ),
+    **{
+        (n, 7168): (
+            (64, W8A8ScheduleId.DENSE_SPLITK4_N32, 0),
+            (slider_limit, W8A8ScheduleId.SLIDER_BM32_BN128_BK128, 3),
+            (end, W8A8ScheduleId.SLIDER_BM64_8KB, 2),
+        )
+        for n, slider_limit, end in ((1536, 512, 1024), (2048, 256, 1024), (2176, 256, 512), (3072, 256, 512))
+    },
+    (576, 7168): (
+        (64, W8A8ScheduleId.DENSE_SPLITK4_N32, 0),
+        (1024, W8A8ScheduleId.SLIDER_BM32_BN128_BK128, 3),
+    ),
+    (6144, 7168): (
+        (128, W8A8ScheduleId.SLIDER_BM32_BN128_BK128, 3),
+        (256, W8A8ScheduleId.SLIDER_BM64_8KB, 2),
+    ),
+    **{
+        (n, 7168): (
+            (64, W8A8ScheduleId.SLIDER_BM32_BN128_BK128, 3),
+            (128, W8A8ScheduleId.SLIDER_BM64_8KB, 2),
+        )
+        for n in (9216, 10752)
+    },
+    (18432, 7168): ((64, W8A8ScheduleId.SLIDER_BM64_8KB, 2),),
+    (21504, 7168): ((64, W8A8ScheduleId.SLIDER_BM64_8KB, 2),),
+    (36864, 7168): ((64, W8A8ScheduleId.STATIC_BM128_NW4_GN0, 0),),
+    (43008, 7168): ((64, W8A8ScheduleId.STATIC_BM128_NW4_GN0, 0),),
+    (16384, 1536): ((128, W8A8ScheduleId.SLIDER_BM64_8KB, 2),),
+    (32768, 1536): ((64, W8A8ScheduleId.SLIDER_BM64_8KB, 2),),
+    (65536, 1536): (
+        (512, W8A8ScheduleId.STATIC_BM128_NW8_GN1_STREAM, 0),
+        (767, W8A8ScheduleId.STATIC_BM128_NW4_GN4, 0),
+        (2304, W8A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+        (6143, W8A8ScheduleId.STATIC_BM128_NW4_GN4, 0),
+        (8192, W8A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
 }
 
 GFX938_W8A8_FP8_CONTIGUOUS_TABLE: dict[tuple[int, int, int], W8A8PolicyBuckets] = {
@@ -2523,6 +2587,12 @@ class HCUHeuristics(DeviceHeuristics):
                     return int(_gfx938_w8_dense_schedule(rows, n, k)), 0
                 schedule, ctas_per_cu = _lookup_bucket(buckets, rows)
                 return int(schedule), _clamp_persistent_ctas(schedule, ctas_per_cu, cu_count, 1, n, rows)
+            if cls.hip_arch == "gfx938" and cu_count == 64 and experts in (0, 1) and rows > 48:
+                for upper, schedule, ctas_per_cu in GFX938_W8A8_INT8_PREFILL_TABLE.get((n, k), ()):
+                    if rows <= upper:
+                        # Keep the persistent grid identical for point and cached queries.
+                        grid = _clamp_persistent_ctas(schedule, ctas_per_cu, cu_count, 1, n, upper)
+                        return int(schedule), grid
             if cls.hip_arch == "gfx938" and n % 64 and (rows > 64 or k % 256):
                 schedule = W8A8ScheduleId.SLIDER_BM32_BN128_BK128
                 return int(schedule), _clamp_persistent_ctas(schedule, 3, cu_count, 1, n, rows)
@@ -2828,6 +2898,7 @@ class HCUHeuristics(DeviceHeuristics):
             raw_bounds = [16, 32, 64, 128, 512, 2048]
             if is_w8 and cls.hip_arch == "gfx938" and not w8_fp8 and layer_config.c_dtype == dtypes.bfloat16:
                 raw_bounds.extend((1, 2, 4, 6, 8, 12, 24, 48))
+                raw_bounds.extend(m for m, _, _ in GFX938_W8A8_INT8_PREFILL_TABLE.get((n, k), ()))
                 # Upper bounds are inclusive. The analytical GN4 policy starts at 2048.
                 if n < 8192 and n % 64 == 0:
                     raw_bounds.append(2047)
@@ -3098,13 +3169,16 @@ class HCUHeuristics(DeviceHeuristics):
         )
         family = "hcu_w4a8_n32" if sched_id != W4A8ScheduleId.AUTO else "hcu_mmac"
         is_w8_projection = W8A8ScheduleId.W8_PROJECT <= sched_id <= W8A8ScheduleId.W8_PROJECT_PERSISTENT
-        # Some measured W8A8 decode buckets use slider/static IDs shared with W4A8.
-        is_dense_decode = cls.hip_arch == "gfx938" and resolved_gemm == GemmType.DENSE and 0 < shape_m <= 48
-        is_w8_decode = (
-            is_dense_decode and sched_id != W4A8ScheduleId.AUTO and layer_config.c_dtype == dtypes.bfloat16
-            and layer_config.a_dtype == dtypes.int8 and layer_config.b_dtype == dtypes.uint8
+        # Dense W8A8 uses slider/static IDs shared with W4A8.
+        is_w8_dense = (
+            cls.hip_arch == "gfx938"
+            and resolved_gemm == GemmType.DENSE
+            and sched_id != W8A8ScheduleId.AUTO
+            and layer_config.c_dtype == dtypes.bfloat16
+            and layer_config.a_dtype == dtypes.int8
+            and layer_config.b_dtype == dtypes.uint8
         )
-        if is_w8_projection or is_w8_decode or sched_id in (
+        if is_w8_projection or is_w8_dense or sched_id in (
             W8A8ScheduleId.W8_PROJECT_VOCAB, W8A8ScheduleId.W8_PROJECT_SHORT_K, W8A8ScheduleId.W8_PROJECT_GEMV,
         ):
             family = "hcu_w8a8_n32"
