@@ -112,6 +112,64 @@ def test_hip_w8a8_unaligned_fallback():
     ref = ((qa.float() @ qb.float().t()) * sa.unsqueeze(-1) * sb.unsqueeze(0)).bfloat16()
     out = hip_w8a8_gemm(qa, qb, sa, sb, gemm_type="dense")
     torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-2)
+    raw = hip_w8a8_gemm(qa, qb.view(torch.uint8), sa, sb, weight_dtype=torch.int8)
+    assert torch.equal(raw, out)
+
+
+@pytest.mark.parametrize("n", [524288, 524320])
+def test_gfx938_single_expert_weight_offset_fallback(monkeypatch, n):
+    if _arch() != "gfx938":
+        pytest.skip("requires gfx938 INT8")
+    from unittest.mock import Mock
+
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from humming.ops import hip_w8a8 as w8
+
+    fallback = Mock()
+    monkeypatch.setattr(w8, "_reference_w8a8_fallback", fallback)
+    monkeypatch.setattr(w8, "pack_w8a8_n32", Mock(side_effect=AssertionError("unexpected N32 packing")))
+    # Keep the activation real for eager dispatch without allocating a 4 GiB weight.
+    with FakeTensorMode():
+        w = torch.empty((1, n, 8192), device="cuda", dtype=torch.int8)
+    a = torch.empty((1, 8192), device="cuda", dtype=torch.int8)
+    sa = torch.empty(1, device="cuda", dtype=torch.float32)
+    sw = torch.empty((1, n), device="cuda", dtype=torch.float32)
+    layout = torch.ones(1, device="cuda", dtype=torch.int32)
+    out = hip_w8a8_gemm(a, w, sa, sw, expert_layout=layout)
+    assert out is fallback.return_value
+
+
+@pytest.mark.parametrize("mode", ["grouped_masked", "grouped_contiguous", "indexed"])
+def test_gfx938_single_expert_narrow_replay(mode):
+    if _arch() != "gfx938":
+        pytest.skip("requires gfx938 INT8")
+    m, n, k = 16, 352, 7168
+    a, sa, w, sw = _make_quant_tensors((m, k), (1, n, k), torch.int8, torch.int8)
+    if mode == "indexed":
+        routing = dict(
+            sorted_ids=torch.arange(m, device="cuda", dtype=torch.int32),
+            expert_ids=torch.zeros(1, device="cuda", dtype=torch.int32),
+            num_tokens_padded=torch.tensor([m], device="cuda", dtype=torch.int32),
+            block_size=m,
+        )
+    else:
+        layout = [m] if mode == "grouped_masked" else [0, m]
+        routing = dict(expert_layout=torch.tensor(layout, device="cuda", dtype=torch.int32))
+
+    raw = w.view(torch.uint8)
+    options = dict(gemm_type=mode, weight_dtype=torch.int8, **routing)
+    out = hip_w8a8_gemm(a, raw, sa, sw, **options)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        hip_w8a8_gemm(a, raw, sa, sw, outputs=out, **options)
+
+    for _ in range(2):
+        a.random_(-127, 128)
+        w.random_(-127, 128)
+        graph.replay()
+        ref = ((a.double() @ w[0].double().t()).float() * sa[:, None] * sw).bfloat16()
+        _assert_bf16_ulp(out, ref)
 
 
 @pytest.mark.parametrize(

@@ -2828,12 +2828,23 @@ class HCUHeuristics(DeviceHeuristics):
             raw_bounds = [16, 32, 64, 128, 512, 2048]
             if is_w8 and cls.hip_arch == "gfx938" and not w8_fp8 and layer_config.c_dtype == dtypes.bfloat16:
                 raw_bounds.extend((1, 2, 4, 6, 8, 12, 24, 48))
+                # Upper bounds are inclusive. The analytical GN4 policy starts at 2048.
+                if n < 8192 and n % 64 == 0:
+                    raw_bounds.append(2047)
             if is_w8 and cls.hip_arch == "gfx936" and (n, k) in _GFX936_W8_DENSE:
                 raw_bounds.extend((48, 96))
                 if (n, k) == (32768, 1280) and layer_config.c_dtype == dtypes.bfloat16 and not w8_fp8:
                     raw_bounds.append(2)
         else:
             raw_bounds = [m * experts for m in (4, 8, 16, 24, 32, 64, 96, 128, 192, 256, 448)]
+            if is_w4 and cls.hip_arch == "gfx938":
+                table = (
+                    GFX938_W4A8_MASKED_TABLE
+                    if gemm_type == GemmType.GROUPED_MASKED
+                    else GFX938_W4A8_CONTIGUOUS_TABLE
+                )
+                buckets = table.get((experts, n, k), ())
+                raw_bounds.extend(m * experts for m, _, _ in buckets if m < _INF_M)
         if limit > 0:
             raw_bounds.append(limit)
         return sorted({b for b in raw_bounds if b > 0})

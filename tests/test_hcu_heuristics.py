@@ -384,6 +384,33 @@ def test_gfx936_w8a8_q_gemv_schedule(monkeypatch):
             if cfg["hcu_w4a8_schedule"] == W4A8ScheduleId.W8_PROJECT_GEMV] == [(0, 2)]
 
 
+@pytest.mark.parametrize("experts,boundary", [(36, 200), (36, 364), (18, 728), (36, 1920)])
+def test_gfx938_w4a8_grouped_config_boundaries(experts, boundary):
+    layer = _make_w4a8_layer(experts=experts, n=6144, k=7168, arch="gfx938")
+    mode = GemmType.GROUPED_CONTIGUOUS
+    configs = Gfx938Heuristics.get_configs(layer, gemm_type=mode)
+    for rows in (boundary * experts, boundary * experts + 1):
+        selected = next(cfg for low, high, cfg in configs if low < rows <= high)
+        assert selected == Gfx938Heuristics.get_config(layer, rows, gemm_type=mode)
+
+
+def test_gfx938_w8a8_prefill_config_boundaries():
+    layer = LayerConfig(
+        shape_n=1536,
+        shape_k=7168,
+        a_dtype=dtypes.int8,
+        b_dtype=dtypes.uint8,
+        c_dtype=dtypes.bfloat16,
+        as_dtype=dtypes.float32,
+        bs_dtype=dtypes.float32,
+        hip_arch="gfx938",
+    )
+    configs = Gfx938Heuristics.get_configs(layer)
+    for m in (512, 513, 1024, 2047, 2048, 2049):
+        selected = next(cfg for low, high, cfg in configs if low < m <= high)
+        assert selected == Gfx938Heuristics.get_config(layer, m)
+
+
 @pytest.mark.parametrize("n", [8, 280, 304, 352])
 def test_gfx938_w8a8_dense_n32_alignment(n):
     supports = Gfx938Heuristics.supports_w8a8_n32
