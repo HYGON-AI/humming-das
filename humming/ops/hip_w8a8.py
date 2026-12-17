@@ -549,12 +549,22 @@ def hip_w8a8_gemm(
     is_fp8 = fmt != 0
     can_n32 = n % (8 if dense_i8 else 32) == 0 and k % 64 == 0 and experts <= 65535
     if eff_format != "mmac_n32":
-        if can_n32 and policy.supports_w8a8_n32(experts, n, k, is_fp8=is_fp8, is_dense=not grouped):
+        # Direct single-expert calls can pack whole panels on device without
+        # opting routed layers into the dense layout or reading routing data on CPU.
+        packed_n = ceil_div(n, 32) * 32
+        if arch == "gfx938" and grouped and experts == 1 and not is_fp8:
+            # The routed kernel advances a uint32_t byte offset within each expert.
+            can_pack = packed_n * k <= 0xFFFFFFFF
+        else:
+            can_pack = policy.supports_w8a8_n32(experts, n, k, is_fp8=is_fp8, is_dense=not grouped)
+        if can_n32 and can_pack:
             packed_nd = pack_w8a8_n32(weight_flat, canonical_offset_binary=(eff_format == "humming"))
             prefix = (experts,) if grouped else ()
-            weight_flat = packed_nd.view(*prefix, ceil_div(n, 32) * 32, k // 4)
+            weight_flat = packed_nd.view(*prefix, packed_n, k // 4)
             eff_format = "mmac_n32"
         else:
+            if weight_flat.dtype == torch.uint8 and b_dtype == torch.int8:
+                weight_flat = weight_flat.view(torch.int8)
             return _reference_w8a8_fallback(
                 inputs,
                 weight_flat,
