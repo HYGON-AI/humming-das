@@ -61,6 +61,8 @@ def test_hcu_workload_policy_partial_config(monkeypatch, kind, mode, experts, sh
 
 def test_hcu_heuristics_registry_and_capabilities():
     assert set(hcu_heuristics_map) == {"gfx936", "gfx938", "gfx946"}
+    assert Gfx936Heuristics.mmac_tops["bfloat16"] == 442.4
+    assert Gfx936Heuristics.mmac_tops["float16"] == 442.4
     assert Gfx936Heuristics.supports_w4a8_n32(64, 4096, 4096)
     # Compact linear W4A8 N32 opens N % 32 == 0 for MoE and N % 8 == 0 for Dense (K % 64 == 0).
     assert Gfx936Heuristics.supports_w4a8_n32(64, 384, 256)

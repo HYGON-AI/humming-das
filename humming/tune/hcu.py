@@ -2243,8 +2243,8 @@ class HCUHeuristics(DeviceHeuristics):
     mmac_tops: dict[str, float] = {
         "int8": 884.7,
         "int4": 1769.4,
-        "float16": 221.2,
-        "bfloat16": 221.2,
+        "float16": 442.4,
+        "bfloat16": 442.4,
     }
     b16_allowed_dtypes = [dtypes.float16, dtypes.bfloat16]
     b8_allowed_dtypes = [dtypes.int8]
@@ -3602,7 +3602,7 @@ class Gfx936Heuristics(HCUHeuristics):
     default_cu_count = 80
     l2_cache_size_mb = 8.0
     hbm_bandwidth_gbps = 1843.2
-    mmac_tops = {"int8": 884.7, "int4": 1769.4, "float16": 221.2, "bfloat16": 221.2}
+    mmac_tops = {"int8": 884.7, "int4": 1769.4, "float16": 442.4, "bfloat16": 442.4}
     masked_w4a8_shapes = frozenset({(4096, 4096), (4096, 2048)})
 
     @classmethod
