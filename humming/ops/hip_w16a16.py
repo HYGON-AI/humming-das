@@ -293,6 +293,59 @@ def pack_w16a16_n32(weight: torch.Tensor) -> torch.Tensor:
     return result
 
 
+_W16A16_INF_M = 1 << 30
+W16A16PolicyBuckets = tuple[tuple[int, W16A16ScheduleId, int], ...]
+
+# Step3.5 gfx938 (64 CU) W16A16 BF16 MoE decode (EP8/EP16/EP32 -> E_local=44/22/11).
+GFX938_W16A16_MASKED_TABLE: dict[tuple[int, int, int], W16A16PolicyBuckets] = {
+    (44, 3072, 4096): (
+        (1, W16A16ScheduleId.SLIDER_BM16_BN128_BK32, 4),
+        (_W16A16_INF_M, W16A16ScheduleId.PREFILL_BM64_BN128_BK32, 0),
+    ),
+    (44, 4096, 1536): (
+        (1, W16A16ScheduleId.SLIDER_BM16_BN128_BK32, 4),
+        (_W16A16_INF_M, W16A16ScheduleId.SLIDER_BM16_BN256_BK32, 4),
+    ),
+    (22, 3072, 4096): (
+        (1, W16A16ScheduleId.SLIDER_BM16_BN128_BK32, 4),
+        (_W16A16_INF_M, W16A16ScheduleId.PREFILL_BM64_BN128_BK32, 0),
+    ),
+    (22, 4096, 1536): (
+        (1, W16A16ScheduleId.SLIDER_BM16_BN128_BK32, 4),
+        (_W16A16_INF_M, W16A16ScheduleId.SLIDER_BM16_BN256_BK32, 3),
+    ),
+    (11, 3072, 4096): (
+        (1, W16A16ScheduleId.SLIDER_BM16_BN128_BK32, 4),
+        (6, W16A16ScheduleId.SLIDER_BM16_BN256_BK32, 3),
+        (16, W16A16ScheduleId.SLIDER_BM32_BN256_BK32, 4),
+        (_W16A16_INF_M, W16A16ScheduleId.PREFILL_BM64_BN128_BK32, 0),
+    ),
+    (11, 4096, 1536): (
+        (1, W16A16ScheduleId.SLIDER_BM16_BN128_BK32, 4),
+        (16, W16A16ScheduleId.SLIDER_BM16_BN256_BK32, 4),
+        (_W16A16_INF_M, W16A16ScheduleId.SLIDER_BM32_BN256_BK32, 4),
+    ),
+}
+
+# Step3.5 gfx938 (64 CU) W16A16 BF16 MoE prefill (DP8 EP8, E_local=44).
+GFX938_W16A16_CONTIGUOUS_TABLE: dict[tuple[int, int, int], W16A16PolicyBuckets] = {
+    (44, 3072, 4096): (
+        (16, W16A16ScheduleId.SLIDER_BM16_BN128_BK32, 4),
+        (64, W16A16ScheduleId.SLIDER_BM16_BN256_BK32, 3),
+        (512, W16A16ScheduleId.SLIDER_BM128_BN256_BK32, 2),
+        (1024, W16A16ScheduleId.PREFILL_BM128_BN512_BK64_NW8_GN2, 0),
+        (_W16A16_INF_M, W16A16ScheduleId.PREFILL_BM128_BN512_BK64_NW8_GN0, 0),
+    ),
+    (44, 4096, 1536): (
+        (16, W16A16ScheduleId.SLIDER_BM16_BN128_BK32, 4),
+        (64, W16A16ScheduleId.SLIDER_BM16_BN256_BK32, 3),
+        (512, W16A16ScheduleId.PREFILL_BM128_BN512_BK64_NW8_GN2, 0),
+        (1024, W16A16ScheduleId.PREFILL_BM128_BN512_BK64_NW8_GN0, 0),
+        (_W16A16_INF_M, W16A16ScheduleId.PREFILL_BM128_BN512_BK64_NW8_GN2, 0),
+    ),
+}
+
+
 def _select_analytical_w16a16_schedule(
     *,
     arch: str,
@@ -431,6 +484,24 @@ def _select_analytical_w16a16_schedule(
         return int(W16A16ScheduleId.PREFILL_BM128_BN128_BK32), 0
 
     # Grouped Masked / Grouped Contiguous MoE
+    if arch == "gfx938" and cus == 64 and gemm_type in ("grouped_masked", "grouped_contiguous"):
+        table = (
+            GFX938_W16A16_MASKED_TABLE
+            if gemm_type == "grouped_masked"
+            else GFX938_W16A16_CONTIGUOUS_TABLE
+        )
+        buckets = table.get((max(1, experts), n, k))
+        if buckets is not None:
+            eff_rows = valid_shape_m if valid_shape_m > 0 else rows
+            m_per_e = max(1, ceil_div(eff_rows, max(1, experts)))
+            for upper, sched, ctas_per_cu in buckets:
+                if m_per_e <= upper:
+                    ctas = max(1, min(65535, ctas_per_cu * cus)) if ctas_per_cu > 0 else 0
+                    return int(sched), ctas
+            _, sched, ctas_per_cu = buckets[-1]
+            ctas = max(1, min(65535, ctas_per_cu * cus)) if ctas_per_cu > 0 else 0
+            return int(sched), ctas
+
     if gemm_type == "grouped_masked" and valid_shape_m <= 0:
         cap = max(1, rows // max(1, experts))
         if cap <= 16:

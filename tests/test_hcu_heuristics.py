@@ -501,7 +501,7 @@ def test_gfx938_w8a8_dense_buckets_and_dispatch(monkeypatch):
 
 def test_gfx938_w8a8_decode_table_isolation():
     assert set(GFX938_W8A8_DENSE_SCHEDULES) == set(range(40, 57))
-    assert len(GFX938_W8A8_INT8_DECODE_TABLE) == 29
+    assert len(GFX938_W8A8_INT8_DECODE_TABLE) == 49
     assert _DEFAULT_WORKSPACE_BYTES == 16 * 1024 * 1024
     assert w8a8_workspace_bytes(48, 7168, 53) == 5_505_024
     assert w8a8_workspace_bytes(48, 9216, 53) == 7_077_888
@@ -1020,3 +1020,160 @@ def test_n32_dense_and_fp8_routing_invariants(monkeypatch):
         fake_so.write_bytes(b"ELF")
         monkeypatch.setenv("HUMMING_HIP_KERNEL_DIR", td)
         assert hip_jit._compile("w16a16_n32", src_bytes, "gfx938") == fake_so
+
+
+def test_gfx938_step3p5_w8a8_dense_schedules(monkeypatch):
+    monkeypatch.setattr("humming.tune.hcu.current_device", None)
+    select = Gfx938Heuristics.select_w8a8_n32_schedule
+    cases = (
+        # TP4 Decode (bs=1..128) including clamped persistent CTAs
+        (3456, 4096, 1, 43, 0),
+        (3456, 4096, 32, 42, 0),
+        (3456, 4096, 128, 57, 0),
+        (3584, 4096, 128, 1, 112),
+        (3472, 4096, 16, 43, 0),
+        (3472, 4096, 64, 42, 0),
+        (3472, 4096, 128, 57, 0),
+        (16, 4096, 1, 48, 0),
+        (16, 4096, 4, 43, 0),
+        (16, 4096, 16, 48, 0),
+        (16, 4096, 32, 50, 0),
+        (16, 4096, 64, 53, 0),
+        (16, 4096, 128, 57, 0),
+        (16, 4096, 5_000_000, 8, 192),
+        (4096, 3072, 32, 42, 0),
+        (4096, 3072, 64, 53, 0),
+        (4096, 3072, 128, 1, 128),
+        (768, 4096, 128, 7, 64),
+        (4096, 384, 64, 7, 128),
+        (4096, 384, 128, 1, 128),
+        (3072, 4096, 128, 1, 96),
+        (4096, 1536, 128, 1, 128),
+        (6912, 4096, 1, 42, 0),
+        (6912, 4096, 32, 46, 0),
+        (6912, 4096, 64, 53, 0),
+        (6912, 4096, 128, 57, 0),
+        (4096, 3456, 64, 53, 0),
+        (4096, 3456, 128, 7, 256),
+        (32224, 4096, 16, 51, 0),
+        (32224, 4096, 64, 57, 0),
+        (32224, 4096, 128, 58, 0),
+        # TP1 Prefill (M=2048 & M=16384)
+        (13824, 4096, 2048, 12, 0),
+        (13824, 4096, 16384, 19, 0),
+        (14080, 4096, 2048, 19, 0),
+        (14080, 4096, 16384, 19, 0),
+        (13888, 4096, 16384, 58, 0),
+        (64, 4096, 2048, 57, 0),
+        (64, 4096, 16384, 58, 0),
+        (4096, 12288, 2048, 14, 0),
+        (4096, 12288, 16384, 33, 0),
+        (27648, 4096, 2048, 19, 0),
+        (27648, 4096, 16384, 33, 0),
+        (4096, 13824, 16384, 14, 0),
+        (128896, 4096, 1, 43, 0),
+        (128896, 4096, 32, 51, 0),
+        (128896, 4096, 128, 58, 0),
+    )
+    for n, k, m, exp_sid, exp_ctas in cases:
+        sid, ctas = select(gemm_type="dense", experts=1, n=n, k=k, rows=m, cu_count=64)
+        assert (sid, ctas) == (exp_sid, exp_ctas), (n, k, m, sid, ctas)
+
+    # Verify P1-1 / P1-2 guards: calibrated ID 8 stays preserved and M=49..64 rejects M<=48-only ID 43
+    from humming.ops.hip_w8a8 import _supports_dense_schedule
+
+    assert select(gemm_type="dense", experts=1, n=576, k=7168, rows=128, cu_count=64)[0] == 8
+    assert select(gemm_type="dense", experts=1, n=2176, k=7168, rows=128, cu_count=64)[0] == 8
+    assert not _supports_dense_schedule("gfx938", 0, True, 64, 43)
+    assert _supports_dense_schedule("gfx938", 0, True, 64, 42)
+
+    # Verify point vs cached get_configs() alignment across finite prefill boundaries
+    for n, k, bounds in (
+        (4096, 3072, (48, 64, 128)),
+        (4096, 12288, (48, 64, 2048)),
+        (14080, 4096, (48, 64)),
+        (768, 4096, (48, 64, 128)),
+    ):
+        layer = LayerConfig(
+            shape_n=n, shape_k=k, a_dtype=dtypes.int8, b_dtype=dtypes.uint8,
+            c_dtype=dtypes.bfloat16, as_dtype=dtypes.float32, bs_dtype=dtypes.float32, hip_arch="gfx938",
+        )
+        configs = Gfx938Heuristics.get_configs(layer)
+        for boundary in bounds:
+            for m in (boundary, boundary + 1):
+                selected = next(cfg for low, high, cfg in configs if low < m <= high)
+                assert selected == Gfx938Heuristics.get_config(layer, m)
+
+
+def test_gfx938_step3p5_w4a8_moe_schedules(monkeypatch):
+    monkeypatch.setattr("humming.tune.hcu.current_device", None)
+    select = Gfx938Heuristics.select_w4a8_n32_schedule
+    masked_cases = (
+        (44, 3072, 4096, 44 * 16, 2, 5),
+        (44, 3072, 4096, 44 * 16, 256, 5),
+        (44, 3072, 4096, 44 * 32, 1024, 2),
+        (44, 4096, 1536, 44 * 16, 2, 10),
+        (44, 4096, 1536, 44 * 16, 64, 1),
+        (44, 4096, 1536, 44 * 16, 256, 5),
+        (44, 4096, 1536, 44 * 32, 1024, 2),
+        (22, 3072, 4096, 22 * 16, 64, 5),
+        (22, 3072, 4096, 22 * 32, 512, 2),
+        (22, 3072, 4096, 22 * 48, 1024, 3),
+        (22, 4096, 1536, 22 * 16, 2, 7),
+        (22, 4096, 1536, 22 * 16, 64, 1),
+        (22, 4096, 1536, 22 * 32, 512, 2),
+        (22, 4096, 1536, 22 * 48, 1024, 3),
+        (11, 3072, 4096, 11 * 16, 2, 5),
+        (11, 3072, 4096, 11 * 16, 64, 10),
+        (11, 3072, 4096, 11 * 96, 1024, 2),
+        (11, 4096, 1536, 11 * 16, 2, 7),
+        (11, 4096, 1536, 11 * 16, 64, 10),
+        (11, 4096, 1536, 11 * 96, 1024, 16),
+    )
+    for experts, n, k, rows, valid_m, exp_sid in masked_cases:
+        sid, _ = select(
+            gemm_type="grouped_masked", experts=experts, n=n, k=k,
+            rows=rows, valid_shape_m=valid_m, cu_count=64,
+        )
+        assert sid == exp_sid, (experts, n, k, valid_m, sid)
+
+    for n, k, rows, exp_sid in (
+        (3072, 4096, 16384, 11),
+        (3072, 4096, 131072, 10),
+        (4096, 1536, 16384, 10),
+        (4096, 1536, 131072, 10),
+    ):
+        sid, ctas = select(
+            gemm_type="grouped_contiguous", experts=44, n=n, k=k, rows=rows, cu_count=64,
+        )
+        assert (sid, ctas) == (exp_sid, 0), (n, k, rows, sid, ctas)
+
+
+def test_gfx938_step3p5_w16a16_moe_schedules():
+    select = Gfx938Heuristics.select_w16a16_n32_schedule
+    cases = (
+        # (mode, experts, n, k, rows, valid_m, exp_sid, exp_ctas)
+        ("grouped_masked", 44, 3072, 4096, 44 * 16, 2, 30, 256),
+        ("grouped_masked", 44, 3072, 4096, 44 * 16, 256, 20, 0),
+        ("grouped_masked", 44, 4096, 1536, 44 * 16, 2, 30, 256),
+        ("grouped_masked", 44, 4096, 1536, 44 * 16, 256, 33, 256),
+        ("grouped_masked", 22, 3072, 4096, 22 * 16, 32, 20, 0),
+        ("grouped_masked", 22, 4096, 1536, 22 * 16, 128, 33, 192),
+        ("grouped_masked", 11, 3072, 4096, 11 * 16, 32, 33, 192),
+        ("grouped_masked", 11, 3072, 4096, 11 * 16, 128, 34, 256),
+        ("grouped_masked", 11, 3072, 4096, 11 * 32, 256, 20, 0),
+        ("grouped_masked", 11, 4096, 1536, 11 * 16, 128, 33, 256),
+        ("grouped_masked", 11, 4096, 1536, 11 * 32, 256, 34, 256),
+        ("grouped_contiguous", 44, 3072, 4096, 16384, 0, 35, 128),
+        ("grouped_contiguous", 44, 3072, 4096, 32768, 0, 29, 0),
+        ("grouped_contiguous", 44, 3072, 4096, 131072, 0, 28, 0),
+        ("grouped_contiguous", 44, 4096, 1536, 16384, 0, 29, 0),
+        ("grouped_contiguous", 44, 4096, 1536, 32768, 0, 28, 0),
+        ("grouped_contiguous", 44, 4096, 1536, 131072, 0, 29, 0),
+    )
+    for mode, experts, n, k, rows, valid_m, exp_sid, exp_ctas in cases:
+        sid, ctas = select(
+            gemm_type=mode, experts=experts, n=n, k=k,
+            rows=rows, valid_shape_m=valid_m, cu_count=64,
+        )
+        assert (sid, ctas) == (exp_sid, exp_ctas), (mode, experts, n, k, rows, valid_m, sid, ctas)
