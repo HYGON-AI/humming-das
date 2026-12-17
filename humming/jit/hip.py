@@ -51,8 +51,8 @@ def compile_library(unit: str, arch: str) -> Path:
 
 
 def _select_compiler(unit: str, arch: str) -> tuple[str, tuple[str, ...]]:
-    arch_def = (f"-DHUMMING_TARGET_{arch.upper()}=1",) if unit in ("w8a8_n32", "w4a16_n32") else ()
-    if arch in ("gfx936", "gfx938") and unit in ("w4a8_n32", "w4a8", "w8a8_n32", "w4a16_n32"):
+    arch_def = (f"-DHUMMING_TARGET_{arch.upper()}=1",) if unit in ("w8a8_n32", "w4a16_n32", "w16a16_n32") else ()
+    if arch in ("gfx936", "gfx938") and unit in ("w4a8_n32", "w4a8", "w8a8_n32", "w4a16_n32", "w16a16_n32"):
         aicc = shutil.which("aicc")
         if aicc is not None:
             return aicc, ("-mllvm", "-support-768-vgprs=true", *arch_def)
@@ -66,8 +66,8 @@ def _select_compiler(unit: str, arch: str) -> tuple[str, tuple[str, ...]]:
 
 
 def _bundled_flag_candidates(unit: str, arch: str) -> tuple[tuple[str, ...], ...]:
-    arch_def = (f"-DHUMMING_TARGET_{arch.upper()}=1",) if unit in ("w8a8_n32", "w4a16_n32") else ()
-    if arch in ("gfx936", "gfx938") and unit in ("w4a8_n32", "w4a8", "w8a8_n32", "w4a16_n32"):
+    arch_def = (f"-DHUMMING_TARGET_{arch.upper()}=1",) if unit in ("w8a8_n32", "w4a16_n32", "w16a16_n32") else ()
+    if arch in ("gfx936", "gfx938") and unit in ("w4a8_n32", "w4a8", "w8a8_n32", "w4a16_n32", "w16a16_n32"):
         aicc_flags = ("-mllvm", "-support-768-vgprs=true", *arch_def)
         hipcc_flags = ("-mllvm", "-enable-num-vgprs-768=true", *arch_def)
         if shutil.which("aicc") is not None:
