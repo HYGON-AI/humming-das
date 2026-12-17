@@ -737,6 +737,18 @@ GFX938_W4A8_CONTIGUOUS_TABLE: dict[tuple[int, int, int], W4A8PolicyBuckets] = {
         (64, W4A8ScheduleId.STATIC_BM128_NW8_GN1_STREAM, 0),
         (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
     ),
+    # Step3.5 gfx938 (64 CU) W4A8 MoE prefill (DP8 EP8, E_local=44).
+    (44, 3072, 4096): (
+        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 4),
+        (64, W4A8ScheduleId.SLIDER_BM64_8KB, 3),
+        (512, W4A8ScheduleId.STATIC_BM128_NW4_GN1, 0),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
+    (44, 4096, 1536): (
+        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 4),
+        (64, W4A8ScheduleId.SLIDER_BM64_8KB, 3),
+        (_INF_M, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+    ),
 }
 
 GFX938_W4A8_MASKED_TABLE: dict[tuple[int, int, int], W4A8PolicyBuckets] = {
@@ -825,6 +837,39 @@ GFX938_W4A8_MASKED_TABLE: dict[tuple[int, int, int], W4A8PolicyBuckets] = {
     (9, 7168, 3072): (
         (32, W4A8ScheduleId.SLIDER_BM32_BK128, 6),
         (_INF_M, W4A8ScheduleId.SLIDER_BM64_8KB, 6),
+    ),
+    # Step3.5 gfx938 (64 CU) W4A8 MoE decode (EP8/EP16/EP32 -> E_local=44/22/11).
+    (44, 3072, 4096): (
+        (16, W4A8ScheduleId.MASKED_SPLITK4_N32, 4),
+        (_INF_M, W4A8ScheduleId.SLIDER_BM32_BK128, 3),
+    ),
+    (44, 4096, 1536): (
+        (1, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+        (2, W4A8ScheduleId.SLIDER_BM16_BK128, 3),
+        (16, W4A8ScheduleId.MASKED_SPLITK4_N32, 4),
+        (_INF_M, W4A8ScheduleId.SLIDER_BM32_BK128, 4),
+    ),
+    (22, 3072, 4096): (
+        (16, W4A8ScheduleId.MASKED_SPLITK4_N32, 4),
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 3),
+        (_INF_M, W4A8ScheduleId.SLIDER_BM64_8KB, 4),
+    ),
+    (22, 4096, 1536): (
+        (1, W4A8ScheduleId.SLIDER_BM16_BN128_BK128, 4),
+        (16, W4A8ScheduleId.SLIDER_BM16_BK128, 3),
+        (32, W4A8ScheduleId.SLIDER_BM32_BK128, 4),
+        (_INF_M, W4A8ScheduleId.SLIDER_BM64_8KB, 4),
+    ),
+    (11, 3072, 4096): (
+        (1, W4A8ScheduleId.MASKED_SPLITK4_N32, 4),
+        (32, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+        (_INF_M, W4A8ScheduleId.SLIDER_BM32_BK128, 4),
+    ),
+    (11, 4096, 1536): (
+        (1, W4A8ScheduleId.SLIDER_BM16_BN128_BK128, 4),
+        (32, W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0),
+        (64, W4A8ScheduleId.SLIDER_BM32_BK128, 4),
+        (_INF_M, W4A8ScheduleId.SLIDER_BM128_NW4_GN2, 4),
     ),
 }
 
