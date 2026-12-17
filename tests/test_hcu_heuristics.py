@@ -62,7 +62,11 @@ def test_hcu_workload_policy_partial_config(monkeypatch, kind, mode, experts, sh
 def test_hcu_heuristics_registry_and_capabilities():
     assert set(hcu_heuristics_map) == {"gfx936", "gfx938", "gfx946"}
     assert Gfx936Heuristics.supports_w4a8_n32(64, 4096, 4096)
-    assert not Gfx936Heuristics.supports_w4a8_n32(64, 384, 256)
+    # Compact linear W4A8 N32 opens N % 32 == 0 for MoE and N % 8 == 0 for Dense (K % 64 == 0).
+    assert Gfx936Heuristics.supports_w4a8_n32(64, 384, 256)
+    assert not Gfx936Heuristics.supports_w4a8_n32(64, 376, 256)
+    assert Gfx936Heuristics.supports_w4a8_n32(1, 376, 256, is_dense=True)
+    assert not Gfx936Heuristics.supports_w4a8_n32(1, 376, 96, is_dense=True)
     assert Gfx936Heuristics.supports_masked_w4a8_split_k(64, 4096, 4096)
     assert Gfx938Heuristics.use_fp8_mmac(dtypes.float8e4m3, dtypes.float8e4m3)
     assert Gfx946Heuristics.supports_scale_mmac
@@ -171,11 +175,11 @@ def test_generate_heuristics_configs_on_hcu(use_batch_invariant):
 
 def test_gfx936_and_gfx938_dense_and_persistent_ctas():
     for cls, cus in ((Gfx936Heuristics, 80), (Gfx938Heuristics, 64)):
-        # Small-M Dense selects DENSE_SPLITK4_N32
+        # Small-M Dense upgrades to pipelined W4A8 decode (40..56)
         sid_small, ctas_small = cls.select_w4a8_n32_schedule(
             gemm_type="dense", experts=1, n=4096, k=14336, rows=16, cu_count=cus
         )
-        assert sid_small == int(W4A8ScheduleId.DENSE_SPLITK4_N32)
+        assert 40 <= sid_small <= 56
         assert ctas_small == 0
 
         # Wide-N large-M Dense selects STATIC_BM128_NW4_GN4
@@ -424,15 +428,19 @@ def test_gfx938_w8a8_prefill_config_boundaries(monkeypatch, n, k, bounds):
 
 @pytest.mark.parametrize("n", [8, 280, 304, 352])
 def test_gfx938_w8a8_dense_n32_alignment(n):
-    supports = Gfx938Heuristics.supports_w8a8_n32
-    assert supports(1, n, 7168) and supports(0, n, 64)
-    assert not supports(1, n, 7168, is_fp8=True)
-    assert not supports(1, n, 7168, is_dense=False)
-    assert not supports(2, n, 7168)
-    assert not supports(1, n + 1, 7168)
-    assert not supports(1, n, 96)
-    assert not supports(1, 0, 7168)
-    assert not Gfx936Heuristics.supports_w8a8_n32(1, n, 7168)
+    supports_938 = Gfx938Heuristics.supports_w8a8_n32
+    supports_936 = Gfx936Heuristics.supports_w8a8_n32
+    assert supports_938(1, n, 7168) and supports_938(0, n, 64)
+    assert supports_938(1, n, 7168, is_fp8=True)
+    assert not supports_938(1, n, 7168, is_dense=False)
+    assert not supports_938(2, n, 7168)
+    assert not supports_938(1, n + 1, 7168)
+    assert not supports_938(1, n, 96)
+    assert not supports_938(1, 0, 7168)
+    # Dual-arch Stage 1: gfx936 opens dense N % 8 == 0 for INT8 while keeping FP8 gated.
+    assert supports_936(1, n, 7168) and supports_936(0, n, 64)
+    assert not supports_936(1, n, 7168, is_fp8=True)
+    assert not supports_936(1, n, 7168, is_dense=False)
 
 
 def test_gfx938_w8a8_dense_buckets_and_dispatch(monkeypatch):
@@ -467,12 +475,16 @@ def test_gfx938_w8a8_dense_buckets_and_dispatch(monkeypatch):
         args = dict(gemm_type="dense", experts=1, n=n, rows=m, cu_count=64)
         ctas = policy.resolve_w8a8_persistent_ctas(expected, **args)
         assert select(k=k, **args) == (expected, ctas)
-    args = dict(gemm_type="dense", experts=1, n=7168, k=8192, cu_count=64)
-    assert select(rows=49, valid_shape_m=8, **args)[0] < 40
-    assert select(gemm_type="dense", experts=1, n=280, k=7168, rows=80, cu_count=64)[0] == 8
-    assert select(rows=16, is_fp8=True, **args)[0] < 40
-    assert select(rows=16, bf16_output=False, **args)[0] < 40
-    assert Gfx936Heuristics.select_w8a8_n32_schedule(rows=16, **args)[0] < 40
+    args = dict(gemm_type="dense", experts=1, n=4096, k=8192, cu_count=64)
+    # Stage 1 extends pipelined dense decode to M <= 64, FP8, FP16, and gfx936; M > 64 exits decode.
+    assert 40 <= select(rows=49, valid_shape_m=8, **args)[0] <= 56
+    assert select(rows=65, valid_shape_m=8, **args)[0] < 40
+    assert select(gemm_type="dense", experts=1, n=7168, k=8192, rows=49, cu_count=64)[0] == 8
+    assert select(gemm_type="dense", experts=1, n=280, k=7168, rows=80, cu_count=64)[0] == 57
+    assert select(gemm_type="dense", experts=1, n=280, k=7168, rows=256, cu_count=64)[0] == 58
+    assert 40 <= select(rows=16, is_fp8=True, **args)[0] <= 56
+    assert 40 <= select(rows=16, bf16_output=False, **args)[0] <= 56
+    assert 40 <= Gfx936Heuristics.select_w8a8_n32_schedule(rows=16, gemm_type="dense", experts=1, n=7168, k=8192, cu_count=80)[0] <= 56
     assert all(sid < 40 for table in GFX938_W8A8_FP8_DENSE_TABLE.values() for _, sid, _ in table)
     for a, b, c in (
         (dtypes.int8, dtypes.uint8, dtypes.float16),
@@ -486,9 +498,9 @@ def test_gfx938_w8a8_dense_buckets_and_dispatch(monkeypatch):
 
 
 def test_gfx938_w8a8_decode_table_isolation():
-    assert set(GFX938_W8A8_DENSE_SCHEDULES) == set(range(40, 55))
+    assert set(GFX938_W8A8_DENSE_SCHEDULES) == set(range(40, 57))
     assert len(GFX938_W8A8_INT8_DECODE_TABLE) == 29
-    assert _DEFAULT_WORKSPACE_BYTES == 8 * 1024 * 1024
+    assert _DEFAULT_WORKSPACE_BYTES == 16 * 1024 * 1024
     assert w8a8_workspace_bytes(48, 7168, 53) == 5_505_024
     assert w8a8_workspace_bytes(48, 9216, 53) == 7_077_888
     select = Gfx938Heuristics.select_w8a8_n32_schedule
@@ -500,11 +512,17 @@ def test_gfx938_w8a8_decode_table_isolation():
             for m in range(previous_m + 1, upper + 1):
                 args = dict(gemm_type="dense", experts=1, n=n, k=k, rows=m, cu_count=64)
                 assert select(**args)[0] == sid
-                assert select(**args, is_fp8=True)[0] < 40
-                assert select(**args, bf16_output=False)[0] < 40
+                fp8_sid = select(**args, is_fp8=True)[0]
+                fp16_sid = select(**args, bf16_output=False)[0]
+                assert 40 <= fp8_sid <= 56
+                assert 40 <= fp16_sid <= 56
                 assert w8a8_workspace_bytes(m, n, sid) <= _DEFAULT_WORKSPACE_BYTES
+                assert w8a8_workspace_bytes(m, n, fp8_sid) <= _DEFAULT_WORKSPACE_BYTES
+                assert w8a8_workspace_bytes(m, n, fp16_sid) <= _DEFAULT_WORKSPACE_BYTES
             previous_m, previous_sid = upper, sid
-        assert select(gemm_type="dense", experts=1, n=n, k=k, rows=64, valid_shape_m=16)[0] < 40
+        assert 40 <= select(gemm_type="dense", experts=1, n=n, k=k, rows=64, valid_shape_m=16)[0] <= 56
+        m65 = select(gemm_type="dense", experts=1, n=n, k=k, rows=65, valid_shape_m=16)[0]
+        assert m65 < 40 if n % 256 == 0 else m65 == 57
 
 
 def test_gfx938_w8a8_shared_schedule_family(monkeypatch):
@@ -531,6 +549,7 @@ def test_gfx938_w8a8_shared_schedule_family(monkeypatch):
         (44, 64, 1, 1), (45, 64, 2, 1), (46, 64, 4, 1),
         (47, 32, 2, 4), (48, 32, 4, 7), (49, 32, 2, 7), (50, 32, 2, 8),
         (51, 128, 4, 1), (52, 256, 4, 1), (53, 128, 4, 4), (54, 128, 4, 8),
+        (55, 32, 2, 2), (56, 128, 4, 2),
     ],
 )
 def test_gfx938_w8a8_dense_schedule_resources(sid, bn, waves, splits, monkeypatch):
@@ -538,7 +557,7 @@ def test_gfx938_w8a8_dense_schedule_resources(sid, bn, waves, splits, monkeypatc
     panels = 2 if bn in (64, 256) else 1
     share_a = bn >= 128
     assert GFX938_W8A8_DENSE_SCHEDULES[schedule] == (panels, waves, splits)
-    for m in (1, 8, 16, 24, 32, 48):
+    for m in (1, 8, 16, 24, 32, 48, 64):
         tiles = (m + 15) // 16
         spec = _n32_schedule_spec(schedule, m, 280, 7168)
         assert spec.name == schedule.name.lower()
@@ -556,10 +575,13 @@ def test_gfx938_w8a8_dense_schedule_resources(sid, bn, waves, splits, monkeypatc
     select = Gfx938Heuristics.select_w8a8_n32_schedule.__wrapped__
     args = dict(gemm_type="dense", experts=1, n=7168, k=16384, cu_count=64)
     assert select(Gfx938Heuristics, rows=48, **args) == (sid, 0)
-    assert select(Gfx938Heuristics, rows=49, **args)[0] != sid
-    assert select(Gfx938Heuristics, rows=48, is_fp8=True, **args)[0] != sid
-    assert select(Gfx938Heuristics, rows=48, bf16_output=False, **args)[0] != sid
-    assert select(Gfx936Heuristics, rows=48, **args)[0] != sid
+    assert select(Gfx938Heuristics, rows=65, **args)[0] != sid
+    # Overrides must pass actual instantiation whitelist (gfx936 M=64 compiles only 41,42,51,53,56).
+    got_936_m64 = select(Gfx936Heuristics, rows=64, gemm_type="dense", experts=1, n=7168, k=16384, cu_count=80)
+    if sid in (41, 42, 51, 53, 56):
+        assert got_936_m64 == (sid, 0)
+    else:
+        assert got_936_m64[0] in (41, 42, 51, 53, 56)
 
 
 def test_w8a8_dual_arch_heuristics_and_fp8_gating():
@@ -809,3 +831,190 @@ def test_gfx936_projection_grid(m, groups, n, k, cus, expected):
         experts=groups, n=n, k=k, rows=m * groups, cu_count=cus,
     )
     assert schedule == expected
+
+
+def test_w16a16_dual_arch_heuristics_and_isolated_namespace():
+    from humming.ops.hip_w16a16 import W16A16ScheduleId
+
+    for cls, cus in ((Gfx936Heuristics, 80), (Gfx938Heuristics, 64)):
+        assert cls.supports_w16a16_n32(1, 280, 96)
+        assert cls.supports_w16a16_n32(70, 3072, 7168)
+        assert not cls.supports_w16a16_n32(1, 284, 96)
+        assert not cls.supports_w16a16_n32(1, 280, 48)
+
+        # Narrow N multi-M Split-K vs large prefill BN=512
+        sid_narrow, _ = cls.select_w16a16_n32_schedule(
+            gemm_type="dense", experts=1, n=1536, k=7168, rows=256, cu_count=cus,
+        )
+        assert sid_narrow == int(W16A16ScheduleId.DENSE_N128_S4)
+        sid_prefill, _ = cls.select_w16a16_n32_schedule(
+            gemm_type="dense", experts=1, n=28672, k=7168, rows=2048, cu_count=cus,
+        )
+        assert sid_prefill == int(W16A16ScheduleId.PREFILL_BM128_BN512_BK64_NW8_GN2)
+        sid_mid, _ = cls.select_w16a16_n32_schedule(
+            gemm_type="dense", experts=1, n=28672, k=7168, rows=512, cu_count=cus,
+        )
+        assert sid_mid == int(W16A16ScheduleId.PREFILL_BM128_BN256_BK64_NW8)
+        assert cls.resolve_w16a16_persistent_ctas(int(W16A16ScheduleId.SLIDER_ADAPT), cu_count=cus) == 3 * cus
+        assert cls.resolve_w16a16_persistent_ctas(int(W16A16ScheduleId.PREFILL_BM128_BN512_BK64_NW8_GN2), cu_count=cus) == 0
+
+
+def test_w4a8_stage1_calibrated_dense_and_linear_policies():
+    # gfx936 calibrated Dense decode & prefill
+    assert Gfx936Heuristics.select_w4a8_n32_schedule(
+        gemm_type="dense", experts=1, n=384, k=7168, rows=16, cu_count=80
+    ) == (int(W4A8ScheduleId.W8_DENSE_N32_W2_S8), 0)
+    assert Gfx936Heuristics.select_w4a8_n32_schedule(
+        gemm_type="dense", experts=1, n=7168, k=12288, rows=16, cu_count=80
+    ) == (int(W4A8ScheduleId.W8_DENSE_N32_W8), 0)
+    assert Gfx936Heuristics.select_w4a8_n32_schedule(
+        gemm_type="dense", experts=1, n=28672, k=7168, rows=16, cu_count=80
+    ) == (int(W4A8ScheduleId.W8_DENSE_N64_W2), 0)
+    assert Gfx936Heuristics.select_w4a8_n32_schedule(
+        gemm_type="dense", experts=1, n=6144, k=7168, rows=48, cu_count=80
+    ) == (int(W4A8ScheduleId.W8_DENSE_N128_S4), 0)
+    assert Gfx936Heuristics.select_w4a8_n32_schedule(
+        gemm_type="dense", experts=1, n=28672, k=7168, rows=48, cu_count=80
+    ) == (int(W4A8ScheduleId.W8_DENSE_N128), 0)
+    assert Gfx936Heuristics.select_w4a8_n32_schedule(
+        gemm_type="dense", experts=1, n=28672, k=7168, rows=128, cu_count=80
+    ) == (int(W4A8ScheduleId.STATIC_BM128_NW8_GN1), 0)
+    assert Gfx936Heuristics.select_w4a8_n32_schedule(
+        gemm_type="dense", experts=1, n=28672, k=7168, rows=512, cu_count=80
+    ) == (int(W4A8ScheduleId.STATIC_BM128_NW8_GN1_STREAM), 0)
+    # Linear MoE non-512 N routes cleanly to AUTO slider (0, 3*cus) and indexed slider (30, 3*cus)
+    assert Gfx936Heuristics.select_w4a8_n32_schedule(
+        gemm_type="grouped_masked", experts=32, n=768, k=7168, rows=32 * 16, valid_shape_m=32 * 8, cu_count=80
+    ) == (0, 240)
+    assert Gfx936Heuristics.select_w4a8_n32_schedule(
+        gemm_type="indexed", experts=32, n=768, k=7168, rows=256, block_size=64, cu_count=80
+    ) == (int(W4A8ScheduleId.INDEXED_SLIDER_NW4), 240)
+    # E32 N3072 K7168 contiguous m/e=64 stays on SLIDER_BM64_8KB
+    sid_c64, _ = Gfx936Heuristics.select_w4a8_n32_schedule(
+        gemm_type="grouped_contiguous", experts=32, n=3072, k=7168, rows=32 * 64, valid_shape_m=32 * 64, cu_count=80
+    )
+    assert sid_c64 == int(W4A8ScheduleId.SLIDER_BM64_8KB)
+
+
+def test_n32_dense_and_fp8_routing_invariants(monkeypatch):
+    """Verify compact FP8 isolation, dense physical-row invariance, descriptor spans, and bundled JIT lookup."""
+    from humming.jit import hip as hip_jit
+    from humming.ops.hip_w8a8 import _w8a8_a_span_ok
+    from humming.ops.hip_w16a16 import W16A16ScheduleId, _w16a16_a_span_ok
+
+    monkeypatch.setattr("humming.tune.hcu.current_device", None)
+
+    # Compact FP8 combinations (E4M3xE5M2, E5M2xE5M2) must stay on AUTO (0)
+    for a_dt, b_dt in ((dtypes.float8e4m3, dtypes.float8e5m2), (dtypes.float8e5m2, dtypes.float8e5m2)):
+        lc = LayerConfig(
+            shape_n=280, shape_k=7168, a_dtype=a_dt, b_dtype=b_dt, c_dtype=dtypes.bfloat16,
+            as_dtype=dtypes.float32, bs_dtype=dtypes.float32, hip_arch="gfx938",
+        )
+        for m in (16, 49, 128):
+            cfg = Gfx938Heuristics.get_config(lc, m, gemm_type=GemmType.DENSE)
+            assert cfg["hcu_w4a8_schedule"] == 0
+
+    # Dense scheduling and CTA resolution must depend only on physical rows, never valid_shape_m
+    for cls, cus in ((Gfx936Heuristics, 80), (Gfx938Heuristics, 64)):
+        base_w4 = cls.select_w4a8_n32_schedule(
+            gemm_type="dense", experts=1, n=4096, k=4096, rows=128, valid_shape_m=0, cu_count=cus,
+        )
+        assert cls.select_w4a8_n32_schedule(
+            gemm_type="dense", experts=1, n=4096, k=4096, rows=128, valid_shape_m=16, cu_count=cus,
+        ) == base_w4
+        assert not (40 <= base_w4[0] <= 56)
+
+        base_w8 = cls.select_w8a8_n32_schedule(
+            gemm_type="dense", experts=1, n=4608, k=5120, rows=128, valid_shape_m=0, cu_count=cus,
+        )
+        assert cls.select_w8a8_n32_schedule(
+            gemm_type="dense", experts=1, n=4608, k=5120, rows=128, valid_shape_m=16, cu_count=cus,
+        ) == base_w8
+        assert cls.resolve_w4a8_persistent_ctas(
+            16, gemm_type="dense", experts=1, n=4608, rows=128, valid_shape_m=0, cu_count=cus,
+        ) == cls.resolve_w4a8_persistent_ctas(
+            16, gemm_type="dense", experts=1, n=4608, rows=128, valid_shape_m=16, cu_count=cus,
+        )
+
+        base_w4a16 = cls.select_w4a16_n32_schedule(
+            gemm_type="dense", experts=1, n=4096, k=4096, group_size=128, rows=128, valid_shape_m=0, cu_count=cus,
+        )
+        assert cls.select_w4a16_n32_schedule(
+            gemm_type="dense", experts=1, n=4096, k=4096, group_size=128, rows=128, valid_shape_m=16, cu_count=cus,
+        ) == base_w4a16
+
+    # Legacy W8 dense workload_policy override must not bleed into W4A8 dense, and invalid IDs are ignored
+    monkeypatch.setattr("humming.tune.hcu.workload_schedule", lambda kind, *_: (48, 0) if kind == "dense" else None)
+    sid_w4_iso, _ = Gfx936Heuristics.select_w4a8_n32_schedule.__wrapped__(
+        Gfx936Heuristics, gemm_type="dense", experts=1, n=4096, k=4096, rows=16, cu_count=80,
+    )
+    assert sid_w4_iso != 48
+
+    for bad_sid, bad_ctas in ((39, 0), (30, 0), (24, 0), (16, 70000)):
+        monkeypatch.setattr(
+            "humming.tune.hcu.workload_schedule", lambda kind, *_, s=bad_sid, c=bad_ctas: (s, c) if kind == "dense" else None
+        )
+        sid_w8_guard, ctas_w8_guard = Gfx938Heuristics.select_w8a8_n32_schedule.__wrapped__(
+            Gfx938Heuristics, gemm_type="dense", experts=1, n=4096, k=4096, rows=16, cu_count=64,
+        )
+        assert (sid_w8_guard, ctas_w8_guard) != (bad_sid, bad_ctas)
+    # Historical alias 18 normalizes to enum member 17
+    monkeypatch.setattr("humming.tune.hcu.workload_schedule", lambda kind, *_: (18, 0) if kind == "dense" else None)
+    sid_alias, _ = Gfx938Heuristics.select_w8a8_n32_schedule.__wrapped__(
+        Gfx938Heuristics, gemm_type="dense", experts=1, n=4096, k=4096, rows=16, cu_count=64,
+    )
+    assert sid_alias == int(W4A8ScheduleId.SLIDER_BM128_NW8_GN2)
+
+    # W4A8 linear MoE reports hcu_w4a8_n32 family and true slider tile (BN=128, 256 threads)
+    lc_lin = _make_w4a8_layer(experts=32, n=768, k=7168, arch="gfx936")
+    dec = Gfx936Heuristics.get_tuning_decision(lc_lin, shape_m=32 * 24, gemm_type=GemmType.GROUPED_CONTIGUOUS)
+    assert dec.family == "hcu_w4a8_n32"
+    assert dec.selected.block_shape == (32, 128, 64)
+    assert dec.selected_analysis.num_threads == 256
+    assert dec.selected_analysis.smem_size == 4096
+
+    # W16A16 AUTO filters BK64 when K32 panel stride > 0x30000000
+    for cls, cus in ((Gfx936Heuristics, 80), (Gfx938Heuristics, 64)):
+        sid_wide, _ = cls.select_w16a16_n32_schedule(
+            gemm_type="dense", experts=1, n=12_582_920, k=256, rows=65, cu_count=cus,
+        )
+        assert sid_wide not in (
+            int(W16A16ScheduleId.PREFILL_BM128_BN128_BK64),
+            int(W16A16ScheduleId.PREFILL_BM128_BN256_BK64_NW8),
+            int(W16A16ScheduleId.PREFILL_BM128_BN512_BK64_NW8_GN0),
+            int(W16A16ScheduleId.PREFILL_BM128_BN512_BK64_NW8_GN2),
+        )
+
+    # Pure arithmetic A-descriptor span & packing K boundary checks (no giant allocations needed)
+    assert _w16a16_a_span_ok("grouped_strided", 1 * 512, 512, 2048)
+    assert not _w16a16_a_span_ok("grouped_strided", 128 * 1024, 1024, 16384)
+    assert not _w16a16_a_span_ok("dense", 128, 1, 9_437_184)
+    assert not _w16a16_a_span_ok("dense", 128, 1, 8_388_608)  # 128 * 8388608 * 2 == 0x80000000 > 0x7fffffff
+    assert _w16a16_a_span_ok("dense", 128, 1, 8_388_576)      # 128 * 8388576 * 2 == 0x7fffe000 <= 0x7fffffff
+    assert Gfx938Heuristics.supports_w16a16_n32(1, 256, 65535 * 32)
+    assert not Gfx938Heuristics.supports_w16a16_n32(1, 256, 65536 * 32)
+    assert not _w8a8_a_span_ok("dense", 128, 1, 33_554_432)
+    assert _w8a8_a_span_ok("dense", 128, 1, 4_194_240)
+    assert not _w8a8_a_span_ok("grouped_strided", 128 * 1024, 1024, 18432)
+
+    # Bundled HIP artifacts must resolve without invoking _select_compiler when no local compiler exists
+    import tempfile
+    from pathlib import Path
+
+    monkeypatch.setattr(hip_jit.shutil, "which", lambda _: None)
+    monkeypatch.setattr(
+        hip_jit, "_select_compiler", lambda *_: (_ for _ in ()).throw(AssertionError("should not invoke compiler")),
+    )
+    cands = hip_jit._bundled_flag_candidates("w16a16_n32", "gfx938")
+    assert ("-mllvm", "-support-768-vgprs=true", "-DHUMMING_TARGET_GFX938=1") in cands
+    assert ("-mllvm", "-enable-num-vgprs-768=true", "-DHUMMING_TARGET_GFX938=1") in cands
+    with tempfile.TemporaryDirectory() as td:
+        src_bytes = b"// dummy w16 source"
+        rel = hip_jit._artifact_relpath(
+            "w16a16_n32", src_bytes, "gfx938", ("-mllvm", "-support-768-vgprs=true", "-DHUMMING_TARGET_GFX938=1"),
+        )
+        fake_so = Path(td) / rel
+        fake_so.parent.mkdir(parents=True, exist_ok=True)
+        fake_so.write_bytes(b"ELF")
+        monkeypatch.setenv("HUMMING_HIP_KERNEL_DIR", td)
+        assert hip_jit._compile("w16a16_n32", src_bytes, "gfx938") == fake_so
