@@ -19,6 +19,9 @@ from humming.tune.hcu import (
 )
 from humming.utils.math import ceil_div
 
+# Includes split-K, prefill and explicit dense schedules.
+DENSE_INT8_BF16_SCALE_FIRST = True
+
 _FP8_E4M3 = torch.float8_e4m3fn
 _FP8_E5M2 = torch.float8_e5m2
 _FP8_DTYPES = (_FP8_E4M3, _FP8_E5M2)
