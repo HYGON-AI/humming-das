@@ -286,7 +286,21 @@ def build_hip(output_dir: str | Path | None, targets: tuple[str, ...]) -> Path:
     return dest
 
 
+def build_tune_configs(output_root: str | Path | None = None) -> dict:
+    """Compile HCU base/ + models/ tuning configs into Default Pool and Manifest."""
+    from humming.tune.hcu_config import build_defaults_and_manifest
+
+    src_cfg = ROOT / "humming" / "tune" / "configs"
+    dest_cfg = Path(output_root).resolve() if output_root is not None else src_cfg
+    built = build_defaults_and_manifest(src_cfg, write=(output_root is not None), output_root=dest_cfg)
+    if not built["ok"]:
+        details = "; ".join([*built["errors"], *(str(c) for c in built["conflicts"])])
+        raise RuntimeError(f"HCU tuning config compilation failed: {details}")
+    return built
+
+
 def build_native(output_dir: str | Path | None = None, hip_targets: tuple[str, ...] = ()) -> Path:
+    build_tune_configs(output_root=None)
     if torch.version.hip:
         return build_hip(output_dir, hip_targets)
     if hip_targets:

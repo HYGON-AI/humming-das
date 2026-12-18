@@ -25,3 +25,7 @@ venv/
 
 # setuptools_scm generated
 humming/_version.py
+
+# Derived HCU tuning artifacts (compiled in memory or during wheel build)
+/humming/tune/configs/manifest.json
+/humming/tune/configs/defaults/
