@@ -563,9 +563,12 @@ def _mixed_out(
     )
     if any(t is not None and (not t.is_contiguous() or t.device != inputs.device) for t in tensors):
         raise ValueError("GEMM tensors must be contiguous and on the same device")
+    explicit_sched = bool(tuning.get("hcu_explicit_schedule", True))
     if w4a16_n32:
         from humming.ops.hip_w4a16 import hip_w4a16_gemm
 
+        w4a16_sched = int(tuning.get("hcu_w4a8_schedule", 0) or 0) if explicit_sched else 0
+        w4a16_ctas = int(tuning.get("hcu_persistent_ctas", 0) or 0) if explicit_sched else 0
         hip_w4a16_gemm(
             inputs,
             weight,
@@ -582,15 +585,16 @@ def _mixed_out(
             output_dtype=outputs.dtype,
             weight_format="mmac",
             valid_shape_m=valid_shape_m,
-            schedule_id=int(tuning.get("hcu_w4a8_schedule", 0) or 0),
-            persistent_ctas=int(tuning.get("hcu_persistent_ctas", 0) or 0),
+            schedule_id=w4a16_sched,
+            persistent_ctas=w4a16_ctas,
         )
         return
     if w8a8_n32:
         from humming.ops.hip_w8a8 import _resolve_w8a8_fmt, _supports_dense_schedule, hip_w8a8_gemm
 
         b_torch = torch.int8 if w == dtypes.uint8 else dtypes.torch_dtype_map[w]
-        w8_sched = int(tuning.get("hcu_w4a8_schedule", 0) or 0)
+        w8_sched = int(tuning.get("hcu_w4a8_schedule", 0) or 0) if explicit_sched else 0
+        w8_ctas = int(tuning.get("hcu_persistent_ctas", 0) or 0) if explicit_sched else 0
         if mode == 0 and w8_sched >= 40:
             w8_arch = device_arch(inputs.device)
             w8_fmt = _resolve_w8a8_fmt(w8_arch, inputs.dtype, b_torch)
@@ -615,14 +619,15 @@ def _mixed_out(
             workspace=workspace,
             valid_shape_m=valid_shape_m,
             schedule_id=w8_sched,
-            persistent_ctas=int(tuning.get("hcu_persistent_ctas", 0) or 0),
+            persistent_ctas=w8_ctas,
         )
         return
     if use_w4a8_layout(c):
         from humming.ops.hip_w4a8 import hip_w4a8_gemm
 
         use_gate_lds = mode == 1 and tuning.get("use_gate_lds", False)
-        w4_sched = int(tuning.get("hcu_w4a8_schedule", 0) or 0)
+        w4_sched = int(tuning.get("hcu_w4a8_schedule", 0) or 0) if explicit_sched else 0
+        w4_ctas = int(tuning.get("hcu_persistent_ctas", 0) or 0) if explicit_sched else 0
         if mode == 0 and rows > 64 and 40 <= w4_sched <= 56:
             w4_sched = 0
         hip_w4a8_gemm(
@@ -643,7 +648,7 @@ def _mixed_out(
             use_gate_lds=use_gate_lds,
             valid_shape_m=valid_shape_m,
             schedule_id=w4_sched,
-            persistent_ctas=int(tuning.get("hcu_persistent_ctas", 0) or 0),
+            persistent_ctas=w4_ctas,
             workspace=workspace,
         )
         return

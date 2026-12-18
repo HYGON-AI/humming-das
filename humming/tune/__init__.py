@@ -112,6 +112,26 @@ def _apply_raster_group_m(config: dict, layer_config, gemm_type) -> None:
         pass
 
 
+def _get_hcu_config_cache_key() -> tuple:
+    from humming.tune.hcu_config import (
+        get_config_generation,
+        is_all_config_bypassed,
+        is_external_config_bypassed,
+        is_model_config_bypassed,
+    )
+
+    return (
+        get_config_generation(),
+        os.environ.get("HUMMING_TUNE_CONFIG", "").strip(),
+        os.environ.get("HUMMING_TUNE_MODEL", "").strip(),
+        os.environ.get("HUMMING_TUNE_STRICT", "").strip(),
+        os.environ.get("HUMMING_WORKLOAD_POLICY", "").strip(),
+        is_external_config_bypassed(),
+        is_model_config_bypassed(),
+        is_all_config_bypassed(),
+    )
+
+
 @functools.lru_cache(maxsize=1024)
 def _get_heuristics_config(
     layer_config: LayerConfig,
@@ -122,7 +142,9 @@ def _get_heuristics_config(
     gemm_type: str | GemmType | None = "dense",
     device_index: int = 0,
     is_heuristic_test: bool = False,
+    hcu_cache_key: tuple = (),
 ):
+    del is_heuristic_test, hcu_cache_key
     if gemm_type is None:
         if layer_config.num_experts:
             raise ValueError("gemm_type must be specified for MoE GEMM")
@@ -184,6 +206,11 @@ def get_heuristics_config(
         if isinstance(layer_config, dict):
             layer_config = LayerConfig(**layer_config)
         layer_config.check_device(device_index)
+        hcu_cache_key = (
+            _get_hcu_config_cache_key()
+            if (layer_config.hip_arch or getattr(torch.version, "hip", None))
+            else ()
+        )
         return _get_heuristics_config(
             layer_config,
             shape_m,
@@ -193,4 +220,5 @@ def get_heuristics_config(
             gemm_type,
             device_index,
             is_heuristic_test,
+            hcu_cache_key,
         )

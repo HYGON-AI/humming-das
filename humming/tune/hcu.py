@@ -6,6 +6,7 @@ import dataclasses
 from enum import IntEnum
 import functools
 import math
+import os
 
 from humming import dtypes
 from humming.config import GemmType, LayerConfig, WeightScaleType
@@ -2402,6 +2403,190 @@ def _normalize_gemm_type(gemm_type: str | GemmType | None, num_experts: int) -> 
     return GemmType.GROUPED_MASKED if num_experts else GemmType.DENSE
 
 
+def _hcu_schedule_cache(maxsize: int = 4096):
+    """Environment-, bypass-, and generation-aware schedule LRU cache."""
+
+    def decorator(fn):
+        @functools.lru_cache(maxsize=maxsize)
+        def _cached(
+            env_cfg: str,
+            env_mod: str,
+            env_strict: str,
+            env_wp: str,
+            gen: int,
+            byp_ext: bool,
+            byp_mod: bool,
+            byp_all: bool,
+            sup_obs: bool,
+            cls,
+            *args,
+            **kwargs,
+        ):
+            del env_cfg, env_mod, env_strict, env_wp, gen, byp_ext, byp_mod, byp_all, sup_obs
+            from humming.tune.hcu_config import get_last_decision_source, set_last_decision_source
+
+            set_last_decision_source("")
+            out = fn(cls, *args, **kwargs)
+            return out, get_last_decision_source()
+
+        @functools.wraps(fn)
+        def wrapper(cls, *args, **kwargs):
+            from humming.tune.hcu_config import (
+                get_config_generation,
+                is_all_config_bypassed,
+                is_external_config_bypassed,
+                is_model_config_bypassed,
+                is_observation_recording_suppressed,
+                set_last_decision_source,
+            )
+
+            out, src = _cached(
+                os.environ.get("HUMMING_TUNE_CONFIG", "").strip(),
+                os.environ.get("HUMMING_TUNE_MODEL", "").strip(),
+                os.environ.get("HUMMING_TUNE_STRICT", "").strip(),
+                os.environ.get("HUMMING_WORKLOAD_POLICY", "").strip(),
+                get_config_generation(),
+                is_external_config_bypassed(),
+                is_model_config_bypassed(),
+                is_all_config_bypassed(),
+                is_observation_recording_suppressed(),
+                cls,
+                *args,
+                **kwargs,
+            )
+            if src:
+                set_last_decision_source(src)
+            return out
+
+        wrapper.cache_clear = _cached.cache_clear  # type: ignore[attr-defined]
+        wrapper.cache_info = _cached.cache_info  # type: ignore[attr-defined]
+        return wrapper
+
+    return decorator
+
+
+def _has_explicit_tune_selector() -> bool:
+    from humming.tune.hcu_config import (
+        is_all_config_bypassed,
+        is_external_config_bypassed,
+        is_model_config_bypassed,
+    )
+
+    if is_all_config_bypassed():
+        return False
+    has_ext = bool(os.environ.get("HUMMING_TUNE_CONFIG", "").strip()) and not is_external_config_bypassed()
+    has_mod = bool(os.environ.get("HUMMING_TUNE_MODEL", "").strip()) and not is_model_config_bypassed()
+    return has_ext or has_mod
+
+
+def _has_legacy_workload_policy() -> bool:
+    from humming.tune.hcu_config import is_all_config_bypassed
+
+    # Strictly isolate legacy HUMMING_WORKLOAD_POLICY when modern HUMMING_TUNE_* selectors or bypass are active.
+    return not is_all_config_bypassed() and not _has_explicit_tune_selector()
+
+
+def _lookup_hcu_config_schedule(
+    *,
+    family: str,
+    arch: str,
+    num_cu: int,
+    gemm_type: str,
+    experts: int,
+    n: int,
+    k: int,
+    rows: int,
+    valid_shape_m: int,
+    group_size: int = 0,
+    block_size: int = 1,
+    out_dtype: str = "bfloat16",
+    is_compact_fp8: bool = False,
+    include_builtin_layers: bool = True,
+) -> tuple[int, int] | None:
+    if arch not in ("gfx936", "gfx938"):
+        return None
+    from humming.tune.hcu_config import (
+        effective_m_for_policy,
+        get_config_manager,
+        is_all_config_bypassed,
+        is_observation_recording_suppressed,
+        resolve_ctas_for_lookup,
+        set_last_decision_source,
+    )
+
+    if is_all_config_bypassed():
+        return None
+
+    eff_e = 1 if gemm_type == "dense" else max(1, experts)
+    m_eval = effective_m_for_policy(gemm_type, eff_e, rows, valid_shape_m)
+    mgr = get_config_manager()
+    res = mgr.lookup(
+        family=family,
+        arch=arch,
+        num_cu=num_cu,
+        mode=gemm_type,
+        experts=eff_e,
+        n=n,
+        k=k,
+        m=m_eval,
+        group_size=group_size if family == "w4a16_bf16" else 0,
+        block_size=block_size if gemm_type == "indexed" else 0,
+        out_dtype=out_dtype,
+        is_compact_fp8=is_compact_fp8,
+        record_observation=not is_observation_recording_suppressed(),
+        include_builtin_layers=include_builtin_layers,
+    )
+    if res is None:
+        return None
+    set_last_decision_source("external" if res.source.startswith("external") else res.source)
+    ctas = resolve_ctas_for_lookup(
+        family=family,
+        res=res,
+        cu_count=num_cu,
+        mode=gemm_type,
+        experts=eff_e,
+        n=n,
+        m_per_expert=m_eval,
+        arch=arch,
+    )
+    return int(res.schedule_id), int(ctas)
+
+
+def _record_analytical_fallback(
+    *,
+    family: str,
+    arch: str,
+    gemm_type: str,
+    experts: int,
+    n: int,
+    k: int,
+    group_size: int = 0,
+    block_size: int = 1,
+) -> None:
+    if arch not in ("gfx936", "gfx938"):
+        return
+    from humming.tune.hcu_config import (
+        get_config_manager,
+        is_observation_recording_suppressed,
+        make_shape_key,
+        set_last_decision_source,
+    )
+
+    set_last_decision_source("analytical")
+    if not is_observation_recording_suppressed():
+        eff_e = 1 if gemm_type == "dense" else max(1, experts)
+        sk = make_shape_key(
+            family,
+            gemm_type,
+            eff_e,
+            n,
+            k,
+            group_size=group_size if family == "w4a16_bf16" else 0,
+            block_size=block_size if gemm_type == "indexed" else 0,
+        )
+        get_config_manager().record_applied(arch, family, gemm_type, sk, eff_e, n, k, "analytical")
+
+
 def _is_w4a8_n32_candidate(layer_config: LayerConfig) -> bool:
     return (
         layer_config.a_dtype == dtypes.int8
@@ -2764,7 +2949,7 @@ class HCUHeuristics(DeviceHeuristics):
         return W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0
 
     @classmethod
-    @functools.lru_cache(maxsize=4096)
+    @_hcu_schedule_cache(maxsize=4096)
     def select_w4a8_n32_schedule(
         cls,
         *,
@@ -2776,6 +2961,7 @@ class HCUHeuristics(DeviceHeuristics):
         valid_shape_m: int = 0,
         block_size: int = 1,
         cu_count: int = 80,
+        out_dtype: str = "bfloat16",
     ) -> tuple[int, int]:
         """Select ``(schedule_id, persistent_ctas)`` for HCU N32 W4A8 kernels."""
         is_dense = gemm_type == "dense"
@@ -2784,12 +2970,59 @@ class HCUHeuristics(DeviceHeuristics):
 
         cu_count = max(1, cu_count or cls.default_cu_count)
         macro_panel = n % 512 == 0 and k % 256 == 0
-        if not is_dense:
+        unknown_masked_m = gemm_type == "grouped_masked" and valid_shape_m <= 0
+        if _has_explicit_tune_selector():
+            cfg_hit = _lookup_hcu_config_schedule(
+                family="w4a8_int8",
+                arch=cls.hip_arch,
+                num_cu=cu_count,
+                gemm_type=gemm_type,
+                experts=experts,
+                n=n,
+                k=k,
+                rows=rows,
+                valid_shape_m=valid_shape_m,
+                block_size=block_size,
+                out_dtype=out_dtype,
+                include_builtin_layers=not unknown_masked_m,
+            )
+            if cfg_hit is not None:
+                return cfg_hit
+        if not is_dense and _has_legacy_workload_policy():
             tuned = workload_schedule(
                 "moe", cls.hip_arch, gemm_type, experts, n, k, rows, valid_shape_m, cu_count,
             )
             if tuned is not None:
+                from humming.tune.hcu_config import set_last_decision_source
+
+                set_last_decision_source("legacy_workload_policy")
                 return tuned
+        if not unknown_masked_m:
+            pool_hit = _lookup_hcu_config_schedule(
+                family="w4a8_int8",
+                arch=cls.hip_arch,
+                num_cu=cu_count,
+                gemm_type=gemm_type,
+                experts=experts,
+                n=n,
+                k=k,
+                rows=rows,
+                valid_shape_m=valid_shape_m,
+                block_size=block_size,
+                out_dtype=out_dtype,
+                include_builtin_layers=True,
+            )
+            if pool_hit is not None:
+                return pool_hit
+        _record_analytical_fallback(
+            family="w4a8_int8",
+            arch=cls.hip_arch,
+            gemm_type=gemm_type,
+            experts=experts,
+            n=n,
+            k=k,
+            block_size=block_size,
+        )
         if is_dense:
             if 0 < rows <= 64 or not macro_panel:
                 return int(_w4a8_dense_schedule(cls.hip_arch, rows, n, k, cu_count, macro_panel)), 0
@@ -3031,7 +3264,7 @@ class HCUHeuristics(DeviceHeuristics):
         return sched_id, _clamp_persistent_ctas(sched_id, ctas_per_cu, cu_count, eff_e, n, m_per_expert)
 
     @classmethod
-    @functools.lru_cache(maxsize=4096)
+    @_hcu_schedule_cache(maxsize=4096)
     def select_w8a8_n32_schedule(
         cls,
         *,
@@ -3060,21 +3293,82 @@ class HCUHeuristics(DeviceHeuristics):
             if gemm_type in ("grouped_masked", "grouped_contiguous"):
                 return int(W8A8ScheduleId.AUTO), 3 * cu_count
             return int(W8A8ScheduleId.AUTO), 0
+
+        w8_family = "w8a8_fp8" if is_fp8 else "w8a8_int8"
+        w8_out_dtype = "bfloat16" if bf16_output else "float16"
+        unknown_masked_m = gemm_type == "grouped_masked" and valid_shape_m <= 0
+        if _has_explicit_tune_selector():
+            cfg_hit = _lookup_hcu_config_schedule(
+                family=w8_family,
+                arch=cls.hip_arch,
+                num_cu=cu_count,
+                gemm_type=gemm_type,
+                experts=experts,
+                n=n,
+                k=k,
+                rows=rows,
+                valid_shape_m=valid_shape_m,
+                block_size=block_size,
+                out_dtype=w8_out_dtype,
+                is_compact_fp8=is_compact_fp8,
+                include_builtin_layers=not unknown_masked_m,
+            )
+            if cfg_hit is not None:
+                return cfg_hit
+        if _has_legacy_workload_policy():
+            if dense and bf16_output and not is_fp8 and experts in (0, 1):
+                tuned = workload_schedule("dense", cls.hip_arch, gemm_type, experts, n, k, rows, 0, cu_count)
+                if tuned is not None:
+                    norm = _w8a8_dense_override_legal(
+                        cls.hip_arch, is_fp8, bf16_output, rows, n, k, tuned[0], tuned[1],
+                    )
+                    if norm is not None:
+                        from humming.tune.hcu_config import set_last_decision_source
+
+                        set_last_decision_source("legacy_workload_policy")
+                        return norm
+            elif not dense:
+                tuned = workload_schedule(
+                    "moe", cls.hip_arch, gemm_type, experts, n, k, rows, valid_shape_m, cu_count,
+                )
+                if tuned is not None:
+                    from humming.tune.hcu_config import set_last_decision_source
+
+                    set_last_decision_source("legacy_workload_policy")
+                    return tuned
+        if not unknown_masked_m:
+            pool_hit = _lookup_hcu_config_schedule(
+                family=w8_family,
+                arch=cls.hip_arch,
+                num_cu=cu_count,
+                gemm_type=gemm_type,
+                experts=experts,
+                n=n,
+                k=k,
+                rows=rows,
+                valid_shape_m=valid_shape_m,
+                block_size=block_size,
+                out_dtype=w8_out_dtype,
+                is_compact_fp8=is_compact_fp8,
+                include_builtin_layers=True,
+            )
+            if pool_hit is not None:
+                return pool_hit
+        _record_analytical_fallback(
+            family=w8_family,
+            arch=cls.hip_arch,
+            gemm_type=gemm_type,
+            experts=experts,
+            n=n,
+            k=k,
+            block_size=block_size,
+        )
         strided = gemm_type == "grouped_strided"
         projection = cls.hip_arch == "gfx936" and bf16_output and not is_fp8
         if dense:
             if cls.hip_arch == "gfx938" and experts in (0, 1):
                 if bf16_output and not is_fp8:
                     decode = 0 < rows <= 48
-                    tuned = workload_schedule(
-                        "dense", cls.hip_arch, gemm_type, experts, n, k, rows, 0, cu_count
-                    )
-                    if tuned is not None:
-                        norm = _w8a8_dense_override_legal(
-                            cls.hip_arch, is_fp8, bf16_output, rows, n, k, tuned[0], tuned[1],
-                        )
-                        if norm is not None:
-                            return norm
                     if decode:
                         buckets = GFX938_W8A8_INT8_DENSE_TABLE.get((n, k))
                         if buckets is None:
@@ -3096,16 +3390,6 @@ class HCUHeuristics(DeviceHeuristics):
                         else W8A8ScheduleId.W8_DENSE_PREFILL_BM128_BN128
                     ), 0
             elif cls.hip_arch == "gfx936" and not is_fp8 and experts in (0, 1):
-                if bf16_output:
-                    tuned = workload_schedule(
-                        "dense", cls.hip_arch, gemm_type, experts, n, k, rows, 0, cu_count
-                    )
-                    if tuned is not None:
-                        norm = _w8a8_dense_override_legal(
-                            cls.hip_arch, is_fp8, bf16_output, rows, n, k, tuned[0], tuned[1],
-                        )
-                        if norm is not None:
-                            return norm
                 in_legacy_proj = bf16_output and (n, k) in _GFX936_W8_DENSE
                 in_short_k_proj = (
                     bf16_output
@@ -3338,7 +3622,7 @@ class HCUHeuristics(DeviceHeuristics):
         return sched_id, _clamp_w4a16_persistent_ctas(sched_id, ctas_per_cu, cu_count, eff_e, n, m_per_expert)
 
     @classmethod
-    @functools.lru_cache(maxsize=4096)
+    @_hcu_schedule_cache(maxsize=4096)
     def select_w4a16_n32_schedule(
         cls,
         *,
@@ -3351,12 +3635,60 @@ class HCUHeuristics(DeviceHeuristics):
         valid_shape_m: int = 0,
         block_size: int = 1,
         cu_count: int = 80,
+        out_dtype: str = "bfloat16",
     ) -> tuple[int, int]:
         """Select ``(schedule_id, persistent_ctas)`` for HCU N32 W4A16 kernels."""
         if not cls.supports_w4a16_n32(experts, n, k, group_size=group_size):
             return int(W4A16ScheduleId.AUTO), 0
 
         cu_count = max(1, cu_count or cls.default_cu_count)
+        unknown_masked_m = gemm_type == "grouped_masked" and valid_shape_m <= 0
+        if _has_explicit_tune_selector():
+            cfg_hit = _lookup_hcu_config_schedule(
+                family="w4a16_bf16",
+                arch=cls.hip_arch,
+                num_cu=cu_count,
+                gemm_type=gemm_type,
+                experts=experts,
+                n=n,
+                k=k,
+                rows=rows,
+                valid_shape_m=valid_shape_m,
+                group_size=group_size,
+                block_size=block_size,
+                out_dtype=out_dtype,
+                include_builtin_layers=not unknown_masked_m,
+            )
+            if cfg_hit is not None:
+                return cfg_hit
+        if not unknown_masked_m:
+            pool_hit = _lookup_hcu_config_schedule(
+                family="w4a16_bf16",
+                arch=cls.hip_arch,
+                num_cu=cu_count,
+                gemm_type=gemm_type,
+                experts=experts,
+                n=n,
+                k=k,
+                rows=rows,
+                valid_shape_m=valid_shape_m,
+                group_size=group_size,
+                block_size=block_size,
+                out_dtype=out_dtype,
+                include_builtin_layers=True,
+            )
+            if pool_hit is not None:
+                return pool_hit
+        _record_analytical_fallback(
+            family="w4a16_bf16",
+            arch=cls.hip_arch,
+            gemm_type=gemm_type,
+            experts=experts,
+            n=n,
+            k=k,
+            group_size=group_size,
+            block_size=block_size,
+        )
         if gemm_type == "indexed":
             sched_id, ctas = cls._lookup_w4a16_indexed_policy(experts, n, k, rows, block_size, cu_count)
             return int(sched_id), ctas
@@ -3392,7 +3724,7 @@ class HCUHeuristics(DeviceHeuristics):
         return int(sched_id), persistent_ctas
 
     @classmethod
-    @functools.lru_cache(maxsize=4096)
+    @_hcu_schedule_cache(maxsize=4096)
     def select_w16a16_n32_schedule(
         cls,
         *,
@@ -3405,13 +3737,64 @@ class HCUHeuristics(DeviceHeuristics):
         block_size: int = 1,
         cu_count: int = 80,
         ws_bytes: int = 16 * 1024 * 1024,
+        out_dtype: str = "bfloat16",
     ) -> tuple[int, int]:
         """Select ``(W16A16ScheduleId, persistent_ctas)`` in W16A16's isolated namespace."""
-        from humming.ops.hip_w16a16 import W16A16ScheduleId, _select_analytical_w16a16_schedule
+        from humming.ops.hip_w16a16 import (
+            W16A16ScheduleId,
+            _select_analytical_w16a16_schedule,
+            w16a16_workspace_bytes,
+        )
 
         if not cls.supports_w16a16_n32(max(1, experts), n, k):
             return int(W16A16ScheduleId.AUTO), 0
         cus = max(1, cu_count or cls.default_cu_count)
+        unknown_masked_m = gemm_type == "grouped_masked" and valid_shape_m <= 0
+        groups_ws = 1 if gemm_type == "dense" else (max(1, experts) if gemm_type in ("batched", "grouped_strided") else 1)
+        m_ws = rows if gemm_type == "dense" else (rows // max(1, experts) if gemm_type in ("batched", "grouped_strided") else rows)
+        if _has_explicit_tune_selector():
+            cfg_hit = _lookup_hcu_config_schedule(
+                family="w16a16",
+                arch=cls.hip_arch,
+                num_cu=cus,
+                gemm_type=gemm_type,
+                experts=max(1, experts),
+                n=n,
+                k=k,
+                rows=rows,
+                valid_shape_m=valid_shape_m,
+                block_size=block_size,
+                out_dtype=out_dtype,
+                include_builtin_layers=not unknown_masked_m,
+            )
+            if cfg_hit is not None and w16a16_workspace_bytes(m_ws, n, cfg_hit[0], groups_ws) <= ws_bytes:
+                return cfg_hit
+        if not unknown_masked_m:
+            pool_hit = _lookup_hcu_config_schedule(
+                family="w16a16",
+                arch=cls.hip_arch,
+                num_cu=cus,
+                gemm_type=gemm_type,
+                experts=max(1, experts),
+                n=n,
+                k=k,
+                rows=rows,
+                valid_shape_m=valid_shape_m,
+                block_size=block_size,
+                out_dtype=out_dtype,
+                include_builtin_layers=True,
+            )
+            if pool_hit is not None and w16a16_workspace_bytes(m_ws, n, pool_hit[0], groups_ws) <= ws_bytes:
+                return pool_hit
+        _record_analytical_fallback(
+            family="w16a16",
+            arch=cls.hip_arch,
+            gemm_type=gemm_type,
+            experts=max(1, experts),
+            n=n,
+            k=k,
+            block_size=block_size,
+        )
         return _select_analytical_w16a16_schedule(
             arch=cls.hip_arch,
             gemm_type=gemm_type,
@@ -3506,7 +3889,45 @@ class HCUHeuristics(DeviceHeuristics):
                 raw_bounds.extend(m * experts for m, _, _ in buckets if m < _INF_M)
         if limit > 0:
             raw_bounds.append(limit)
-        return sorted({b for b in raw_bounds if b > 0})
+        from humming.tune.hcu_config import get_config_manager, is_all_config_bypassed
+
+        if (
+            cls.hip_arch in ("gfx936", "gfx938")
+            and gemm_type != GemmType.INDEXED
+            and not is_all_config_bypassed()
+        ):
+
+            fam = (
+                ("w8a8_fp8" if w8_fp8 else "w8a8_int8")
+                if is_w8
+                else ("w4a16_bf16" if is_w4a16 else "w4a8_int8")
+            )
+            out_dt = (
+                "bfloat16"
+                if layer_config.c_dtype == dtypes.bfloat16
+                else ("float16" if layer_config.c_dtype == dtypes.float16 else "float32")
+            )
+            cus = cls.get_device_profile(include_grid_size=True).num_sms or cls.default_cu_count
+            mult = 1 if gemm_type == GemmType.DENSE else experts
+            pols = get_config_manager().get_active_shape_policies(
+                family=fam,
+                arch=cls.hip_arch,
+                num_cu=cus,
+                mode=gemm_type.value,
+                experts=1 if gemm_type == GemmType.DENSE else experts,
+                n=n,
+                k=k,
+                group_size=(layer_config.weight_scale_group_size or 0) if is_w4a16 else 0,
+            )
+            for pol in pols:
+                for r in pol.ranges:
+                    if r.out_dtype and r.out_dtype != out_dt:
+                        continue
+                    if r.m_min > 1:
+                        raw_bounds.append((r.m_min - 1) * mult)
+                    if r.m_max is not None and r.m_max < _INF_M:
+                        raw_bounds.append(r.m_max * mult)
+        return sorted({b for b in raw_bounds if 0 < b < _INF_M})
 
     @classmethod
     def get_base_config(
@@ -3607,6 +4028,7 @@ class HCUHeuristics(DeviceHeuristics):
                     valid_shape_m=effective_m,
                     block_size=block_size,
                     cu_count=cus,
+                    out_dtype="float16" if layer_config.c_dtype == dtypes.float16 else "bfloat16",
                 )
             else:
                 sched_id, persistent_ctas = cls.select_w4a8_n32_schedule(
@@ -3618,6 +4040,7 @@ class HCUHeuristics(DeviceHeuristics):
                     valid_shape_m=effective_m,
                     block_size=block_size,
                     cu_count=cus,
+                    out_dtype="float16" if layer_config.c_dtype == dtypes.float16 else "bfloat16",
                 )
             spec = _n32_schedule_spec(W4A8ScheduleId(sched_id), effective_m, n, k)
             if (
@@ -3690,26 +4113,29 @@ class HCUHeuristics(DeviceHeuristics):
         use_m_major_input_scale: bool = False,
         **options,
     ) -> list[tuple[int, int, dict]]:
+        from humming.tune.hcu_config import suppress_observation_recording
+
         resolved_gemm = _normalize_gemm_type(gemm_type, layer_config.num_experts or 0)
-        boundaries = cls._m_bucket_boundaries(layer_config, resolved_gemm)
-        points = [0, *boundaries, _INF_M]
-        merged: list[tuple[int, int, dict]] = []
-        for low, high in zip(points[:-1], points[1:], strict=True):
-            probe_m = low + 1 if high == _INF_M else high
-            cfg = cls.get_config(
-                layer_config,
-                probe_m,
-                use_f16_accum=use_f16_accum,
-                use_batch_invariant=use_batch_invariant,
-                gemm_type=gemm_type,
-                use_m_major_input_scale=use_m_major_input_scale,
-                **options,
-            )
-            if merged and merged[-1][2] == cfg:
-                prev_low, _, prev_cfg = merged[-1]
-                merged[-1] = (prev_low, high, prev_cfg)
-            else:
-                merged.append((low, high, cfg))
+        with suppress_observation_recording():
+            boundaries = cls._m_bucket_boundaries(layer_config, resolved_gemm)
+            points = [0, *boundaries, _INF_M]
+            merged: list[tuple[int, int, dict]] = []
+            for low, high in zip(points[:-1], points[1:], strict=True):
+                probe_m = low + 1 if high == _INF_M else high
+                cfg = cls.get_config(
+                    layer_config,
+                    probe_m,
+                    use_f16_accum=use_f16_accum,
+                    use_batch_invariant=use_batch_invariant,
+                    gemm_type=gemm_type,
+                    use_m_major_input_scale=use_m_major_input_scale,
+                    **options,
+                )
+                if merged and merged[-1][2] == cfg:
+                    prev_low, _, prev_cfg = merged[-1]
+                    merged[-1] = (prev_low, high, prev_cfg)
+                else:
+                    merged.append((low, high, cfg))
         return merged
 
     @classmethod

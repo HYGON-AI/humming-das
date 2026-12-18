@@ -14,6 +14,8 @@ from torch._subclasses.fake_tensor import FakeTensor
 
 from humming.jit.hip import device_arch, device_cu_count, launch
 from humming.ops.utils import register_op
+from humming.tune.hcu_config import get_last_decision_source
+from humming.tune.recorder import is_recording_enabled, record_hcu_workload
 from humming.utils.math import ceil_div
 
 _W16_DTYPES = (torch.bfloat16, torch.float16)
@@ -913,6 +915,9 @@ def hip_w16a16_gemm(
     resolved_ctas = persistent_ctas
     from humming.tune.hcu import hcu_heuristics_map
 
+    out_dt_str = (
+        "bfloat16" if output_dtype == torch.bfloat16 else ("float16" if output_dtype == torch.float16 else "float32")
+    )
     policy = hcu_heuristics_map.get(arch)
     if resolved_schedule == 0:
         avail_ws_bytes = (
@@ -931,6 +936,7 @@ def hip_w16a16_gemm(
                 block_size=block_size or 1,
                 cu_count=cu_cnt,
                 ws_bytes=avail_ws_bytes,
+                out_dtype=out_dt_str,
             )
         else:
             resolved_schedule, auto_ctas = _select_analytical_w16a16_schedule(
@@ -1000,6 +1006,29 @@ def hip_w16a16_gemm(
         packed_mode |= (resolved_ctas & 0xFFFF) << 12
 
     out_mode = 0 if output_dtype == torch.bfloat16 else (1 if output_dtype == torch.float16 else 2)
+    if is_recording_enabled():
+        in_dt_str = "float16" if inputs.dtype == torch.float16 else "bfloat16"
+        record_hcu_workload(
+            family="w16a16",
+            arch=arch,
+            num_cu=cu_cnt,
+            gemm_type=gemm_type,
+            experts=experts,
+            n=n,
+            k=k,
+            rows=rows,
+            valid_shape_m=valid_shape_m,
+            a_dtype=in_dt_str,
+            b_dtype=in_dt_str,
+            out_dtype=out_dt_str,
+            block_size=block_size or 0,
+            top_k=top_k,
+            expert_layout=expert_layout,
+            capturing=capturing,
+            selected_schedule=int(resolved_schedule),
+            selected_ctas=int(resolved_ctas),
+            source="explicit" if schedule_id else (get_last_decision_source() or "analytical"),
+        )
     launch(
         "w16a16_n32",
         "humming_gemm_w16a16_n32",

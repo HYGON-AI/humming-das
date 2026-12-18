@@ -1,0 +1,645 @@
+{
+  "schema_version": 1,
+  "schedule_version": 1,
+  "name": "glm-5_gfx936_80cu",
+  "target": {
+    "arch": "gfx936",
+    "num_cu": 80
+  },
+  "meta": {
+    "kind": "model",
+    "model": "glm-5",
+    "aliases": [
+      "glm",
+      "glm5",
+      "glm-5.0",
+      "glm-5.1",
+      "glm-5.2",
+      "glm-5.3",
+      "glm-5.*"
+    ],
+    "deployments": [
+      "MoE: EP4/EP8/EP16/EP32 W4A8 (E_local=72/64/36/18/9, K=7168)",
+      "Dense: TP1/TP2/TP4/TP8 W8A8 Linear & Attention/Shared-MoE (K=7168/1536)"
+    ],
+    "precisions": [
+      "w4a8_int8"
+    ],
+    "family_abi": {
+      "w4a8_int8": 1
+    },
+    "kernel_fingerprint": {
+      "w4a8_int8": "5e296382b6b3"
+    },
+    "tuning": {
+      "status": "calibrated",
+      "preset": "calibrated",
+      "verified_workloads": 20,
+      "source_sha": {
+        "w4a8_int8": "5e296382b6b3"
+      }
+    }
+  },
+  "policies": {
+    "w4a8_int8": {
+      "grouped_contiguous": {
+        "64:2048:7168": {
+          "m_min": 1,
+          "ctas_mode": "per_cu",
+          "buckets": [
+            [
+              16,
+              "slider_bm16_bk128",
+              2
+            ],
+            [
+              64,
+              "slider_bm32_bk128",
+              3
+            ],
+            [
+              160,
+              "slider_bm128_nw4_gn2",
+              4
+            ],
+            [
+              null,
+              "static_bm128_nw8_gn1",
+              0
+            ]
+          ]
+        },
+        "64:7168:2048": {
+          "m_min": 1,
+          "ctas_mode": "per_cu",
+          "buckets": [
+            [
+              16,
+              "slider_bm16_bk128",
+              2
+            ],
+            [
+              32,
+              "slider_bm32_bk128",
+              2
+            ],
+            [
+              64,
+              "slider_bm64_8kb",
+              2
+            ],
+            [
+              160,
+              "static_bm128_nw4_gn2_stream",
+              0
+            ],
+            [
+              null,
+              "static_bm128_nw4_gn1",
+              0
+            ]
+          ]
+        },
+        "9:6144:7168": {
+          "m_min": 1,
+          "ctas_mode": "per_cu",
+          "buckets": [
+            [
+              16,
+              "slider_bm16_bk128",
+              2
+            ],
+            [
+              32,
+              "slider_bm32_bk128",
+              2
+            ],
+            [
+              48,
+              "slider_bm64_8kb",
+              2
+            ],
+            [
+              64,
+              "slider_bm64_8kb",
+              2
+            ],
+            [
+              128,
+              "slider_bm128_nw4_gn2",
+              3
+            ],
+            [
+              null,
+              "static_bm128_nw8_gn1",
+              0
+            ]
+          ]
+        },
+        "9:7168:3072": {
+          "m_min": 1,
+          "ctas_mode": "per_cu",
+          "buckets": [
+            [
+              16,
+              "slider_bm16_bk128",
+              2
+            ],
+            [
+              32,
+              "slider_bm32_bk128",
+              2
+            ],
+            [
+              48,
+              "slider_bm64_8kb",
+              2
+            ],
+            [
+              64,
+              "slider_bm64_8kb",
+              2
+            ],
+            [
+              128,
+              "slider_bm128_nw4_gn2",
+              3
+            ],
+            [
+              383,
+              "static_bm128_nw4_gn1",
+              0
+            ],
+            [
+              null,
+              "static_bm128_nw4_gn2",
+              0
+            ]
+          ]
+        },
+        "18:6144:7168": {
+          "m_min": 1,
+          "ctas_mode": "per_cu",
+          "buckets": [
+            [
+              16,
+              "slider_bm16_bk128",
+              2
+            ],
+            [
+              32,
+              "slider_bm32_bk128",
+              2
+            ],
+            [
+              48,
+              "slider_bm64_8kb",
+              2
+            ],
+            [
+              64,
+              "slider_bm64_8kb",
+              2
+            ],
+            [
+              128,
+              "slider_bm128_nw4_gn2",
+              3
+            ],
+            [
+              null,
+              "static_bm128_nw8_gn1",
+              0
+            ]
+          ]
+        },
+        "18:7168:3072": {
+          "m_min": 1,
+          "ctas_mode": "per_cu",
+          "buckets": [
+            [
+              16,
+              "slider_bm16_bk128",
+              2
+            ],
+            [
+              32,
+              "slider_bm32_bk128",
+              2
+            ],
+            [
+              48,
+              "slider_bm64_8kb",
+              2
+            ],
+            [
+              64,
+              "slider_bm64_8kb",
+              2
+            ],
+            [
+              128,
+              "slider_bm128_nw4_gn2",
+              3
+            ],
+            [
+              383,
+              "static_bm128_nw4_gn1",
+              0
+            ],
+            [
+              null,
+              "static_bm128_nw4_gn2",
+              0
+            ]
+          ]
+        },
+        "36:6144:7168": {
+          "m_min": 1,
+          "ctas_mode": "per_cu",
+          "buckets": [
+            [
+              16,
+              "slider_bm16_bk128",
+              2
+            ],
+            [
+              32,
+              "slider_bm32_bk128",
+              2
+            ],
+            [
+              48,
+              "slider_bm64_8kb",
+              2
+            ],
+            [
+              64,
+              "slider_bm64_8kb",
+              2
+            ],
+            [
+              128,
+              "slider_bm128_nw4_gn2",
+              3
+            ],
+            [
+              null,
+              "static_bm128_nw8_gn1",
+              0
+            ]
+          ]
+        },
+        "36:7168:3072": {
+          "m_min": 1,
+          "ctas_mode": "per_cu",
+          "buckets": [
+            [
+              16,
+              "slider_bm16_bk128",
+              2
+            ],
+            [
+              32,
+              "slider_bm32_bk128",
+              2
+            ],
+            [
+              48,
+              "slider_bm64_8kb",
+              2
+            ],
+            [
+              64,
+              "slider_bm64_8kb",
+              2
+            ],
+            [
+              128,
+              "slider_bm64_8kb",
+              3
+            ],
+            [
+              383,
+              "static_bm128_nw4_gn0",
+              0
+            ],
+            [
+              null,
+              "static_bm128_nw4_gn2",
+              0
+            ]
+          ]
+        },
+        "72:6144:7168": {
+          "m_min": 1,
+          "ctas_mode": "per_cu",
+          "buckets": [
+            [
+              16,
+              "slider_bm16_bk128",
+              2
+            ],
+            [
+              32,
+              "slider_bm32_bk128",
+              2
+            ],
+            [
+              48,
+              "slider_bm64_8kb",
+              2
+            ],
+            [
+              64,
+              "slider_bm64_8kb",
+              2
+            ],
+            [
+              128,
+              "static_bm128_nw8_gn1_stream",
+              0
+            ],
+            [
+              null,
+              "static_bm128_nw8_gn1",
+              0
+            ]
+          ]
+        },
+        "72:7168:3072": {
+          "m_min": 1,
+          "ctas_mode": "per_cu",
+          "buckets": [
+            [
+              16,
+              "slider_bm16_bk128",
+              2
+            ],
+            [
+              32,
+              "slider_bm32_bk128",
+              2
+            ],
+            [
+              48,
+              "slider_bm64_8kb",
+              2
+            ],
+            [
+              64,
+              "slider_bm64_8kb",
+              2
+            ],
+            [
+              128,
+              "slider_bm64_8kb",
+              3
+            ],
+            [
+              383,
+              "static_bm128_nw4_gn0",
+              0
+            ],
+            [
+              null,
+              "static_bm128_nw4_gn2",
+              0
+            ]
+          ]
+        }
+      },
+      "indexed": {
+        "64:2048:7168": {
+          "m_min": 1,
+          "ctas_mode": "per_cu",
+          "buckets": [
+            [
+              null,
+              "indexed_slider_nw4",
+              3
+            ]
+          ]
+        },
+        "64:7168:2048": {
+          "m_min": 1,
+          "ctas_mode": "per_cu",
+          "buckets": [
+            [
+              null,
+              "indexed_slider_nw4",
+              3
+            ]
+          ]
+        }
+      },
+      "dense": {
+        "2048:7168": {
+          "m_min": 129,
+          "ctas_mode": "per_cu",
+          "buckets": [
+            [
+              1024,
+              "static_bm128_nw4_gn4",
+              0
+            ],
+            [
+              2048,
+              "static_bm128_nw4_gn0",
+              0
+            ],
+            [
+              4096,
+              "static_bm128_nw8_gn1",
+              0
+            ],
+            [
+              null,
+              "static_bm128_nw4_gn0",
+              0
+            ]
+          ]
+        },
+        "7168:2048": {
+          "m_min": 65,
+          "ctas_mode": "per_cu",
+          "buckets": [
+            [
+              256,
+              "static_bm128_nw4_gn4",
+              0
+            ],
+            [
+              2048,
+              "static_bm128_nw4_gn1",
+              0
+            ],
+            [
+              null,
+              "static_bm128_nw4_gn0",
+              0
+            ]
+          ]
+        }
+      },
+      "grouped_masked": {
+        "9:6144:7168": {
+          "m_min": 1,
+          "ctas_mode": "per_cu",
+          "buckets": [
+            [
+              32,
+              "masked_splitk4_n32",
+              2
+            ],
+            [
+              48,
+              "slider_bm64_8kb",
+              2
+            ],
+            [
+              64,
+              "slider_bm64_8kb",
+              2
+            ],
+            [
+              null,
+              "slider_bm128_nw4_gn2",
+              3
+            ]
+          ]
+        },
+        "9:7168:3072": {
+          "m_min": 1,
+          "ctas_mode": "per_cu",
+          "buckets": [
+            [
+              32,
+              "masked_splitk4_n32",
+              2
+            ],
+            [
+              48,
+              "slider_bm64_8kb",
+              2
+            ],
+            [
+              64,
+              "slider_bm64_8kb",
+              2
+            ],
+            [
+              null,
+              "slider_bm128_nw4_gn2",
+              3
+            ]
+          ]
+        },
+        "18:6144:7168": {
+          "m_min": 1,
+          "ctas_mode": "per_cu",
+          "buckets": [
+            [
+              32,
+              "masked_splitk4_n32",
+              2
+            ],
+            [
+              48,
+              "slider_bm64_8kb",
+              2
+            ],
+            [
+              64,
+              "slider_bm64_8kb",
+              2
+            ],
+            [
+              null,
+              "slider_bm128_nw4_gn2",
+              3
+            ]
+          ]
+        },
+        "18:7168:3072": {
+          "m_min": 1,
+          "ctas_mode": "per_cu",
+          "buckets": [
+            [
+              32,
+              "masked_splitk4_n32",
+              2
+            ],
+            [
+              48,
+              "slider_bm64_8kb",
+              2
+            ],
+            [
+              64,
+              "slider_bm64_8kb",
+              2
+            ],
+            [
+              null,
+              "slider_bm128_nw4_gn2",
+              3
+            ]
+          ]
+        },
+        "36:6144:7168": {
+          "m_min": 1,
+          "ctas_mode": "per_cu",
+          "buckets": [
+            [
+              32,
+              "masked_splitk4_n32",
+              2
+            ],
+            [
+              48,
+              "slider_bm64_8kb",
+              2
+            ],
+            [
+              64,
+              "slider_bm64_8kb",
+              2
+            ],
+            [
+              null,
+              "slider_bm128_nw4_gn2",
+              3
+            ]
+          ]
+        },
+        "36:7168:3072": {
+          "m_min": 1,
+          "ctas_mode": "per_cu",
+          "buckets": [
+            [
+              32,
+              "masked_splitk4_n32",
+              2
+            ],
+            [
+              48,
+              "slider_bm64_8kb",
+              2
+            ],
+            [
+              64,
+              "slider_bm64_8kb",
+              2
+            ],
+            [
+              null,
+              "slider_bm128_nw4_gn2",
+              3
+            ]
+          ]
+        }
+      }
+    }
+  }
+}

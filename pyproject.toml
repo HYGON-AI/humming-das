@@ -31,6 +31,9 @@ dependencies = [
     "tabulate"
 ]
 
+[project.scripts]
+humming-tune = "humming.tune.cli:main"
+
 [project.urls]
 Homepage = "https://github.com/vllm-project/humming"
 Source = "https://github.com/vllm-project/humming"
@@ -80,6 +83,7 @@ packages = {find = {include = ["humming", "humming.*"]}}
     "**/*.pyi",
     "_native/*/nvrtc_compile",
     "_native/*/manifest.json",
+    "tune/configs/**/*.json",
 ]
 
 [tool.pytest.ini_options]

@@ -17,6 +17,8 @@ from humming.tune.hcu import (
     W8A8ScheduleId,
     hcu_heuristics_map,
 )
+from humming.tune.hcu_config import get_last_decision_source
+from humming.tune.recorder import is_recording_enabled, record_hcu_workload
 from humming.utils.math import ceil_div
 
 # Includes split-K, prefill and explicit dense schedules.
@@ -791,6 +793,29 @@ def hip_w8a8_gemm(
         packed_mode |= (resolved_ctas & 0xFFFF) << 12
     elif not indexed and resolved_ctas > 0:
         blocks = resolved_ctas
+
+    if is_recording_enabled():
+        record_hcu_workload(
+            family="w8a8_fp8" if is_fp8 else "w8a8_int8",
+            arch=arch,
+            num_cu=cu_cnt,
+            gemm_type=gemm_type,
+            experts=experts,
+            n=n,
+            k=k,
+            rows=rows,
+            valid_shape_m=valid_shape_m,
+            a_dtype=str(inputs.dtype).replace("torch.", ""),
+            b_dtype=str(b_dtype).replace("torch.", ""),
+            out_dtype="float16" if output_dtype == torch.float16 else "bfloat16",
+            block_size=block_size or 0,
+            top_k=top_k,
+            expert_layout=expert_layout,
+            capturing=capturing,
+            selected_schedule=int(resolved_schedule),
+            selected_ctas=int(resolved_ctas),
+            source="explicit" if schedule_id else (get_last_decision_source() or "builtin"),
+        )
 
     launch(
         "w8a8_n32",

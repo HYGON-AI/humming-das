@@ -11,6 +11,8 @@ from torch._subclasses.fake_tensor import FakeTensor
 from humming.jit.hip import device_arch, device_cu_count, launch
 from humming.ops.utils import register_op
 from humming.tune.hcu import hcu_heuristics_map
+from humming.tune.hcu_config import get_last_decision_source
+from humming.tune.recorder import is_recording_enabled, record_hcu_workload
 from humming.utils.math import ceil_div
 
 _DEFAULT_WORKSPACE_BYTES = 16 * 1024 * 1024
@@ -541,6 +543,7 @@ def hip_w4a8_gemm(
                 cus = device_cu_count(inputs.device)
                 resolved_schedule = schedule_id
                 resolved_ctas = persistent_ctas
+                out_dt_str = "float16" if output_dtype == torch.float16 else "bfloat16"
                 if not schedule_id:
                     resolved_schedule, auto_ctas = policy.select_w4a8_n32_schedule(
                         gemm_type=gemm_type,
@@ -551,6 +554,7 @@ def hip_w4a8_gemm(
                         valid_shape_m=valid_shape_m,
                         block_size=block_size or 1,
                         cu_count=cus,
+                        out_dtype=out_dt_str,
                     )
                     if not _supports_schedule(
                         resolved_schedule, gemm_type, macro_panel, rows, experts, block_size or 1, k,
@@ -583,6 +587,28 @@ def hip_w4a8_gemm(
                     packed_mode |= (resolved_ctas & 0xFFFF) << 12
                 elif not indexed and resolved_ctas > 0:
                     blocks = resolved_ctas
+                if is_recording_enabled():
+                    record_hcu_workload(
+                        family="w4a8_int8",
+                        arch=arch,
+                        num_cu=cus,
+                        gemm_type=gemm_type,
+                        experts=experts,
+                        n=n,
+                        k=k,
+                        rows=rows,
+                        valid_shape_m=valid_shape_m,
+                        a_dtype="int8",
+                        b_dtype="uint4",
+                        out_dtype=out_dt_str,
+                        block_size=block_size or 0,
+                        top_k=top_k,
+                        expert_layout=expert_layout,
+                        capturing=capturing if not grouped else None,
+                        selected_schedule=int(resolved_schedule),
+                        selected_ctas=int(resolved_ctas),
+                        source="explicit" if schedule_id else (get_last_decision_source() or "builtin"),
+                    )
                 launch(
                     "w4a8_n32", "humming_gemm_w4a8_n32", "p" * 9 + "i" * 12 + "pq", inputs.device,
                     inputs, weight, input_scale, weight_scale, outputs, expert_layout, *routing,

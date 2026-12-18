@@ -34,7 +34,7 @@ from humming.config.mma import (
 )
 from humming.device import current_device, get_device_index
 from humming.jit.runtime import KernelRuntime
-from humming.tune import get_heuristics_config
+from humming.tune import _get_hcu_config_cache_key, get_heuristics_config
 from humming.utils.smem import estimate_smem_size_config
 
 CODE_TEMPLATE = jinja2.Template("""
@@ -133,6 +133,7 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
     use_gate_lds: bool = False
     hcu_w4a8_schedule: int = 0
     hcu_persistent_ctas: int = 0
+    hcu_explicit_schedule: bool = False
     name: ClassVar[str] = "humming"
     disable_fast_math: ClassVar[bool] = True
     _str2kernel_cache: ClassVar[dict[tuple, torch.Tensor]] = {}
@@ -190,6 +191,7 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
                             "hip_scale_encoding": scale_encoding,
                             "hcu_w4a8_schedule": self.hcu_w4a8_schedule,
                             "hcu_persistent_ctas": self.hcu_persistent_ctas,
+                            "hcu_explicit_schedule": self.hcu_explicit_schedule,
                         }
                     ),
                 }
@@ -804,17 +806,41 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
                             hi,
                             get_heuristics_config(
                                 layer_config_obj, shape_m=lo + 1, **compute_obj, device=device_index
-                            ) | entry,
+                            )
+                            | entry
+                            | {
+                                "hcu_explicit_schedule": bool(
+                                    entry.get(
+                                        "hcu_explicit_schedule",
+                                        "hcu_w4a8_schedule" in entry or "hcu_persistent_ctas" in entry,
+                                    )
+                                )
+                            },
                         )
                         for lo, hi, entry in tuning_obj
                     ]
                 elif "block_shape" in tuning_obj:
                     defaults = get_heuristics_config(layer_config_obj, shape_m=1, **compute_obj, device=device_index)
-                    tuning_obj = defaults | tuning_obj
+                    explicit_flag = bool(
+                        tuning_obj.get(
+                            "hcu_explicit_schedule",
+                            "hcu_w4a8_schedule" in tuning_obj or "hcu_persistent_ctas" in tuning_obj,
+                        )
+                    )
+                    tuning_obj = defaults | tuning_obj | {"hcu_explicit_schedule": explicit_flag}
                 else:
                     # A scheduling flag alone preserves the device's load-dependent tiles.
                     ranges = get_heuristics_config(layer_config_obj, **compute_obj, device=device_index)
-                    tuning_obj = [(lo, hi, config | tuning_obj) for lo, hi, config in ranges]
+                    explicit_flag = bool(
+                        tuning_obj.get(
+                            "hcu_explicit_schedule",
+                            "hcu_w4a8_schedule" in tuning_obj or "hcu_persistent_ctas" in tuning_obj,
+                        )
+                    )
+                    tuning_obj = [
+                        (lo, hi, config | tuning_obj | {"hcu_explicit_schedule": explicit_flag})
+                        for lo, hi, config in ranges
+                    ]
         return layer_obj, compute_obj, tuning_obj
 
     @classmethod
@@ -829,7 +855,12 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
         layer_config_str = cls._prepare_config_str(layer_config)
         compute_config_str = cls._prepare_config_str(compute_config)
         tuning_config_str = cls._prepare_config_str(tuning_config)
-        cache_key = (layer_config_str, compute_config_str, tuning_config_str, device_index)
+        hcu_cache_key = (
+            _get_hcu_config_cache_key()
+            if (getattr(torch.version, "hip", None) or "hip_arch" in layer_config_str)
+            else ()
+        )
+        cache_key = (layer_config_str, compute_config_str, tuning_config_str, device_index, hcu_cache_key)
         if cache_key in cls._str2kernel_cache:
             return cls._str2kernel_cache[cache_key]
 
