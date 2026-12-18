@@ -1,0 +1,3 @@
+# Derived artifacts compiled in memory (editable mode) or into wheel build_lib during packaging
+/manifest.json
+/defaults/
