@@ -330,6 +330,26 @@ def test_dense_n32_tail_pack(n, canonical):
         assert torch.equal(packed.cuda(), expected)
 
 
+@pytest.mark.parametrize("m,n", [(1, 280), (24, 384), (25, 384), (48, 384), (128, 384)])
+def test_gfx938_dense_int8_bf16_rounding(m, n):
+    if _arch() != "gfx938":
+        pytest.skip("requires gfx938 dense INT8")
+    # With this dot product (127**2), changing the order of the FP32
+    # multiplications crosses a BF16 rounding boundary.
+    a = torch.zeros((m, 7168), dtype=torch.int8, device="cuda")
+    w = torch.zeros((n, 7168), dtype=torch.int8, device="cuda")
+    a[:, 0] = 127
+    w[:, 0] = 127
+    sa = torch.full((m,), 0.0022336270194500685, dtype=torch.float32, device="cuda")
+    sb = torch.full((n,), 0.00038034553290344775, dtype=torch.float32, device="cuda")
+    expected = ((127**2) * (sa[:, None] * sb)).bfloat16()
+    legacy = (((127**2) * sa[:, None]) * sb).bfloat16()
+    assert (expected != legacy).all().item()
+    packed = pack_w8a8_n32(w)
+    out = hip_w8a8_gemm(a, packed, sa, sb, output_dtype=torch.bfloat16, weight_format="mmac")
+    _assert_dense_bits(out, expected)
+
+
 def _dense_accumulator(a, w):
     # HIP need not implement INT64 GEMM. Each INT8 product is exact in INT32.
     rows = a.int().unsqueeze(1)
@@ -339,7 +359,13 @@ def _dense_accumulator(a, w):
 
 def _dense_reference(a, w, sa, sb):
     acc = _dense_accumulator(a, w)
-    return acc, (acc.float() * sa * sb).bfloat16()
+    # Dense INT8 -> BF16 uses the same scale product as NT hipBLASLt.
+    return acc, (acc.float() * (sa * sb)).bfloat16()
+
+
+def _assert_dense_bits(actual, expected):
+    assert torch.isfinite(actual).all().item()
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
 
 
 def _assert_bf16_ulp(actual, expected):
@@ -375,7 +401,7 @@ def _check_dense_graph(run, a, sources, refs, storage, out, workspace=None, spli
         graph.replay()
         assert (storage[:guard_size] == -1000).all().item()
         assert (storage[-guard_size:] == -1000).all().item()
-        _assert_bf16_ulp(out, ref)
+        _assert_dense_bits(out, ref)
         if splits > 1:
             _assert_dense_partials(workspace, splits, acc)
 
@@ -488,11 +514,11 @@ def _capture_dense_replays(schedules, m, sources, sums, packed, sa, sb):
             assert (allocation[:64] == -17).all().item()
             assert (allocation[-64:] == -17).all().item()
         # All 50 snapshots are checked, without a host sync between replays.
-        expected = (sums.unfold(0, m, 1).transpose(1, 2).float() * sa * sb).bfloat16()
+        expected = (sums.unfold(0, m, 1).transpose(1, 2).float() * (sa * sb)).bfloat16()
         for index, (sid, _, scratch) in enumerate(jobs):
             actual = history[:, index, 32:-32].view(_DENSE_REPLAYS, m, n)
             try:
-                _assert_bf16_ulp(actual, expected)
+                _assert_dense_bits(actual, expected)
                 if scratch is not None:
                     splits = GFX938_W8A8_DENSE_SCHEDULES[sid][2]
                     _assert_dense_partials(scratch, splits, sums[-m:])
@@ -554,7 +580,7 @@ def test_gfx938_dense_auto_layer_graph(m, n, k, splits):
     sources = (a.clone(), a.flip(0))
     acc, ref = _dense_reference(a, w, sa, sb)
     flipped = acc.flip(0)
-    refs = [(acc, ref), (flipped, (flipped.float() * sa * sb).bfloat16())]
+    refs = [(acc, ref), (flipped, (flipped.float() * (sa * sb)).bfloat16())]
     layer = HummingLayer(
         n, k, {"dtype": "int8", "scale_dtype": "float32"}, {"dtype": "int8"}, torch_dtype=torch.bfloat16,
     ).cuda()
@@ -600,7 +626,7 @@ def test_dense_compiled_tail_and_workspace():
     compiled = torch.compile(run, backend="eager", fullgraph=True)
     result = compiled(a, packed, sa, sb.view(n, 1), workspace)
     assert result.shape == (m, n)
-    _assert_bf16_ulp(result, _dense_reference(a, w, sa[:, None], sb)[1])
+    _assert_dense_bits(result, _dense_reference(a, w, sa[:, None], sb)[1])
 
 
 def test_gfx938_dense_graph_mixed_workspace_layouts():
@@ -634,7 +660,7 @@ def test_gfx938_dense_graph_mixed_workspace_layouts():
             graph.replay()
             _, ref = _dense_reference(a, w, sa, sb)
             for _, n, out in jobs:
-                _assert_bf16_ulp(out, ref[:, :n])
+                _assert_dense_bits(out, ref[:, :n])
 
 
 @pytest.mark.parametrize(
@@ -683,7 +709,7 @@ def test_dense_graph_private_stream_reserve(monkeypatch, sid, splits, m, n, capa
         reserve.fill_(123456789)
         graph.replay()
         acc, ref = _dense_reference(a, w, sa, sb)
-        _assert_bf16_ulp(out, ref)
+        _assert_dense_bits(out, ref)
         # Schedule 42 gives the same BF16 output but leaves all partials untouched.
         _assert_dense_partials(reserve[:required // 4], splits, acc)
         assert (reserve[required // 4:] == 123456789).all().item()
@@ -711,7 +737,7 @@ def test_dense_graph_workspace_fallback(monkeypatch, sid):
             hip_w8a8_gemm(a, packed, sa, sb, outputs=out, workspace=workspace, schedule_id=sid)
         out.fill_(float("nan"))
         graph.replay()
-        _assert_bf16_ulp(out, _dense_reference(a, w, sa[:, None], sb)[1])
+        _assert_dense_bits(out, _dense_reference(a, w, sa[:, None], sb)[1])
         assert (scratch == -13).all().item()
 
 

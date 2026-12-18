@@ -836,6 +836,11 @@ __device__ __forceinline__ void w8_k_step(
 }
 
 // The scaled INT8 GEMM epilogue rounds the FP32 scale product first.
+// NT hipBLASLt rounds the product of token and channel scales first.
+template <int FMT, typename Out, int Layout = 0>
+constexpr bool kDenseScaleFirst =
+    FMT == 0 && Layout == 0 && std::is_same_v<Out, hip_bfloat16>;
+
 template <bool SCALE_FIRST>
 __device__ __forceinline__ float w8_rescale(float acc, float sx, float sw) {
   if constexpr (SCALE_FIRST) return acc * (sx * sw);
@@ -977,7 +982,7 @@ __device__ __forceinline__ void w8_k_step_nw8_bk128(
   }
 }
 
-template <int FMT, typename Out, uint32_t B_FLAGS>
+template <int FMT, typename Out, uint32_t B_FLAGS, bool SCALE_FIRST>
 __device__ __forceinline__ void compute_w8a8_nw8_bk128(
     const uint8_t* __restrict__ a_ptr,
     const N32Word* __restrict__ b_ptr,
@@ -1092,8 +1097,8 @@ __device__ __forceinline__ void compute_w8a8_nw8_bk128(
           union OutVec { U16x8 v16; uint32_t u32[4]; } out_v;
 #pragma unroll
           for (int rr = 0; rr < 4; ++rr) {
-            float v0 = float(acc[mi][nh * 2 + 0][rr]) * as * bs[nh][2 * rr + 0];
-            float v1 = float(acc[mi][nh * 2 + 1][rr]) * as * bs[nh][2 * rr + 1];
+            float v0 = w8_rescale<SCALE_FIRST>(float(acc[mi][nh * 2 + 0][rr]), as, bs[nh][2 * rr + 0]);
+            float v1 = w8_rescale<SCALE_FIRST>(float(acc[mi][nh * 2 + 1][rr]), as, bs[nh][2 * rr + 1]);
             out_v.u32[rr] = pack_out_pair_w8<Out>(v0, v1);
           }
           if (use_buf) {
@@ -1415,7 +1420,7 @@ __device__ __forceinline__ void w8_bm256_k_step_fast(
   }
 }
 
-template <int FMT, typename Out, uint32_t B_FLAGS>
+template <int FMT, typename Out, uint32_t B_FLAGS, bool SCALE_FIRST>
 __device__ __forceinline__ void compute_bm256_2x4_w8(
     const uint8_t* __restrict__ a_ptr,
     const N32Word* __restrict__ b_ptr,
@@ -1548,8 +1553,8 @@ __device__ __forceinline__ void compute_bm256_2x4_w8(
           union OutVec { U16x8 v16; uint32_t u32[4]; } out_v;
 #pragma unroll
           for (int rr = 0; rr < 4; ++rr) {
-            float v0 = float(acc[mi][nh * 2 + 0][rr]) * as * bs[nh][2 * rr + 0];
-            float v1 = float(acc[mi][nh * 2 + 1][rr]) * as * bs[nh][2 * rr + 1];
+            float v0 = w8_rescale<SCALE_FIRST>(float(acc[mi][nh * 2 + 0][rr]), as, bs[nh][2 * rr + 0]);
+            float v1 = w8_rescale<SCALE_FIRST>(float(acc[mi][nh * 2 + 1][rr]), as, bs[nh][2 * rr + 1]);
             out_v.u32[rr] = pack_out_pair_w8<Out>(v0, v1);
           }
           if (use_buf) {
@@ -1599,7 +1604,7 @@ __device__ __forceinline__ void run_decode_slider_w8(
         layout, rows_or_cap, experts, lane, lane_first_64, lane_live_64, cum_64,
         tile, expert, first_row, live, m_off);
     const int m_valid = min(BM, live - m_off);
-    compute_w8a8_tile<FMT, Out, 4, M_TILES, N_PER_WAVE, B_FLAGS>(
+    compute_w8a8_tile<FMT, Out, 4, M_TILES, N_PER_WAVE, B_FLAGS, kDenseScaleFirst<FMT, Out, LAY_MODE>>(
         a, b, sa, sb, c, expert, first_row + m_off, m_valid, bx, n, k, smem);
     w8_sync_cta();
   }
@@ -1692,7 +1697,7 @@ void kernel_slider_adapt_w8(
           layout, rows_or_cap, experts, n_blocks, 0, task,
           expert, m_start, m_valid, bx, total_tasks);
       if (expert < 0) break;
-      compute_w8a8_tile<FMT, Out, 4, 8, 2, 0x0u>(
+      compute_w8a8_tile<FMT, Out, 4, 8, 2, 0x0u, kDenseScaleFirst<FMT, Out, LAY_MODE>>(
           a, b, sa, sb, c, expert, m_start, m_valid, bx, n, k, smem);
       w8_sync_cta();
     }
@@ -1726,7 +1731,7 @@ void kernel_bm128_w8(
         layout, rows_or_cap, experts, n_blocks, int(blockIdx.x), expert, m_start, m_valid, bx);
   }
   if (expert < 0) return;
-  compute_w8a8_tile<FMT, Out, N_WAVES, 8, 2, B_FLAGS, SCALE_FIRST>(
+  compute_w8a8_tile<FMT, Out, N_WAVES, 8, 2, B_FLAGS, SCALE_FIRST || kDenseScaleFirst<FMT, Out, LAY_MODE>>(
       a, b, sa, sb, c, expert, m_start, m_valid, bx, n, k, smem);
 }
 
@@ -1749,7 +1754,7 @@ void kernel_bm128_swizzled_w8(
       layout, rows_or_cap, experts, n_blocks, GROUP_N, int(blockIdx.x),
       expert, m_start, m_valid, bx, total_tasks);
   if (expert < 0) return;
-  compute_w8a8_tile<FMT, Out, N_WAVES, 8, 2, B_FLAGS>(
+  compute_w8a8_tile<FMT, Out, N_WAVES, 8, 2, B_FLAGS, kDenseScaleFirst<FMT, Out, LAY_MODE>>(
       a, b, sa, sb, c, expert, m_start, m_valid, bx, n, k, smem);
 }
 
@@ -1772,7 +1777,7 @@ void kernel_bm128_nw8_bk128_w8(
       layout, rows_or_cap, experts, n_blocks, GROUP_N, int(blockIdx.x),
       expert, m_start, m_valid, bx, total_tasks);
   if (expert < 0) return;
-  compute_w8a8_nw8_bk128<FMT, Out, B_FLAGS>(
+  compute_w8a8_nw8_bk128<FMT, Out, B_FLAGS, kDenseScaleFirst<FMT, Out, LAY_MODE>>(
       a, b, sa, sb, c, expert, m_start, m_valid, bx, n, k, smem);
 }
 
@@ -1793,7 +1798,7 @@ void kernel_slider_bm128_w8(
         layout, rows_or_cap, experts, n_blocks, GROUP_N, task,
         expert, m_start, m_valid, bx, total_tasks);
     if (expert < 0) break;
-    compute_w8a8_tile<FMT, Out, N_WAVES, 8, 2, B_FLAGS, SCALE_FIRST>(
+    compute_w8a8_tile<FMT, Out, N_WAVES, 8, 2, B_FLAGS, SCALE_FIRST || kDenseScaleFirst<FMT, Out, LAY_MODE>>(
         a, b, sa, sb, c, expert, m_start, m_valid, bx, n, k, smem);
     w8_sync_cta();
   }
@@ -1813,7 +1818,7 @@ void kernel_bm256_2x4_w8(
       layout, rows_or_cap, experts, n_blocks, GROUP_N, int(blockIdx.x),
       expert, m_start, m_valid, bx, total_tasks);
   if (expert < 0) return;
-  compute_bm256_2x4_w8<FMT, Out, B_FLAGS>(
+  compute_bm256_2x4_w8<FMT, Out, B_FLAGS, kDenseScaleFirst<FMT, Out, LAY_MODE>>(
       a, b, sa, sb, c, expert, m_start, m_valid, bx, n, k, smem);
 }
 
@@ -1832,7 +1837,7 @@ void kernel_slider_bm256_2x4_w8(
         layout, rows_or_cap, experts, n_blocks, GROUP_N, task,
         expert, m_start, m_valid, bx, total_tasks);
     if (expert < 0) break;
-    compute_bm256_2x4_w8<FMT, Out, B_FLAGS>(
+    compute_bm256_2x4_w8<FMT, Out, B_FLAGS, kDenseScaleFirst<FMT, Out, LAY_MODE>>(
         a, b, sa, sb, c, expert, m_start, m_valid, bx, n, k, smem);
     w8_sync_cta();
   }
@@ -2018,8 +2023,8 @@ void dense_splitk_w8_kernel(
       union OutVec { U16x8 v16; uint32_t u32[4]; } out_v;
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        float v0 = w8_rescale<PROJECT>(float(acc[mi][0][j]), sx, bs[2 * j + 0]);
-        float v1 = w8_rescale<PROJECT>(float(acc[mi][1][j]), sx, bs[2 * j + 1]);
+        float v0 = w8_rescale<PROJECT || kDenseScaleFirst<FMT, Out>>(float(acc[mi][0][j]), sx, bs[2 * j + 0]);
+        float v1 = w8_rescale<PROJECT || kDenseScaleFirst<FMT, Out>>(float(acc[mi][1][j]), sx, bs[2 * j + 1]);
         out_v.u32[j] = pack_out_pair_w8<Out>(v0, v1);
       }
       Out* dst = output + dst_row * n + col;
@@ -2038,14 +2043,16 @@ void dense_splitk_w8_kernel(
 }
 
 // Dense decode. Each lane owns four even and four odd accumulators.
-template <typename Acc, typename Out>
+template <int Layout = 0, typename Acc, typename Out>
 __device__ __forceinline__ void store_dense_w8(
     Acc even, Acc odd, float sx, const float* sb, Out* dst) {
+  constexpr bool scale_first = Layout == 0 && std::is_same_v<Acc, I32x4> &&
+                                std::is_same_v<Out, hip_bfloat16>;
   N32Word packed;
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
-    const float lo = w8_rescale<false>(float(even[j]), sx, sb[2 * j]);
-    const float hi = w8_rescale<false>(float(odd[j]), sx, sb[2 * j + 1]);
+    const float lo = w8_rescale<scale_first>(float(even[j]), sx, sb[2 * j]);
+    const float hi = w8_rescale<scale_first>(float(odd[j]), sx, sb[2 * j + 1]);
     packed[j] = pack_out_pair_w8<Out>(lo, hi);
   }
   if ((reinterpret_cast<uintptr_t>(dst) & 15) == 0) {
@@ -2462,7 +2469,7 @@ void dense_prefill_w8_kernel(
   extern __shared__ uint8_t smem[];
   constexpr int BM = T * 16;
   const int row = int(blockIdx.y) * BM;
-  compute_w8a8_tile<FMT, Out, 4, T, 1, 0x0u>(
+  compute_w8a8_tile<FMT, Out, 4, T, 1, 0x0u, kDenseScaleFirst<FMT, Out>>(
       a, b, sa, sb, c, 0, row, min(BM, m - row), int(blockIdx.x), n, k, smem);
 }
 
@@ -3255,7 +3262,7 @@ void w8_routed_fallback(
     }
     const int col = tile * 32 + g * 8;
     if (valid && col < n) {
-      store_dense_w8(sum[0], sum[1], sa[src], sw + int64_t(e) * n + col, out + int64_t(dst) * n + col);
+      store_dense_w8<LAY_MODE>(sum[0], sum[1], sa[src], sw + int64_t(e) * n + col, out + int64_t(dst) * n + col);
     }
   }
 }
