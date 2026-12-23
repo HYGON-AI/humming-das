@@ -79,6 +79,12 @@ class W4A8ScheduleId(IntEnum):
     W8_DENSE_N128_S2 = 56
     W8_DENSE_PREFILL_BM64_BN128 = 57
     W8_DENSE_PREFILL_BM128_BN128 = 58
+    LUT_SLIDER_BM64_BN128_BK128 = 60
+    LUT_SLIDER_BM64_BN512_BK128 = 61
+    LUT_SLIDER_BM16_BN128_BK128_DBUF = 62
+    LUT_SLIDER_BM32_BN128_BK128_DBUF = 63
+    LUT_SLIDER_BM32_NW8_BK128_DBUF = 64
+    LUT_SLIDER_BM64_NW8_BK128 = 65
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -2947,6 +2953,91 @@ class HCUHeuristics(DeviceHeuristics):
         if experts <= 32:
             return W4A8ScheduleId.STATIC_BM128_NW4_GN1, 0
         return W4A8ScheduleId.STATIC_BM128_NW4_GN0, 0
+
+    @classmethod
+    @_hcu_schedule_cache(maxsize=4096)
+    def select_w4a8_lut_n32_schedule(
+        cls,
+        *,
+        gemm_type: str,
+        experts: int,
+        n: int,
+        k: int,
+        rows: int,
+        valid_shape_m: int = 0,
+        cu_count: int = 80,
+    ) -> tuple[int, int]:
+        """Select ``(schedule_id, persistent_ctas)`` for HCU N32 4-codebook LUT W4A8 kernels."""
+        cu_count = max(1, cu_count or cls.default_cu_count)
+        macro_panel = n % 512 == 0 and k % 256 == 0
+        if not macro_panel:
+            return int(W4A8ScheduleId.AUTO), 0
+
+        if gemm_type == "grouped_masked":
+            capacity = max(1, rows // max(1, experts))
+            tasks_256 = max(1, experts * (n // 256))
+            if valid_shape_m <= 0:
+                if capacity <= 16:
+                    if experts <= 24 or (experts > 48 and k <= 4096):
+                        return int(W4A8ScheduleId.SLIDER_BM16_BN128_BK128), 4 * cu_count
+                    return int(W4A8ScheduleId.SLIDER_BM16_BK128), 2 * cu_count
+                if experts <= 256:
+                    return int(W4A8ScheduleId.MASKED_SPLITK4_N32), 3 * cu_count
+                return int(W4A8ScheduleId.SLIDER_BM64_8KB), min(tasks_256, 16 * cu_count)
+            m_per_expert = max(1, (valid_shape_m + max(1, experts) - 1) // max(1, experts))
+            if m_per_expert <= 16:
+                if experts <= 24 or (experts > 48 and k <= 4096):
+                    return int(W4A8ScheduleId.SLIDER_BM16_BN128_BK128), 4 * cu_count
+                return int(W4A8ScheduleId.SLIDER_BM16_BK128), 2 * cu_count
+            if m_per_expert <= 32:
+                if experts <= 24 or (experts > 48 and k <= 4096):
+                    return int(W4A8ScheduleId.SLIDER_BM32_BN128_BK128), 4 * cu_count
+                return int(W4A8ScheduleId.SLIDER_BM32_BK128), 2 * cu_count
+            if m_per_expert <= 64:
+                if tasks_256 <= 6 * cu_count or experts > 48:
+                    return int(W4A8ScheduleId.LUT_SLIDER_BM64_BN512_BK128), 2 * cu_count
+                if tasks_256 <= 7 * cu_count:
+                    return int(W4A8ScheduleId.SLIDER_BM64_8KB), tasks_256
+                if k >= 4096:
+                    if m_per_expert <= 48:
+                        return int(W4A8ScheduleId.SLIDER_BM64_8KB), 3 * cu_count
+                    return int(W4A8ScheduleId.LUT_SLIDER_BM64_NW8_BK128), 6 * cu_count
+                return int(W4A8ScheduleId.SLIDER_BM64_8KB), min(tasks_256, 16 * cu_count)
+            if m_per_expert >= 192:
+                return int(W4A8ScheduleId.STATIC_BM256_2X4_GN0), 0
+            return int(W4A8ScheduleId.STATIC_BM128_NW4_GN2_STREAM), 0
+
+        if gemm_type == "grouped_contiguous":
+            eff_m = valid_shape_m if valid_shape_m > 0 else rows
+            m_per_expert = max(1, (eff_m + max(1, experts) - 1) // max(1, experts))
+            if m_per_expert <= 16:
+                if experts <= 24 or (experts > 48 and k <= 4096):
+                    return int(W4A8ScheduleId.SLIDER_BM16_BN128_BK128), 4 * cu_count
+                return int(W4A8ScheduleId.SLIDER_BM16_BK128), 2 * cu_count
+            if m_per_expert <= 32:
+                if experts <= 24 or (experts > 48 and k <= 4096):
+                    return int(W4A8ScheduleId.SLIDER_BM32_BN128_BK128), 4 * cu_count
+                return int(W4A8ScheduleId.SLIDER_BM32_BK128), 2 * cu_count
+            if m_per_expert <= 64:
+                if experts > 48:
+                    return int(W4A8ScheduleId.LUT_SLIDER_BM64_BN512_BK128), 2 * cu_count
+                return int(W4A8ScheduleId.SLIDER_BM64_8KB), min(max(1, experts * (n // 256)), 16 * cu_count)
+            if m_per_expert >= 192:
+                return int(W4A8ScheduleId.STATIC_BM256_2X4_GN0), 0
+            return int(W4A8ScheduleId.STATIC_BM128_NW4_GN4), 0
+
+        if gemm_type == "dense":
+            if rows <= 16:
+                return int(W4A8ScheduleId.SLIDER_BM16_BN128_BK128), 4 * cu_count
+            if rows <= 32:
+                return int(W4A8ScheduleId.SLIDER_BM32_BN128_BK128), 4 * cu_count
+            if rows <= 64:
+                return int(W4A8ScheduleId.SLIDER_BM64_8KB), 3 * cu_count
+            if rows >= 192:
+                return int(W4A8ScheduleId.STATIC_BM256_2X4_GN0), 0
+            return int(W4A8ScheduleId.STATIC_BM128_NW4_GN4), 0
+
+        return int(W4A8ScheduleId.AUTO), 0
 
     @classmethod
     @_hcu_schedule_cache(maxsize=4096)

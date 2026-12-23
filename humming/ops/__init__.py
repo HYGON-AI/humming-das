@@ -46,6 +46,10 @@ def __getattr__(name: str):
         from humming.ops.hip_w4a8 import hip_w4a8_gemm
 
         return hip_w4a8_gemm
+    if name in ("hip_w4a8_lut_gemm", "pack_w4a8_lut_n32", "encode_w4a8_lut_v2") and torch.version.hip:
+        from humming.ops import hip_w4a8_lut
+
+        return getattr(hip_w4a8_lut, name)
     if name == "hip_w8a8_gemm" and torch.version.hip:
         from humming.ops.hip_w8a8 import hip_w8a8_gemm
 
